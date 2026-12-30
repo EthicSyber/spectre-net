@@ -1,0 +1,634 @@
+"""The devices: PC, Router, Switch and Layer3Switch, assembled from shared parts."""
+from __future__ import annotations
+
+import re
+from ipaddress import IPv4Address, IPv4Network
+from typing import TYPE_CHECKING, Any, Callable, Iterable
+
+from .access_lists import AccessList
+from .addresses import Mac, to_ip, to_network
+from .bridge import Bridge
+from .channels import MAX_CHANNELS
+from .clock import Clock
+from .discovery import Discovery
+from .errors import (SpectreError, ConfigurationError, DeviceNotAttachedError, DnsError, InterfaceError,
+                     NameNotFoundError, NoFreeInterfaceError, PacketDecodeError, PacketError,
+                     TcpTimeoutError, UnknownInterfaceError)
+from .interfaces import Interface, Loopback, Port, PortChannel, SubInterface, Svi, full_name
+from .packets import DhcpMessage, DnsRecord, Ethernet
+from .packets.lacp import ETH_SLOW, SLOW_MAC
+from .packets.stp import IEEE_MAC, PVST_MAC
+from .nat import RouterGate
+from .port_security import PortSecurity
+from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, HttpServer, Resolver
+from .services.dns import reverse_name
+from .services.printing import print_document
+from .services.rtsp import StreamResult, watch
+from .stack import IPStack
+from .tcp import TcpConnection
+from .tools import Ping, PingResult, Traceroute, TraceResult
+
+if TYPE_CHECKING:
+    from .network import Network
+    from .terminal.base import Terminal
+
+DEFAULT_ROUTE = IPv4Network("0.0.0.0/0")
+
+
+class Device:
+    """Shared behaviour. Every device has interfaces, an IP stack and a resolver."""
+
+    kind = "device"
+    shared = False  # True for hubs, where everyone takes turns on one cable
+    forwarding = False
+    default_ttl = 64
+    queue_while_arping = True
+    arp_timeout = 300.0
+
+    def __init__(self, name: str) -> None:
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,62}", name or ""):
+            raise ConfigurationError(
+                f"{name!r} is not a usable device name", hint="Use letters, digits, - and _, starting with a letter.")
+        self.name = self.hostname = name
+        self.network: "Network | None" = None
+        self.base_mac = Mac(0)
+        self.powered = True
+        self.interfaces: dict[str, Interface] = {}
+        self.stack = IPStack(self, forwarding=self.forwarding, ttl=self.default_ttl,
+                             queue_while_arping=self.queue_while_arping, arp_timeout=self.arp_timeout)
+        self.resolver = Resolver(self)
+        self.dhcp_clients: dict[str, DhcpClient] = {}
+        self.dhcp_server: DhcpServer | None = None
+        self.dns_server: DnsServer | None = None
+        self.discovery: "Discovery | None" = None
+        self.http_servers: dict[int, HttpServer] = {}
+        self._dhcp_socket: Any = None
+        self._ping_id = 0
+
+    # --- plumbing ----------------------------------------------------------
+    @property
+    def clock(self) -> Clock:
+        if self.network is None:
+            raise DeviceNotAttachedError(f"{self.name} has not been added to a network")
+        return self.network.clock
+
+    def attached(self) -> None:
+        """Called by the network once the device has a clock and a MAC address."""
+        for iface in list(self.interfaces.values()):
+            iface.refresh()
+        if self.discovery:
+            self.discovery.start()
+
+    def emit(self, name: str, /, **data: Any) -> None:
+        if self.network:
+            self.network.events.emit(name, self.network.clock.now, self.name, data)
+
+    def next_ping_id(self) -> int:
+        gate = self.stack.gate
+        for _ in range(65535):
+            self._ping_id = self._ping_id % 65535 + 1
+            if not gate or not gate.port_in_use(self._ping_id):
+                break
+        return self._ping_id
+
+    def recent_ping_ids(self) -> set[int]:
+        return set(range(max(1, self._ping_id - 7), self._ping_id + 1))
+
+    def add_port(self, name: str, *, switched: bool = False) -> Port:
+        name = full_name(name)
+        if name in self.interfaces:
+            raise InterfaceError(f"{self.name} already has an interface called {name}")
+        index = len(self.ports)
+        if index >= 250:
+            raise InterfaceError("A device can have at most 250 ports")
+        port = Port(self, name, index, switched=switched)
+        self.interfaces[name] = port
+        return port
+
+    def interface(self, name: str) -> Interface:
+        found = self.interfaces.get(name) or self.interfaces.get(full_name(name))
+        if not found:
+            raise UnknownInterfaceError(f"{self.name} has no interface {name!r}", device=self.name,
+                                        interface=name, hint=f"It has: {', '.join(self.interfaces)}")
+        return found
+
+    __getitem__ = interface
+
+    def __iter__(self) -> Any:
+        return iter(self.interfaces.values())
+
+    @property
+    def ports(self) -> list[Port]:
+        """The physical ports."""
+        return [i for i in self.interfaces.values() if isinstance(i, Port) and i.physical]
+
+    def free_port(self) -> Port:
+        for port in self.ports:
+            if port.link is None:
+                return port
+        raise NoFreeInterfaceError(f"Every port on {self.name} is already cabled")
+
+    def interface_changed(self, iface: Interface) -> None:
+        self.emit("link.up" if iface.is_up else "link.down", interface=iface.name, admin_up=iface.admin_up)
+        self.stack.interface_changed(iface)
+        if self.discovery and isinstance(iface, Port) and iface.physical:
+            self.discovery.interface_changed(iface)
+        for other in list(self.interfaces.values()):
+            if isinstance(other, SubInterface) and other.parent is iface:
+                other.refresh()
+        if iface.name in self.dhcp_clients:
+            self.dhcp_clients[iface.name].interface_changed()
+
+    def receive(self, port: Port, raw: bytes) -> None:
+        port.counters["rx_packets"] += 1
+        port.counters["rx_bytes"] += len(raw)
+        self.emit("frame.received", interface=port.name, raw=raw)
+        try:
+            frame = Ethernet.decode(raw)
+        except PacketDecodeError as exc:
+            port.counters["crc_errors"] += 1
+            self.emit("frame.dropped", interface=port.name, reason=exc.message, raw=raw)
+            return
+        if not (self.discovery and self.discovery.receive(port, frame)):
+            self.handle_frame(port, frame)
+
+    def handle_frame(self, port: Port, frame: Ethernet) -> None:
+        iface: Interface = port
+        if frame.vlan is not None:
+            iface = next((i for i in self.interfaces.values() if isinstance(i, SubInterface)
+                          and i.parent is port and i.vlan == frame.vlan and i.is_up), None)
+            if iface is None:
+                self.emit("frame.dropped", interface=port.name, reason=f"no interface for VLAN {frame.vlan}",
+                          raw=b"")
+                return
+        if frame.dst == port.mac or frame.dst.is_group:
+            self.stack.receive(iface, frame.ethertype, frame.payload, broadcast=frame.dst.is_group)
+
+    def power_off(self) -> None:
+        if self.powered:
+            self.stack.reset()
+            for client in self.dhcp_clients.values():
+                client.stop(release=False)
+            self.resolver.cache.clear()
+            if self.discovery:
+                self.discovery.clear()
+            self.powered = False
+            self.emit("device.power", on=False)
+            for iface in list(self.interfaces.values()):
+                iface.refresh()
+
+    def power_on(self) -> None:
+        if not self.powered:
+            self.powered = True
+            self.emit("device.power", on=True)
+            for iface in list(self.interfaces.values()):
+                iface.refresh()
+
+    # --- configuration -----------------------------------------------------
+    def set_ip(self, interface: str, address: str | None) -> None:
+        """Give an interface an address such as "10.0.1.10/24", "dhcp", or None to clear it."""
+        iface = self.interface(interface)
+        if isinstance(iface, Port) and iface.switched and address is not None:
+            raise InterfaceError(f"{iface.name} is a switch port",
+                                 hint="Put the address on a VLAN interface, or use a routed port.")
+        client = self.dhcp_clients.pop(iface.name, None)
+        if client:
+            client.stop()
+        if address == "dhcp":
+            self.stack.set_address(iface, None)
+            self.dhcp_clients[iface.name] = DhcpClient(self, iface)
+            if self.network and iface.is_up:
+                self.dhcp_clients[iface.name].start()
+        else:
+            self.stack.set_address(iface, address)
+
+    def add_route(self, network: str, via: str, distance: int = 1) -> None:
+        self.stack.add_route(to_network(network), to_ip(via), distance=distance)
+
+    def remove_route(self, network: str, via: str | None = None) -> None:
+        self.stack.remove_route(to_network(network), to_ip(via) if via else None)
+
+    @property
+    def gateway(self) -> IPv4Address | None:
+        routes = [r for r in self.stack.static_routes if r.network == DEFAULT_ROUTE]
+        return min(routes, key=lambda r: r.distance).next_hop if routes else None
+
+    def set_gateway(self, gateway: str | None) -> None:
+        new = to_ip(gateway) if gateway else None
+        self.stack.static_routes = [r for r in self.stack.static_routes
+                                    if r.network != DEFAULT_ROUTE or r.source == "D"]
+        if new:
+            self.stack.add_route(DEFAULT_ROUTE, new)
+
+    def set_dns(self, *servers: str) -> None:
+        self.resolver.servers = [to_ip(s) for s in servers]
+        self.resolver.from_dhcp = False
+        self.resolver.cache.clear()
+
+    def dhcp_socket(self) -> Any:
+        if self._dhcp_socket is None:
+            def receive(data: bytes, *_: Any) -> None:
+                try:
+                    message = DhcpMessage.decode(data)
+                except PacketError:
+                    return
+                for client in list(self.dhcp_clients.values()):
+                    client.receive(message)
+            self._dhcp_socket = self.stack.udp_open(68, receive)
+        return self._dhcp_socket
+
+    def status(self) -> str:
+        """A short look at the device from the outside."""
+        return "\n".join(f"{p.short:<9}{'up' if p.is_up else 'down':<6}{p.address or ''}".rstrip()
+                         for p in self.interfaces.values())
+
+    # --- services ----------------------------------------------------------
+    def serve_dns(self, records: dict[str, str] | None = None, forwarder: str | None = None) -> DnsServer:
+        """Start a DNS server. ``records`` maps names to addresses; reverse records come free."""
+        if self.dns_server:
+            raise ConfigurationError(f"{self.name} already runs a DNS server")
+        self.dns_server = DnsServer(self, records, forwarder)
+        return self.dns_server
+
+    def serve_dhcp(self, network: str | None = None, router: str | None = None,
+                   dns: "str | list[str] | None" = None, *, name: str = "LAN", domain: str = "",
+                   lease: int = 86400, exclude: Iterable[tuple[str, str]] = ()) -> DhcpServer:
+        """Start a DHCP server, with a first pool when ``network`` is given."""
+        pool = DhcpPool.make(name, network, router, dns, domain, lease) if network else None
+        if not self.dhcp_server:
+            self.dhcp_server = DhcpServer(self)
+        if pool:
+            self.dhcp_server.add_pool(pool)
+        for first, last in exclude:
+            self.dhcp_server.exclude(first, last)
+        return self.dhcp_server
+
+    def serve_http(self, pages: dict[str, str] | None = None, port: int = 80) -> HttpServer:
+        self.http_servers[port] = HttpServer(self, pages, port)
+        return self.http_servers[port]
+
+    # --- tools that run the clock until they finish ------------------------
+    def _finish(self, done: Callable[[], bool]) -> None:
+        self.clock.run(until=done)
+
+    def resolve_all(self, name: str) -> list[IPv4Address]:
+        found: list[tuple[list[IPv4Address], SpectreError | None]] = []
+        self.resolver.resolve(str(name), lambda ips, error: found.append((ips, error)))
+        if not found:
+            self._finish(lambda: bool(found))
+        if not found:
+            raise DnsError(f"The lookup of {name} never finished")
+        if found[0][1]:
+            raise found[0][1]
+        return found[0][0]
+
+    def resolve(self, name: "str | IPv4Address") -> IPv4Address:
+        """Name to address. Addresses pass straight through."""
+        return self.resolve_all(str(name))[0]
+
+    def query(self, name: str, type: str = "A", server: str | None = None) -> tuple[DnsRecord, ...]:
+        """Ask DNS directly for any record type, skipping the hosts table."""
+        found: list = []
+        self.resolver.query(name, type, lambda message, error: found.append((message, error)),
+                            to_ip(server) if server else None)
+        if not found:
+            self._finish(lambda: bool(found))
+        message, error = found[0]
+        if error:
+            raise error
+        return message.answers
+
+    def reverse(self, ip: "str | IPv4Address") -> str:
+        """Address to name, from the hosts table or a PTR record."""
+        ip = to_ip(ip)
+        for name, known in self.resolver.hosts.items():
+            if known == ip:
+                return name
+        for record in self.query(reverse_name(ip), "PTR"):
+            if record.type == "PTR":
+                return record.value
+        raise NameNotFoundError(f"{ip} has no name", ip=ip)
+
+    def ping(self, target: "str | IPv4Address", count: int = 4, **options: Any) -> PingResult:
+        """Options: size, timeout, interval, ttl, dont_fragment."""
+        ip = self.resolve(target)
+        if not self.stack.is_local(ip):
+            self.stack.source_for(ip)  # raises when there is no way out at all
+        ping = Ping(self, ip, count=count, **options)
+        self._finish(lambda: ping.done)
+        return ping.result
+
+    def traceroute(self, target: "str | IPv4Address", **options: Any) -> TraceResult:
+        """Options: max_hops, probes, timeout, method ("udp" or "icmp")."""
+        trace = Traceroute(self, self.resolve(target), **options)
+        self._finish(lambda: trace.done)
+        return trace.result
+
+    def tcp_connect(self, target: "str | IPv4Address", port: int, timeout: float = 130.0) -> TcpConnection:
+        """Connect and wait for the handshake. Raises a TransportError if it fails."""
+        conn = self.stack.tcp.connect(self.resolve(target), port)
+        self.clock.run(timeout, until=lambda: conn.state != "SYN_SENT")
+        if conn.state == "SYN_SENT":
+            conn.abort()
+            raise TcpTimeoutError(f"{target}:{port} did not answer within {timeout:g} seconds")
+        if conn.error:
+            raise conn.error
+        return conn
+
+    def http_get(self, url: str) -> tuple[int, str]:
+        """Fetch ``http://host[:port]/path`` and return the status and body."""
+        match = re.fullmatch(r"(?:http://)?([^/:]+)(?::(\d{1,5}))?(/.*)?", url)
+        if not match:
+            raise ConfigurationError(f"{url!r} is not an http:// address")
+        host, port, path = match.group(1), int(match.group(2) or 80), match.group(3) or "/"
+        conn = self.tcp_connect(host, port)
+        conn.send(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spectre-net\r\n\r\n".encode())
+        self._finish(lambda: conn.peer_closed or conn.state == "CLOSED")
+        if conn.error:
+            raise conn.error
+        conn.close()
+        head, _, body = bytes(conn.received).partition(b"\r\n\r\n")
+        try:
+            return int(head.split()[1]), body.decode("utf-8", "replace")
+        except (IndexError, ValueError):
+            raise TcpTimeoutError(f"{host} did not send a valid HTTP reply") from None
+
+    def terminal(self) -> "Terminal":
+        """A command line for this device, in the style that suits it."""
+        raise ConfigurationError(f"{self.name} has no terminal")
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.name}>"
+
+
+class PC(Device):
+    """A computer. ``os`` ("linux" or "windows") sets the prompt, output style and defaults."""
+
+    kind = "pc"
+
+    def __init__(self, name: str, ip: str | None = None, gateway: str | None = None,
+                 dns: "str | list[str] | None" = None, *, os: str = "linux", interfaces: int = 1) -> None:
+        if os not in ("linux", "windows"):
+            raise ConfigurationError(f"os must be 'linux' or 'windows', not {os!r}")
+        self.os = os
+        self.default_ttl = 128 if os == "windows" else 64
+        super().__init__(name)
+        for number in range(interfaces):
+            self.add_port(f"eth{number}")
+        if ip:
+            self.set_ip("eth0", ip)
+        if gateway:
+            self.set_gateway(gateway)
+        if dns:
+            self.set_dns(*([dns] if isinstance(dns, str) else dns))
+
+    def print_to(self, printer: str, text: str, name: str = "document") -> None:
+        """Send text to a network printer. A form feed ("\\f") starts a new page."""
+        print_document(self, printer, text, name)
+
+    def watch(self, camera: str, seconds: float = 5.0) -> StreamResult:
+        """Play a camera's live video for a while and report how well it arrived."""
+        return watch(self, camera, seconds)
+
+    def terminal(self) -> "Terminal":
+        from .terminal import HostTerminal
+        return HostTerminal(self)
+
+
+class CiscoDevice(Device):
+    """Anything configured through the Cisco-style command line."""
+
+    default_ttl = 255
+    queue_while_arping = False
+    arp_timeout = 14400.0
+    introduction: tuple[str, tuple[str, ...]] = ("SIM", ())  # platform and capabilities, for CDP and LLDP
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.discovery = Discovery(self, *self.introduction)
+        self.excluded_dhcp: list[tuple[IPv4Address, IPv4Address]] = []
+        self.startup_config: str | None = None
+        self.access_lists: dict[str, AccessList] = {}
+        if self.forwarding:
+            self.stack.gate = RouterGate(self)
+
+    def terminal(self) -> "Terminal":
+        from .terminal import CiscoTerminal
+        return CiscoTerminal(self)
+
+    def configure(self, commands: str) -> None:
+        """Run configuration-mode commands. Raises TerminalError on the first bad line."""
+        terminal = self.terminal()
+        try:
+            terminal.configure(commands)
+        finally:
+            terminal.close()
+
+    @property
+    def running_config(self) -> str:
+        from .terminal.running_config import running_config
+        return running_config(self)
+
+    def create_interface(self, name: str) -> Interface:
+        """Find an interface, making virtual ones (loopback, VLAN, subinterface) on demand."""
+        name = full_name(name)
+        if name in self.interfaces:
+            return self.interfaces[name]
+        match = re.fullmatch(r"Loopback(\d+)", name)
+        if match:
+            made: Interface = Loopback(self, name)
+        else:
+            made = self._create_special(name)
+        self.interfaces[name] = made
+        if self.network:
+            made.refresh()
+        return made
+
+    def _create_special(self, name: str) -> Interface:
+        raise UnknownInterfaceError(f"{self.name} has no interface {name!r}", device=self.name, interface=name)
+
+    def remove_interface(self, name: str) -> None:
+        iface = self.interface(name)
+        if isinstance(iface, PortChannel):
+            for port in [m.port for m in iface.members]:
+                self.bridge.channels.leave(port)
+                port.set_admin(False)  # as IOS does, so the loose cables cannot make a loop
+        elif isinstance(iface, Port):
+            raise InterfaceError("Physical interfaces cannot be removed")
+        self.set_ip(iface.name, None)
+        iface.set_admin(False)
+        del self.interfaces[iface.name]
+
+
+class Router(CiscoDevice):
+    """Routes between networks.
+
+    ``interfaces`` is a number of ports, a list of names, or a dict of names to
+    addresses. As on real routers, a port without an address starts shut down.
+    """
+
+    kind = "router"
+    introduction = ("SIM-RTR", ("router",))
+    forwarding = True
+
+    def __init__(self, name: str, interfaces: "int | list[str] | dict[str, str | None]" = 2) -> None:
+        super().__init__(name)
+        if isinstance(interfaces, int):
+            interfaces = [f"g0/{n}" for n in range(interfaces)]
+        for port_name in interfaces:
+            self.add_port(port_name).admin_up = False
+        if isinstance(interfaces, dict):
+            for port_name, address in interfaces.items():
+                if address:
+                    self.set_ip(port_name, address)
+                    self.interface(port_name).set_admin(True)
+
+    def _create_special(self, name: str) -> Interface:
+        parent, dot, number = name.partition(".")
+        if dot and isinstance(self.interfaces.get(parent), Port):
+            return SubInterface(self.interfaces[parent], int(number))
+        return super()._create_special(name)
+
+
+class Switch(CiscoDevice):
+    """A layer 2 switch with VLANs and spanning tree. Its VLAN interfaces are for management."""
+
+    kind = "switch"
+    introduction = ("SIM-L2SW", ("switch", "igmp"))
+
+    def __init__(self, name: str, ports: "int | list[str]" = 8) -> None:
+        super().__init__(name)
+        self.bridge = Bridge(self)
+        if isinstance(ports, int):
+            ports = [f"g0/{n}" for n in range(1, ports + 1)]
+        for port_name in ports:
+            self.add_port(port_name, switched=True)
+        self.create_interface("Vlan1").admin_up = False
+
+    def attached(self) -> None:
+        super().attached()
+        self.bridge.changed()
+
+    def _create_special(self, name: str) -> Interface:
+        match = re.fullmatch(r"Vlan(\d+)", name)
+        if match:
+            return Svi(self, int(match.group(1)))
+        match = re.fullmatch(r"Port-channel(\d+)", name)
+        if match and 1 <= int(match.group(1)) <= MAX_CHANNELS:
+            return PortChannel(self, int(match.group(1)))
+        return super()._create_special(name)
+
+    def handle_frame(self, port: Port, frame: Ethernet) -> None:
+        if frame.dst == SLOW_MAC and frame.ethertype == ETH_SLOW:
+            self.bridge.channels.receive(port, frame)  # never passed on, whether or not it is wanted
+            return
+        member = port.member
+        if member and member.state == "bundled":
+            if not member.lacp and frame.dst in (IEEE_MAC, PVST_MAC) \
+                    and not self.bridge.channels.guard(member, frame):
+                return
+            port = member.channel
+            port.counters["rx_packets"] += 1
+            port.counters["rx_bytes"] += len(frame.payload) + (22 if frame.vlan else 18)
+        elif member and member.state != "standalone":
+            self.emit("frame.dropped", interface=port.name, raw=b"",
+                      reason=f"the port is {member.state} in {member.channel.short}")
+            return
+        if port.switched:
+            self.bridge.receive(port, frame)
+        else:
+            super().handle_frame(port, frame)
+
+    def interface_changed(self, iface: Interface) -> None:
+        super().interface_changed(iface)
+        if isinstance(iface, Port) and iface.physical:
+            self.bridge.channels.interface_changed(iface)
+        if isinstance(iface, Port) and iface.switched:
+            self.bridge.interface_changed(iface)
+
+    def power_off(self) -> None:
+        self.bridge.reset()
+        super().power_off()
+
+    def power_on(self) -> None:
+        super().power_on()
+        self.bridge.changed()
+
+    def _switch_port(self, name: str) -> Port:
+        port = self.interface(name)
+        if not isinstance(port, Port) or not port.switched:
+            raise InterfaceError(f"{port.name} is not a switch port")
+        return port
+
+    def access(self, port: str, vlan: int, *, portfast: bool | None = None) -> None:
+        """Put a port in one VLAN."""
+        self.bridge.set_access(self._switch_port(port), vlan)
+        if portfast is not None:
+            self.portfast(port, portfast)
+
+    def trunk(self, port: str, allowed: "Iterable[int] | None" = None, native: int = 1) -> None:
+        """Carry many VLANs, tagged. ``allowed=None`` means all of them."""
+        self.bridge.set_trunk(self._switch_port(port), None if allowed is None else set(allowed), native)
+
+    def portfast(self, port: str, on: bool = True) -> None:
+        """Skip the 30-second spanning tree wait on a port that leads to a PC."""
+        entry = self._switch_port(port)
+        self.bridge.set_port(entry, portfast=on)
+        if entry.is_up:  # restart the port in spanning tree so it takes effect now
+            for instance in self.bridge.stp.instances.values():
+                if entry in instance.ports and instance.ports[entry].state != "forwarding":
+                    instance.sync([p for p in instance.ports if p is not entry])
+            self.bridge.changed()
+
+
+    def spanning_tree(self, mode: str) -> None:
+        """Choose "pvst" (30-second waits) or "rapid-pvst" (usually under a second)."""
+        self.bridge.stp.set_mode(mode)
+
+    def channel(self, ports: Iterable[str], number: int = 1, mode: str = "active") -> PortChannel:
+        """Bundle ports into one EtherChannel. ``mode`` is "active", "passive" or "on"."""
+        chosen = [self.interface(p) for p in ports]
+        if not chosen or not all(isinstance(p, Port) for p in chosen):
+            raise InterfaceError("An EtherChannel needs physical ports")
+        for port in chosen:
+            made = self.bridge.channels.join(port, number, mode)
+        return made
+
+    def port_security(self, port: str, maximum: int = 1, violation: str = "shutdown", *, sticky: bool = False,
+                      allow: "Iterable[Mac | str]" = ()) -> PortSecurity:
+        """Limit a port to ``maximum`` devices. ``allow`` lists addresses that are always welcome."""
+        security = self._switch_port(port).security
+        security.set_maximum(maximum)
+        security.set_violation(violation)
+        security.set_sticky(sticky)
+        for mac in allow:
+            security.allow(mac)
+        security.set_enabled(True)
+        return security
+
+
+class Layer3Switch(Switch):
+    """A switch that also routes between its VLANs, and can have routed ports."""
+
+    kind = "layer3switch"
+    introduction = ("SIM-L3SW", ("router", "switch", "igmp"))
+    forwarding = True
+
+    def routed(self, port: str, address: str | None = None) -> None:
+        """"no switchport": turn a port into a router port."""
+        self.set_switched(port, False)
+        if address:
+            self.set_ip(port, address)
+
+    def set_switched(self, name: str, on: bool) -> None:
+        port = self.interface(name)
+        if not isinstance(port, Port):
+            raise InterfaceError(f"{port.name} is not a physical port")
+        if port.switched != on:
+            if not on and port.security.enabled:
+                raise InterfaceError(f"Command rejected: port security is enabled on {port.name}.")
+            self.set_ip(name, None) if on else self.bridge.flush(port=port)
+            self.bridge.set_port(port, switched=on)
+
+
+KINDS: dict[str, type[Device]] = {c.kind: c for c in (PC, Router, Switch, Layer3Switch)}

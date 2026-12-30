@@ -1,0 +1,197 @@
+"""Build the running configuration of a Cisco-style device from its current state."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Iterable
+
+from ..flows import PROTOCOLS
+from ..interfaces import Interface, Port, PortChannel, SubInterface, Svi
+from ..nat import TIMEOUTS
+
+if TYPE_CHECKING:
+    from ..devices import CiscoDevice
+
+
+def vlan_ranges(vlans: Iterable[int]) -> str:
+    """{1, 2, 3, 10} becomes "1-3,10"."""
+    parts: list[list[int]] = []
+    for vlan in sorted(vlans):
+        if parts and vlan == parts[-1][-1] + 1:
+            parts[-1] = [parts[-1][0], vlan]
+        else:
+            parts.append([vlan])
+    return ",".join("-".join(map(str, p)) for p in parts) or "none"
+
+
+def running_config(device: "CiscoDevice") -> str:
+    lines = ["!", "version 15.2", "!", f"hostname {device.hostname}", "!"]
+    bridge = getattr(device, "bridge", None)
+    if device.kind == "layer3switch" and device.stack.forwarding:
+        lines += ["ip routing", "!"]
+    if device.kind == "router" and not device.stack.forwarding:
+        lines += ["no ip routing", "!"]
+    if device.resolver.domain:
+        lines.append(f"ip domain-name {device.resolver.domain}")
+    if device.resolver.servers and not device.resolver.from_dhcp:
+        lines.append("ip name-server " + " ".join(map(str, device.resolver.servers)))
+    lines += [f"ip host {name} {ip}" for name, ip in device.resolver.hosts.items()]
+    server = device.dhcp_server
+    if server:
+        for low, high in server.excluded:
+            lines.append(f"ip dhcp excluded-address {low}" + (f" {high}" if high != low else ""))
+        for pool in server.pools.values():
+            lines += ["!", f"ip dhcp pool {pool.name}"]
+            if pool.network:
+                lines.append(f" network {pool.network.network_address} {pool.network.netmask}")
+            if pool.router:
+                lines.append(f" default-router {pool.router}")
+            if pool.dns:
+                lines.append(" dns-server " + " ".join(map(str, pool.dns)))
+            if pool.domain:
+                lines.append(f" domain-name {pool.domain}")
+            if pool.lease != 86400:
+                days, rest = divmod(pool.lease, 86400)
+                lines.append(f" lease {days} {rest // 3600} {rest % 3600 // 60}")
+    if not device.discovery.running["CDP"]:
+        lines.append("no cdp run")
+    if device.discovery.running["LLDP"]:
+        lines.append("lldp run")
+    for name, every, hold in (("CDP", 60, 180), ("LLDP", 30, 120)):
+        if device.discovery.every[name] != every:
+            lines.append(f"{name.lower()} timer {device.discovery.every[name]}")
+        if device.discovery.hold[name] != hold:
+            lines.append(f"{name.lower()} holdtime {device.discovery.hold[name]}")
+    if bridge:
+        lines += ["!", f"spanning-tree mode {bridge.stp.mode}"]
+        if bridge.channels.balance != "src-mac":
+            lines.append(f"port-channel load-balance {bridge.channels.balance}")
+        if bridge.channels.system_priority != 32768:
+            lines.append(f"lacp system-priority {bridge.channels.system_priority}")
+        lines += [f"no spanning-tree vlan {v}" for v in sorted(bridge.stp.disabled)]
+        lines += [f"spanning-tree vlan {v} priority {p}" for v, p in sorted(bridge.stp.priorities.items())]
+        for vlan in sorted(bridge.vlans.values(), key=lambda v: v.id):
+            if vlan.id == 1:
+                continue
+            lines += ["!", f"vlan {vlan.id}"]
+            if vlan.name != f"VLAN{vlan.id:04d}":
+                lines.append(f" name {vlan.name}")
+            if vlan.shutdown:
+                lines.append(" shutdown")
+    lines.append("!")
+    # port-channels come first, so that loading this never copies their settings onto the cables
+    for iface in sorted(device.interfaces.values(), key=lambda i: not isinstance(i, PortChannel)):
+        lines += [f"interface {iface.name}", *(" " + line for line in _interface(device, iface)), "!"]
+    for route in device.stack.static_routes:
+        if route.source != "S":
+            continue
+        if device.kind == "switch" and route.network.prefixlen == 0 and route.next_hop:
+            lines.append(f"ip default-gateway {route.next_hop}")
+            continue
+        via = " ".join(str(v) for v in (route.interface and route.interface.name, route.next_hop) if v)
+        lines.append(f"ip route {route.network.network_address} {route.network.netmask} {via}"
+                     + (f" {route.distance}" if route.distance != 1 else ""))
+    return "\n".join([*lines, *_nat(device), *_access_lists(device), "!", "end"])
+
+
+def _nat(device: "CiscoDevice") -> list[str]:
+    if device.kind != "router":
+        return []
+    nat, start = device.stack.gate.nat, "ip nat inside source"
+    out = [f"ip nat translation {name} {seconds}" for name, seconds in nat.timeouts.items()
+           if seconds != TIMEOUTS[name]]
+    out += [f"ip nat pool {p.name} {p.first} {p.last} prefix-length {p.prefix}" for p in nat.pools.values()]
+    for rule in nat.dynamics:
+        to = f"interface {rule.interface}" if rule.interface else f"pool {rule.pool}"
+        out.append(f"{start} list {rule.access_list} {to}" + " overload" * rule.overload)
+    for s in nat.statics:
+        shown = f"interface {s.shown}" if isinstance(s.shown, str) else str(s.shown)
+        ports = (f"{PROTOCOLS[s.proto]} ", f" {s.local_port}", f" {s.shown_port}") if s.proto else ("", "", "")
+        out.append(f"{start} static {ports[0]}{s.local}{ports[1]} {shown}{ports[2]}")
+    return out
+
+
+def _access_lists(device: "CiscoDevice") -> list[str]:
+    out = []
+    for access_list in device.access_lists.values():
+        numbered = access_list.name.isdigit()
+        start = f"access-list {access_list.name} " if numbered else " "
+        if not numbered:
+            out += ["!", f"ip access-list {'extended' if access_list.extended else 'standard'} {access_list.name}"]
+        for _, rule in access_list:
+            out += [f"{start}remark {text}" for text in rule.remarks]
+            out.append(start + rule.text(access_list.extended))
+        out += [f"{start}remark {text}" for text in access_list.remarks]
+        out += ["!"] * (not numbered)
+    return out
+
+
+def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
+    out = []
+    if iface.description:
+        out.append(f"description {iface.description}")
+    if isinstance(iface, SubInterface) and iface.vlan:
+        out.append(f"encapsulation dot1Q {iface.vlan}")
+    if isinstance(iface, Port) and iface.switched:
+        if iface.access_vlan != 1:
+            out.append(f"switchport access vlan {iface.access_vlan}")
+        if iface.native_vlan != 1:
+            out.append(f"switchport trunk native vlan {iface.native_vlan}")
+        if iface.allowed_vlans is not None:
+            out.append(f"switchport trunk allowed vlan {vlan_ranges(iface.allowed_vlans)}")
+        if iface.mode == "trunk":
+            out.append("switchport mode trunk")
+        if iface.portfast:
+            out.append("spanning-tree portfast")
+        if iface.bpduguard:
+            out.append("spanning-tree bpduguard enable")
+        if iface.stp_cost is not None:
+            out.append(f"spanning-tree cost {iface.stp_cost}")
+        if iface.stp_priority != 128:
+            out.append(f"spanning-tree port-priority {iface.stp_priority}")
+        out += _security(iface)
+    else:
+        if isinstance(iface, Port) and device.kind == "layer3switch":
+            out.append("no switchport")
+        if iface.name in device.dhcp_clients:
+            out.append("ip address dhcp")
+        elif iface.address:
+            out.append(f"ip address {iface.ip} {iface.address.netmask}")
+        else:
+            out.append("no ip address")
+        out += [f"ip access-group {name} {way}" for name, way in ((iface.access_in, "in"), (iface.access_out, "out"))
+                if name]
+        if iface.nat:
+            out.append(f"ip nat {iface.nat}")
+    if isinstance(iface, Port):
+        out += [f"no {words}" for words, on in (("cdp enable", iface.cdp), ("lldp transmit", iface.lldp_transmit),
+                                                ("lldp receive", iface.lldp_receive)) if not on]
+    if isinstance(iface, Port) and iface.lacp_priority != 32768:
+        out.append(f"lacp port-priority {iface.lacp_priority}")
+    if isinstance(iface, Port) and iface.member:
+        out.append(f"channel-group {iface.member.channel.number} mode {iface.member.mode}")
+    if iface.mtu != 1500:
+        out.append(f"ip mtu {iface.mtu}")
+    default_down = isinstance(iface, Port) and device.kind == "router" or isinstance(iface, Svi) and iface.vlan == 1
+    if not iface.admin_up:
+        out.append("shutdown")
+    elif default_down:
+        out.append("no shutdown")
+    return out
+
+
+def _security(port: Port) -> list[str]:
+    s, start = port.security, "switchport port-security"
+    if s.is_default:
+        return []
+    out = [f"{start} maximum {s.maximum}"] if s.maximum != 1 else []
+    if s.violation != "shutdown":
+        out.append(f"{start} violation {s.violation}")
+    if s.aging_minutes:
+        out.append(f"{start} aging time {s.aging_minutes}")
+    if s.aging_type != "absolute":
+        out.append(f"{start} aging type {s.aging_type}")
+    if s.sticky:
+        out.append(f"{start} mac-address sticky")
+    for mac, entry in s.addresses.items():
+        if entry.kind != "dynamic":
+            out.append(f"{start} mac-address {'sticky ' if entry.kind == 'sticky' else ''}{mac.cisco}")
+    return [*out, start] if s.enabled else out

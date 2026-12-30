@@ -1,0 +1,195 @@
+"""Matches abbreviated commands the way IOS does.
+
+A pattern is words and parameters: ``"ip address <ip> <mask>"``. Any word can be
+shortened while it stays unambiguous.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from ..addresses import Mac, is_ip, to_ip
+from ..access_lists import FIREWALL_TCP_PORTS, UDP_PORTS, is_number
+from ..errors import (InvalidMacError, AmbiguousCommandError, IncompleteCommandError, InvalidInputError)
+from ..interfaces import KINDS, full_name
+
+_KIND_WORDS = [k.lower() for k in KINDS]
+
+
+def _number(low: int, high: int) -> Callable[[str], int]:
+    def parse(text: str) -> int:
+        if not text.isdigit() or not low <= int(text) <= high:
+            raise ValueError
+        return int(text)
+    return parse
+
+
+def _interface(text: str) -> str:
+    name = full_name(text)
+    if not re.match(rf"({'|'.join(KINDS)})\d", name):
+        raise ValueError
+    return name
+
+
+def _mask(text: str) -> int:
+    """A netmask as a prefix length."""
+    bits = f"{int(to_ip(text)):032b}" if is_ip(text) else "01"
+    if "01" in bits:
+        raise ValueError
+    return bits.count("1")
+
+
+def _mac(text: str) -> Mac:
+    try:
+        return Mac(text)
+    except InvalidMacError:
+        raise ValueError from None
+
+
+def _ip(text: str) -> Any:
+    if not is_ip(text):
+        raise ValueError
+    return to_ip(text)
+
+
+def _port(text: str) -> int:
+    return {**UDP_PORTS, **FIREWALL_TCP_PORTS}.get(text.lower()) or _number(1, 65535)(text)
+
+
+def _list_number(text: str) -> str:
+    if is_number(text) is None:
+        raise ValueError
+    return text
+
+
+def _zero(parse: Callable[[str], Any]) -> Callable[[str], Any]:
+    """Firewalls let you write 0 for 0.0.0.0."""
+    return lambda text: parse("0.0.0.0" if text == "0" else text)
+
+
+PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
+    "ip": (_ip, "A.B.C.D"), "mask": (_mask, "A.B.C.D  mask"), "word": (str, "WORD"),
+    "line": (str, "LINE"), "iface": (_interface, "Interface name"), "vlan": (_number(1, 4094), "<1-4094>"),
+    "loop": (_number(0, 2147483647), "<0-2147483647>"), "distance": (_number(1, 255), "<1-255>"),
+    "priority": (_number(0, 61440), "<0-61440>"), "cost": (_number(1, 200000000), "<1-200000000>"),
+    "portprio": (_number(0, 240), "<0-240>"), "mtu": (_number(68, 1500), "<68-1500>"),
+    "days": (_number(0, 365), "<0-365>"), "hours": (_number(0, 23), "<0-23>"),
+    "minutes": (_number(0, 59), "<0-59>"), "count": (_number(1, 100000), "<1-100000>"),
+    "group": (_number(1, 48), "<1-48>  Channel group number"), "lacpprio": (_number(0, 65535), "<0-65535>"),
+    "securemax": (_number(1, 8192), "<1-8192>"), "aging": (_number(0, 1440), "<0-1440>  minutes"),
+    "seconds": (_number(5, 254), "<5-254>  seconds"), "holdtime": (_number(10, 255), "<10-255>  seconds"),
+    "mac": (_mac, "H.H.H"), "port": (_port, "<1-65535>  port number or name"),
+    "aclnumber": (_list_number, "<1-199>, <1300-2699>  access list number"),
+    "sequence": (_number(1, 2147483647), "<1-2147483647>  sequence number"),
+    "timeout": (_number(1, 2147483), "<1-2147483>  seconds"), "level": (_number(0, 100), "<0-100>  security level"),
+    "netip": (_zero(_ip), "A.B.C.D"), "netmask": (_zero(_mask), "A.B.C.D  mask"),
+    "icmpnumber": (_number(0, 255), "<0-255>  ICMP type or code"),
+    "prefix": (_number(1, 32), "<1-32>"),
+    "size": (_number(36, 18024), "<36-18024>"),
+}
+
+
+@dataclass(frozen=True)
+class Command:
+    pattern: str
+    handler: Callable[..., Any]
+    only: str = ""  # device kinds this exists on; empty means all
+    helper: "Callable[[str], list[str]] | None" = None  # what ? shows inside a <line>
+
+    @property
+    def words(self) -> list[str]:
+        return self.pattern.split()
+
+    def on(self, kind: str) -> bool:
+        return not self.only or kind in self.only.split(",")
+
+
+@dataclass
+class Token:
+    text: str
+    column: int
+
+
+def tokenize(line: str) -> list[Token]:
+    """Split into words, joining "gig 0/1" into one interface name."""
+    tokens = [Token(m.group(), m.start()) for m in re.finditer(r"\S+", line)]
+    out: list[Token] = []
+    for token in tokens:
+        if out and re.fullmatch(r"\d+(/\d+)+(\.\d+)?", token.text) and out[-1].text.isalpha() \
+                and any(w.startswith(out[-1].text.lower()) for w in _KIND_WORDS):
+            out[-1] = Token(out[-1].text + token.text, out[-1].column)
+        else:
+            out.append(token)
+    return out
+
+
+def _is_param(word: str) -> bool:
+    return word.startswith("<")
+
+
+def _narrow(candidates: list[tuple[Command, list[Any]]], token: Token, position: int, rest: str,
+            ) -> list[tuple[Command, list[Any]]]:
+    words = [(c, args, c.words[position]) for c, args in candidates if len(c.words) > position]
+    text = token.text.lower()
+    exact = [(c, a) for c, a, w in words if w == text]
+    if exact:
+        return exact
+    keywords = [(c, a, w) for c, a, w in words if not _is_param(w) and w.startswith(text)]
+    if len({w for _, _, w in keywords}) > 1:
+        raise AmbiguousCommandError(token.text)
+    if keywords:
+        return [(c, a) for c, a, _ in keywords]
+    found = []
+    for command, args, word in words:
+        if _is_param(word):
+            name = word[1:-1]
+            try:
+                found.append((command, [*args, PARAMS[name][0](rest if name == "line" else token.text)]))
+            except ValueError:
+                pass
+    return found
+
+
+def match(commands: list[Command], line: str) -> tuple[Command, list[Any]]:
+    """Find the command and its arguments. Raises a TerminalError when there is no single match."""
+    tokens = tokenize(line)
+    candidates: list[tuple[Command, list[Any]]] = [(c, []) for c in commands]
+    for position, token in enumerate(tokens):
+        following = _narrow(candidates, token, position, line[token.column:].rstrip())
+        if not following:
+            raise InvalidInputError(line, column=token.column, position=position)
+        lines = [f for f in following if f[0].words[position] == "<line>"]
+        if lines:
+            return lines[0]
+        candidates = following
+    for command, args in candidates:
+        if len(command.words) == len(tokens):
+            return command, args
+    raise IncompleteCommandError(line)
+
+
+def complete(commands: list[Command], line: str) -> list[tuple[str, str]]:
+    """What ``?`` shows: the words that could come next."""
+    partial = bool(line) and not line.endswith(" ")
+    tokens = tokenize(line)
+    last = tokens.pop().text.lower() if partial and tokens else ""
+    candidates: list[tuple[Command, list[Any]]] = [(c, []) for c in commands]
+    for position, token in enumerate(tokens):
+        candidates = _narrow(candidates, token, position, token.text)
+        helper = next((c.helper for c, _ in candidates if c.helper and c.words[position] == "<line>"), None)
+        if helper:
+            return [(word, "") for word in helper(line[token.column:])]
+    found: dict[str, str] = {}
+    for command, _ in candidates:
+        if len(command.words) == len(tokens):
+            found["<cr>"] = ""
+            continue
+        word = command.words[len(tokens)]
+        if word == "<line>" and command.helper:
+            found.update((option, "") for option in command.helper(last))
+        elif _is_param(word):
+            found[PARAMS[word[1:-1]][1]] = ""
+        elif word.startswith(last):
+            found[word] = ""
+    return sorted(found.items(), key=lambda item: (item[0] == "<cr>", item[0]))

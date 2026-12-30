@@ -1,0 +1,159 @@
+"""Reading and rewriting the addresses and ports of packets passing through.
+
+Checksums are adjusted for what changed rather than worked out afresh
+(RFC 1624), so a packet that was damaged on the way stays damaged.
+"""
+from __future__ import annotations
+
+import struct
+from dataclasses import replace
+from ipaddress import IPv4Address
+from typing import TYPE_CHECKING, Callable, NamedTuple
+
+from .packets import ICMP, TCP, UDP, Icmp, IPv4
+
+if TYPE_CHECKING:
+    from .interfaces import Interface
+
+Endpoint = tuple[IPv4Address, int]  # the port is an echo's identifier for ICMP, and 0 where there is none
+PROTOCOLS = {ICMP: "icmp", TCP: "tcp", UDP: "udp", 47: "gre", 50: "esp", 89: "ospf"}
+FIN, SYN, RST, ACK = 1, 2, 4, 16
+
+
+class Flow(NamedTuple):
+    proto: int
+    src: Endpoint
+    dst: Endpoint
+
+    @property
+    def back(self) -> "Flow":
+        return Flow(self.proto, self.dst, self.src)
+
+
+def _echo(proto: int, data: bytes) -> bool:
+    return proto == ICMP and len(data) >= 8 and data[0] in (Icmp.ECHO_REQUEST, Icmp.ECHO_REPLY)
+
+
+def flow_of(packet: IPv4) -> Flow:
+    """Who is talking to whom. Only meaningful for whole packets and first fragments."""
+    data, sport, dport = packet.payload, 0, 0
+    if packet.proto in (TCP, UDP) and len(data) >= 4:
+        sport, dport = struct.unpack("!HH", data[:4])
+    elif _echo(packet.proto, data):
+        sport = dport = int.from_bytes(data[4:6], "big")
+    return Flow(packet.proto, (packet.src, sport), (packet.dst, dport))
+
+
+def tcp_flags(packet: IPv4) -> int:
+    return packet.payload[13] if packet.proto == TCP and len(packet.payload) >= 14 else 0
+
+
+def is_error(packet: IPv4) -> bool:
+    return packet.proto == ICMP and packet.payload[:1] in (b"\x03", b"\x0b")
+
+
+def is_request(packet: IPv4) -> bool:
+    return packet.proto == ICMP and packet.payload[:1] == b"\x08"
+
+
+def quoted_flow(packet: IPv4) -> Flow:
+    """The conversation an ICMP error is about, as the packet that caused it was travelling."""
+    return flow_of(IPv4.decode(Icmp.decode(packet.payload).payload, quoted=True))
+
+
+def _adjust(data: bytearray, at: int, old: bytes, new: bytes) -> None:
+    """RFC 1624: move a checksum by the difference between the old and new bytes."""
+    if len(data) < at + 2:
+        return  # an ICMP error quotes too little of a TCP segment to reach its checksum
+    count = f"!{len(old) // 2}H"
+    total = ~int.from_bytes(data[at:at + 2], "big") & 0xFFFF
+    total += sum(~word & 0xFFFF for word in struct.unpack(count, old)) + sum(struct.unpack(count, new))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    data[at:at + 2] = (~total & 0xFFFF).to_bytes(2, "big")
+
+
+def _patch(proto: int, data: bytearray, old: Flow, new: Flow) -> None:
+    """Change the ports in ``data``, and the checksum that covers the addresses too."""
+    if proto in (TCP, UDP) and len(data) >= 4:
+        before = old.src[0].packed + old.dst[0].packed + bytes(data[:4])
+        data[:4] = struct.pack("!HH", new.src[1], new.dst[1])
+        after = new.src[0].packed + new.dst[0].packed + bytes(data[:4])
+        if proto == TCP:
+            _adjust(data, 16, before, after)
+        elif data[6:8] != b"\0\0":  # zero means the sender did not use a checksum
+            _adjust(data, 6, before, after)
+            if data[6:8] == b"\0\0":
+                data[6:8] = b"\xff\xff"
+    elif _echo(proto, data):
+        before = bytes(data[4:6])
+        data[4:6] = (new.src[1] if new.src[1] != old.src[1] else new.dst[1]).to_bytes(2, "big")
+        _adjust(data, 2, before, bytes(data[4:6]))
+
+
+def rewrite(packet: IPv4, *, src: Endpoint | None = None, dst: Endpoint | None = None) -> IPv4:
+    """A copy with a new source, destination or both. It remembers how the packet arrived."""
+    old = flow_of(packet)
+    new = Flow(packet.proto, src or old.src, dst or old.dst)
+    if new == old:
+        return packet
+    data = bytearray(packet.payload)
+    _patch(packet.proto, data, old, new)
+    return replace(packet, src=new.src[0], dst=new.dst[0], payload=bytes(data),
+                   came_as=packet.came_as or packet)
+
+
+def rewrite_error(packet: IPv4, *, src: IPv4Address | None = None, dst: IPv4Address | None = None,
+                  about_src: Endpoint | None = None, about_dst: Endpoint | None = None) -> IPv4:
+    """The same for an ICMP error, including the packet it quotes."""
+    icmp = Icmp.decode(packet.payload)
+    raw = bytearray(icmp.payload)
+    old = quoted_flow(packet)
+    new = Flow(old.proto, about_src or old.src, about_dst or old.dst)
+    header = (raw[0] & 15) * 4
+    before = bytes(raw[12:20])
+    raw[12:20] = new.src[0].packed + new.dst[0].packed
+    _adjust(raw, 10, before, bytes(raw[12:20]))
+    body = raw[header:]
+    _patch(old.proto, body, old, new)
+    raw[header:] = body
+    return replace(packet, src=src or packet.src, dst=dst or packet.dst,
+                   payload=replace(icmp, payload=bytes(raw)).encode(), came_as=packet.came_as or packet)
+
+
+def pick_port(wanted: int, taken: Callable[[int], bool]) -> int | None:
+    """Keep the port if it is free, or else find one in the same range, as real address sharing does."""
+    if not taken(wanted):
+        return wanted
+    low, high = (1, 511) if wanted < 512 else (512, 1023) if wanted < 1024 else (1024, 65535)
+    return next((port for port in range(low, high + 1) if not taken(port)), None)
+
+
+class Gate:
+    """Watches every packet a device receives or forwards, and may change or refuse it.
+
+    Routers use one for access lists and NAT, firewalls and home routers for
+    their rules. Returning None from ``arriving`` or ``leaving`` ends the packet.
+    """
+
+    def arriving(self, packet: IPv4, iface: "Interface") -> IPv4 | None:
+        """Before the device decides whether the packet is for itself or for forwarding."""
+        return packet
+
+    def leaving(self, packet: IPv4, came_in: "Interface", iface: "Interface") -> IPv4 | None:
+        """Once the way out is known. Packets the device makes itself skip this."""
+        return packet
+
+    def answers_for(self, ip: IPv4Address, iface: "Interface") -> bool:
+        """True for addresses to claim with ARP although no interface has them."""
+        return False
+
+    def port_in_use(self, port: int) -> bool:
+        """True when someone else's traffic borrows this port on one of the device's own addresses."""
+        return False
+
+    def address_gone(self, ip: IPv4Address) -> None:
+        """An interface lost this address."""
+
+    def reset(self) -> None:
+        """Lose everything a power cut would lose."""

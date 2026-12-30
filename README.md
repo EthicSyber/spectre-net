@@ -1,3 +1,5 @@
+![spectre-net: two simulated networks of routers, switches, servers and PCs, with small ghosts among them](https://raw.githubusercontent.com/EthicSyber/spectre-net/main/assets/banner.jpg)
+
 # spectre-net
 
 spectre-net is a lightweight network simulator for Python. Build networks from simulated PCs, switches, routers and

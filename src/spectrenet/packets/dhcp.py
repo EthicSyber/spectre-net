@@ -30,6 +30,8 @@ class DhcpMessage:
     lease: int | None = None
     hostname: str = ""
     domain: str = ""
+    tftp: tuple[IPv4Address, ...] = ()  # option 150: where phones fetch their settings
+    agent: bytes = b""  # option 82: which switch port the request came in on
 
     def encode(self) -> bytes:
         op = 2 if self.kind in (OFFER, ACK, NAK) else 1
@@ -48,6 +50,10 @@ class DhcpMessage:
         for number, text in ((12, self.hostname), (15, self.domain)):
             if text:
                 options.append((number, text.encode()))
+        if self.tftp:
+            options.append((150, b"".join(a.packed for a in self.tftp)))
+        if self.agent:
+            options.append((82, self.agent))
         return (fixed + _COOKIE
                 + b"".join(pack("DHCP", "!BB", n, len(v)) + v for n, v in options) + b"\xff")
 
@@ -71,19 +77,31 @@ class DhcpMessage:
         for number in (1, 50, 51, 54):
             if number in options and len(options[number]) != 4:
                 raise MalformedPacketError(f"DHCP: option {number} must hold 4 bytes")
-        if len(options.get(3, b"")) % 4 or len(options.get(6, b"")) % 4:
+        if len(options.get(3, b"")) % 4 or len(options.get(6, b"")) % 4 or len(options.get(150, b"")) % 4:
             raise MalformedPacketError("DHCP: address options must hold whole addresses")
 
         def ip(number: int) -> IPv4Address | None:
             return IPv4Address(options[number][:4]) if options.get(number) else None
 
-        dns = options.get(6, b"")
+        def ips(number: int) -> tuple[IPv4Address, ...]:
+            data = options.get(number, b"")
+            return tuple(IPv4Address(data[n:n + 4]) for n in range(0, len(data), 4))
+
         return cls(
             kind=options[53][0], xid=struct.unpack("!I", data[4:8])[0], client_mac=Mac(data[28:34]),
             client_ip=IPv4Address(data[12:16]), your_ip=IPv4Address(data[16:20]),
             relay_ip=IPv4Address(data[24:28]), requested_ip=ip(50), server_id=ip(54),
             netmask=ip(1), router=ip(3),
-            dns=tuple(IPv4Address(dns[n:n + 4]) for n in range(0, len(dns), 4)),
+            dns=ips(6),
             lease=struct.unpack("!I", options[51])[0] if 51 in options else None,
             hostname=options.get(12, b"").decode("utf-8", "replace"),
-            domain=options.get(15, b"").decode("utf-8", "replace"))
+            domain=options.get(15, b"").decode("utf-8", "replace"), tftp=ips(150), agent=options.get(82, b""))
+
+
+def agent_information(vlan: int, port: int, switch: Mac) -> bytes:
+    """Option 82 as many switches write it: the VLAN and port a request came in on, and which switch says so."""
+    return b"\1\6\0\4" + vlan.to_bytes(2, "big") + bytes([0, port % 256]) + b"\2\x08\0\6" + switch.packed
+
+
+def agent_switch(agent: bytes) -> Mac | None:
+    return Mac(agent[12:18]) if len(agent) == 18 and agent[8:12] == b"\2\x08\0\6" else None

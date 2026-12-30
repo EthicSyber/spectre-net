@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from .addresses import Mac
 from .channels import Channels
+from .mirror import Mirror
 from .errors import ConfigurationError, PacketDecodeError, VlanError
 from .interfaces import Port, PortChannel, Svi, check_vlan
 from .packets import Ethernet
 from .packets.stp import IEEE_MAC, PVST_MAC, Bpdu
+from .qos import Qos
+from .snooping import Snooping
 from .spanning_tree import SpanningTree
+from .storm import StormControl
 
 if TYPE_CHECKING:
     from .devices import Device
@@ -38,12 +42,14 @@ class Bridge:
         self.mac_table: dict[tuple[int, Mac], MacEntry] = {}
         self.stp = SpanningTree(self)
         self.channels = Channels(self)
+        self.snooping, self.storm = Snooping(self), StormControl(self)
+        self.qos, self.mirror = Qos(self), Mirror(self)
 
     @property
     def ports(self) -> list[Port]:
         """Switch ports that stand on their own. A bundled port is represented by its port-channel."""
         return [i for i in self.device.interfaces.values() if isinstance(i, Port) and i.switched
-                and (i.member is None or i.member.state == "standalone")]
+                and not i.monitoring and (i.member is None or i.member.state == "standalone")]
 
     # --- configuration -----------------------------------------------------
     def add_vlan(self, vlan: int, name: str | None = None) -> Vlan:
@@ -71,7 +77,8 @@ class Bridge:
             raise ConfigurationError(f"Command rejected: port security is enabled on {port.name}.")
         targets = [port] + ([m.port for m in port.members] if isinstance(port, PortChannel) else [])
         for target in targets:
-            if settings.get("access_vlan", target.access_vlan) != target.access_vlan:
+            if any(settings.get(name, getattr(target, name)) != getattr(target, name)
+                   for name in ("access_vlan", "voice_vlan")):
                 target.security.clear("dynamic")
             for name, value in settings.items():
                 setattr(target, name, value)
@@ -107,9 +114,9 @@ class Bridge:
     def secured(self, vlan: int, mac: Mac) -> Port | None:
         """The port this address is tied to by port security, if any."""
         for port in self.ports:
-            if port.security.enabled and port.access_vlan == vlan and port.is_up:
+            if port.security.enabled and port.carries(vlan) and port.is_up:
                 port.security.expire()
-                if mac in port.security.addresses:
+                if port.security.holds(mac, vlan):
                     return port
         return None
 
@@ -125,7 +132,8 @@ class Bridge:
 
     def entries(self) -> list[tuple[int, Mac, Port]]:
         found = [(v, m, self.lookup(v, m)) for v, m in list(self.mac_table)]
-        found += [(p.access_vlan, m, p) for p in self.ports if p.security.active for m in p.security.addresses]
+        found += [(p.security.vlan(e), m, p) for p in self.ports if p.security.active
+                  for m, e in p.security.addresses.items()]
         return sorted({(v, m, p) for v, m, p in found if p}, key=lambda e: (e[0], e[1].value))
 
     def flush(self, *, vlan: int | None = None, port: Port | None = None, mac: Mac | None = None,
@@ -146,8 +154,8 @@ class Bridge:
                 self._drop(port, str(exc))
             return
         if port.mode == "access":
-            vlan = port.access_vlan
-            if frame.vlan not in (None, vlan):
+            vlan = frame.vlan or port.access_vlan
+            if not port.carries(vlan):
                 self._drop(port, f"tagged for VLAN {frame.vlan} on an access port")
                 return
         else:
@@ -158,10 +166,13 @@ class Bridge:
         if not self.usable(vlan):
             self._drop(port, f"VLAN {vlan} does not exist or is shut down")
             return
+        if port.guard.storm and not self.storm.admit(port, frame):
+            self._drop(port, "storm control")
+            return
         state = self.stp.state(port, vlan)
         if port.security.enabled:
             if state in ("learning", "forwarding") and not frame.src.is_group \
-                    and not port.security.admit(frame.src):
+                    and not port.security.admit(frame.src, vlan):
                 self._drop(port, f"port security: {frame.src} is not allowed here")
                 return
         elif state in ("learning", "forwarding") and not frame.src.is_group \
@@ -173,24 +184,40 @@ class Bridge:
         if state != "forwarding":
             self._drop(port, f"spanning tree is {state}")
             return
-        self.forward(port, vlan, replace(frame, vlan=None))
+        frame = self.qos.classify(port, replace(frame, vlan=None))
+        checked = self.snooping.admit(port, vlan, frame)
+        if checked is None:
+            self._drop(port, "DHCP snooping, ARP inspection or source guard")
+            return
+        self._deliver(vlan, frame)
+        self._send_on(port, vlan, *checked)
 
-    def forward(self, came_in: Port | None, vlan: int, frame: Ethernet) -> None:
-        """Send a frame on in one VLAN. ``came_in`` is None for the switch's own frames."""
-        if came_in is not None:
-            svi = self.device.interfaces.get(f"Vlan{vlan}")
-            if svi and svi.is_up and (frame.dst.is_group or frame.dst == svi.mac):
-                svi.counters["rx_packets"] += 1
-                self.device.stack.receive(svi, frame.ethertype, frame.payload,
-                                          broadcast=frame.dst.is_group)
-            if frame.dst == self.device.base_mac:
-                return
+    def forward(self, came_in: None, vlan: int, frame: Ethernet) -> None:
+        """Send one of the switch's own frames into a VLAN."""
+        checked = self.snooping.admit(came_in, vlan, frame)
+        if checked:
+            self._send_on(came_in, vlan, *checked)
+
+    def _deliver(self, vlan: int, frame: Ethernet) -> None:
+        """Hand a frame to the switch itself, if it is for its interface in this VLAN."""
+        svi = self.device.interfaces.get(f"Vlan{vlan}")
+        if svi and svi.is_up and (frame.dst.is_group or frame.dst == svi.mac):
+            svi.counters["rx_packets"] += 1
+            self.device.stack.receive(svi, frame.ethertype, frame.payload, broadcast=frame.dst.is_group)
+
+    def _send_on(self, came_in: Port | None, vlan: int, frame: Ethernet,
+                 allowed: "Callable[[Port], bool] | None" = None) -> None:
+        """Out of the port where the receiver lives, or all of them if nobody knows."""
+        if came_in is not None and frame.dst == self.device.base_mac:
+            return
         known = None if frame.dst.is_group else self.lookup(vlan, frame.dst)
         for port in [known] if known else self.ports:
             if port is came_in or not port.is_up or not port.carries(vlan) \
                     or not self.stp.forwarding(port, vlan):
                 continue
-            tagged = port.mode == "trunk" and vlan != port.native_vlan
+            if allowed and not allowed(port) or came_in is not None and came_in.protected and port.protected:
+                continue
+            tagged = vlan != (port.native_vlan if port.mode == "trunk" else port.access_vlan)
             port.send_frame(replace(frame, vlan=vlan if tagged else None))
 
     def _drop(self, port: Port, reason: str) -> None:
@@ -205,3 +232,5 @@ class Bridge:
     def reset(self) -> None:
         self.mac_table.clear()
         self.stp.reset()
+        self.snooping.reset()
+        self.storm.reset()

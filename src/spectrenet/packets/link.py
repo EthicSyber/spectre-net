@@ -21,6 +21,7 @@ class Ethernet:
     ethertype: int
     payload: bytes
     vlan: int | None = None
+    priority: int = 0  # 802.1p, 0 to 7. It travels in the VLAN tag, so an untagged frame loses it.
 
     def encode(self) -> bytes:
         """Wire bytes, padded to the 60-byte minimum and ending in the CRC."""
@@ -28,7 +29,7 @@ class Ethernet:
         if self.vlan is not None:
             if not 1 <= self.vlan <= 4094:
                 raise PacketEncodeError(f"Ethernet: VLAN {self.vlan} is out of range")
-            head += pack("Ethernet", "!HH", ETH_VLAN, self.vlan)
+            head += pack("Ethernet", "!HH", ETH_VLAN, (self.priority & 7) << 13 | self.vlan)
         body = (head + pack("Ethernet", "!H", self.ethertype) + self.payload).ljust(60, b"\0")
         return body + struct.pack("<I", zlib.crc32(body))
 
@@ -38,13 +39,13 @@ class Ethernet:
         body, crc = data[:-4], struct.unpack("<I", data[-4:])[0]
         if zlib.crc32(body) != crc:
             raise ChecksumError("Ethernet: CRC mismatch, the frame was damaged on the wire")
-        kind, start, vlan = struct.unpack("!H", body[12:14])[0], 14, None
+        kind, start, vlan, priority = struct.unpack("!H", body[12:14])[0], 14, None, 0
         if kind == ETH_VLAN:
             tag, kind = struct.unpack("!HH", body[14:18])
-            vlan, start = tag & 0x0FFF, 18
+            vlan, priority, start = tag & 0x0FFF, tag >> 13, 18
             if not 1 <= vlan <= 4094:
                 raise MalformedPacketError(f"Ethernet: VLAN {vlan} is out of range")
-        return cls(Mac(body[:6]), Mac(body[6:12]), kind, body[start:], vlan)
+        return cls(Mac(body[:6]), Mac(body[6:12]), kind, body[start:], vlan, priority)
 
 
 @dataclass(frozen=True)

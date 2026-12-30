@@ -9,6 +9,7 @@ from .errors import ConfigurationError, SpectreError
 from .home import HomeRouter
 from .labs import LABS
 from .network import Network
+from .phones import Phone
 from .terminal import Terminal
 
 HELP = """Lab commands:
@@ -16,6 +17,8 @@ HELP = """Lab commands:
   links                   list the cables and any faults
   use NAME                open a device's terminal ("exit" comes back here)
   look NAME               see a hub's lights, a printer's panel and so on
+  call A B [SECONDS]      phone somebody by name or number, such as "call phone1 1002";
+                          "dial A B" leaves the call open until "hangup A"
   forward ROUTER PORT NAME [PORT]
                           let the internet reach a PC behind a home router, such as
                           "forward home 8080 pc1 80"; "forward home 8080 off" stops it
@@ -87,6 +90,8 @@ class Shell:
             if not isinstance(printer, Printer):
                 return f"{printer.name} is not a printer."
             printer.refill()
+        elif word in ("call", "dial", "hangup"):
+            return self._call(word, *args)
         elif word == "forward":
             self._forward(*args)
         elif word in ("unplug", "plug"):
@@ -99,6 +104,10 @@ class Shell:
             getattr(net.faults, word)(args[0], args[1], float(args[2]))
         elif word == "power" and args[1] in ("on", "off"):
             getattr(net.faults, f"power_{args[1]}")(args[0])
+            if args[1] == "on" and not net[args[0]].powered:
+                net.run(1)
+                if not net[args[0]].powered:
+                    return f"{args[0]} gets its power from its network cable, and none is coming."
         elif word == "fix":
             net.faults.clear()
         elif word == "wait":
@@ -119,6 +128,35 @@ class Shell:
             return HELP
         return "Done."
 
+    def _phone(self, name: str) -> Phone:
+        phone = self.net[name]
+        if not isinstance(phone, Phone):
+            raise ConfigurationError(f"{name} is not a phone")
+        return phone
+
+    def _call(self, word: str, caller: str, number: str = "", seconds: str = "10") -> str:
+        """Reports both ends, because a line can be clear one way and useless the other."""
+        phone = self._phone(caller)
+        if number in self.net:
+            number = self._phone(number).number or number
+        other = next((d for d in self.net.devices.values() if isinstance(d, Phone) and d.number == (
+            phone.leg.theirs if word == "hangup" and phone.leg else number)), None)
+        if word == "call":
+            phone.call(number, float(seconds))
+        elif word == "dial":
+            phone.dial(number)
+            self.net.run(5)
+            return phone.status()
+        elif not phone.leg:
+            return f"{caller} is not in a call."
+        else:
+            phone.hang_up()
+            self.net.run(0.5)
+        call = phone.calls[-1]
+        if not call.answered or other is None or not other.calls:
+            return str(call)
+        return (f"{call.seconds:.1f} s, {call.ended}.\n{caller} heard: {call.heard}\n"
+                f"{other.name} heard: {other.calls[-1].heard}")
 
     def _forward(self, router: str, port: str, target: str, to_port: str | None = None) -> None:
         device, (number, _, protocol) = self.net[router], port.partition("/")

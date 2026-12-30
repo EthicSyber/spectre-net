@@ -76,21 +76,27 @@ class Printer(Appliance):
 
 
 class Camera(Appliance):
-    """Streams made-up video over RTSP to anyone who asks. ``bitrate`` is in bits per second."""
+    """Streams made-up video over RTSP to anyone who asks. ``bitrate`` is in bits per second.
+
+    With ``adapter=False`` it takes its power from the network cable, so it needs a PoE port.
+    """
 
     kind = "camera"
     platform = "SIM-CAMERA"
+    power_class, watts = 3, 9.0
 
     def __init__(self, name: str, ip: str | None = "dhcp", gateway: str | None = None,
-                 dns: "str | list[str] | None" = None, *, bitrate: int = 500_000) -> None:
+                 dns: "str | list[str] | None" = None, *, bitrate: int = 500_000,
+                 adapter: bool = True) -> None:
         if not 10_000 <= bitrate <= 100_000_000:
             raise ConfigurationError("A camera's bitrate must be from 10 thousand to 100 million bits per second")
         super().__init__(name, ip, gateway, dns)
         self.video = RtspServer(self, bitrate)
+        self.adapter = self.powered = adapter
 
     @property
     def options(self) -> dict[str, Any]:
-        return {"bitrate": self.video.bitrate}
+        return {"bitrate": self.video.bitrate, "adapter": self.adapter}
 
     def power_off(self) -> None:
         self.video.stop_all()

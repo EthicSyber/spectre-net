@@ -11,6 +11,7 @@ from .packets import (ARP_REQUEST, ETH_ARP, ETH_IPV4, ICMP, TCP, UDP, Arp, DhcpM
                       Ethernet, Icmp, IPv4, TcpSegment, UdpDatagram)
 from .packets.dhcp import KINDS
 from .packets.discovery import CDP_MAC, ETH_LLDP, decode_cdp, decode_lldp
+from .packets.sip import SIP_PORT, Rtp, SipMessage
 from .packets.lacp import COLLECTING, ETH_SLOW, SYNC, Lacpdu
 from .packets.stp import IEEE_MAC, PVST_MAC, Bpdu
 
@@ -23,7 +24,7 @@ def describe(raw: bytes) -> tuple[str, str]:
     """The protocol and a tcpdump-style line for one encoded frame."""
     try:
         frame = Ethernet.decode(raw)
-        tag = f"vlan {frame.vlan}, " if frame.vlan else ""
+        tag = f"vlan {frame.vlan}, " + f"p {frame.priority}, " * bool(frame.priority) if frame.vlan else ""
         if frame.dst in (IEEE_MAC, PVST_MAC):
             bpdu = Bpdu.decode(frame.payload, frame.ethertype)
             if bpdu.tcn:
@@ -78,6 +79,14 @@ def _describe_ip(ip: IPv4) -> tuple[str, str]:
             if {udp.sport, udp.dport} <= {67, 68}:
                 dhcp = DhcpMessage.decode(udp.payload)
                 return "DHCP", f"{head}DHCP {KINDS[dhcp.kind].title()} from {dhcp.client_mac}, your IP {dhcp.your_ip}"
+            if SIP_PORT in (udp.sport, udp.dport):
+                return "SIP", f"{head}SIP: {SipMessage.decode(udp.payload).start}"
+            if 69 in (udp.sport, udp.dport) and udp.payload[:2] == b"\0\1":
+                return "TFTP", f"{head}TFTP, read {udp.payload[2:].split(bytes(1))[0].decode('latin-1')}"
+            if udp.payload[:1] == b"\x80" and udp.payload[1:2] in (b"\0", b"\x60") and udp.sport % 2 == 0:
+                rtp = Rtp.decode(udp.payload)
+                return "RTP", f"{head}RTP {'voice' if rtp.kind == 0 else 'video'}, seq {rtp.seq}, " \
+                              f"length {len(rtp.payload)}"
         except PacketError:
             pass
         return "UDP", f"{head}UDP, length {len(udp.payload)}"

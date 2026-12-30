@@ -98,6 +98,7 @@ def interfaces(d: "CiscoDevice", name: str | None = None) -> str:
         if isinstance(i, Port) and not isinstance(i, SubInterface):
             protocol += "" if i.err_disabled else " (connected)" if i.is_up and i.switched else \
                 " (notconnect)" if i.admin_up and i.switched else " (disabled)" if i.switched else ""
+            protocol = "down (monitoring)" if i.monitoring and i.is_up else protocol
         out.append(f"{i.name} is {status}, line protocol is {protocol}")
         if not isinstance(i, Loopback):
             out.append(f"  Hardware is {_hardware(i)}, "
@@ -116,14 +117,14 @@ def interfaces(d: "CiscoDevice", name: str | None = None) -> str:
         out += [f"     {c['rx_packets']} packets input, {c['rx_bytes']} bytes",
                 f"     {crc} input errors, {crc} CRC, 0 frame, 0 overrun, 0 ignored",
                 f"     {c['tx_packets']} packets output, {c['tx_bytes']} bytes",
-                f"     0 output errors, {c['collisions']} collisions"]
+                f"     0 output errors, {c['collisions']} collisions, {c['output_drops']} output drops"]
     return "\n".join(out)
 
 
 def interfaces_status(d: "CiscoDevice") -> str:
     rows = [("Port", "Name", "Status", "Vlan", "Duplex", "Speed", "Type")]
     for p in [*d.ports, *d.bridge.channels.all]:
-        state = ("err-disabled" if p.err_disabled else "disabled" if not p.admin_up
+        state = ("monitoring" if p.monitoring and p.is_up else "err-disabled" if p.err_disabled else "disabled" if not p.admin_up
                  else "connected" if p.is_up else "notconnect")
         vlan = "routed" if not p.switched else "trunk" if p.mode == "trunk" else p.access_vlan
         speed = str(p.speed // 1_000_000)
@@ -154,7 +155,7 @@ def interfaces_trunk(d: "CiscoDevice") -> str:
 def vlan(d: "CiscoDevice") -> str:
     rows = [("VLAN", "Name", "Status", "Ports"), ("-" * 4, "-" * 32, "-" * 9, "-" * 31)]
     for v in sorted(d.bridge.vlans.values(), key=lambda v: v.id):
-        ports = [p.short for p in d.bridge.ports if p.access_vlan == v.id
+        ports = [p.short for p in d.bridge.ports if v.id in (p.access_vlan, p.voice_vlan)
                  and not (p.mode == "trunk" and p.is_up)]
         lines = [", ".join(ports[i:i + 4]) for i in range(0, len(ports), 4)] or [""]
         rows.append((v.id, v.name, "act/lshut" if v.shutdown else "active", lines[0]))
@@ -372,7 +373,7 @@ def port_security_address(d: "CiscoDevice") -> str:
             since = e.learned if s.aging_type == "absolute" else e.seen
             ages = s.aging_minutes and e.kind == "dynamic"
             left = f"{s.aging_minutes - (d.clock.now - since) / 60:.0f}" if ages else "-"
-            rows.append((p.access_vlan, mac.cisco, kinds[e.kind], p.short, left))
+            rows.append((s.vlan(e), mac.cisco, kinds[e.kind], p.short, left))
     line = "-" * 77
     return f"               Secure Mac Address Table\n{line}\n{table(rows, (7, 17, 19, 10, 14))}\n{line}"
 
@@ -418,7 +419,7 @@ def cdp_neighbors(d: "CiscoDevice") -> str:
     rows += [(n.info.device, _spaced(n.port.name), f"{n.expires - d.clock.now:.0f}",
               " ".join(CAPABILITIES[c][0] for c in n.info.capabilities), n.info.platform, _spaced(n.info.port))
              for n in found]
-    return ("Capability Codes: R - Router, S - Switch, H - Host, I - IGMP\n\n"
+    return ("Capability Codes: R - Router, S - Switch, H - Host, I - IGMP, P - Phone\n\n"
             + table(rows, (17, 18, 11, 12, 12, 12)) + f"\n\nTotal cdp entries displayed : {len(found)}")
 
 
@@ -430,7 +431,7 @@ def lldp_neighbors(d: "CiscoDevice") -> str:
     rows += [(n.info.device, n.port.short, n.info.ttl,
               ",".join(CAPABILITIES[c][2] for c in n.info.capabilities if CAPABILITIES[c][2]), n.info.port)
              for n in found]
-    return ("Capability codes:\n    (R) Router, (B) Bridge, (S) Station\n\n"
+    return ("Capability codes:\n    (R) Router, (B) Bridge, (S) Station, (T) Telephone\n\n"
             + table(rows, (20, 15, 11, 16, 12)) + f"\n\nTotal entries displayed: {len(found)}")
 
 
@@ -453,6 +454,10 @@ def neighbor_detail(d: "CiscoDevice", protocol: str, only: str | None = None) ->
                 f"Holdtime : {n.expires - d.clock.now:.0f} sec", "", "Version :", i.description, ""]
         if i.vlan is not None:
             out.append(f"Native VLAN: {i.vlan}" if protocol == "CDP" else f"Vlan ID: {i.vlan}")
+        if i.voice_vlan is not None:
+            out.append(f"Voice VLAN: {i.voice_vlan}")
+        if i.watts is not None:
+            out.append(f"Power drawn: {i.watts:.3f} Watts")
         if protocol == "CDP":
             out.append(f"Duplex: {'half' if i.half_duplex else 'full'}")
     return "\n".join(out)

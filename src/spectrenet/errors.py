@@ -9,7 +9,7 @@ below it and nothing else::
     ├── SimulationError      the simulated clock was misused or ran away
     ├── NetworkError         a packet could not be sent
     ├── TransportError       a TCP connection failed
-    ├── ServiceError         DNS or DHCP failed
+    ├── ServiceError         DNS, DHCP or a phone call failed
     └── TerminalError        a typed command was not understood
 
 Every error carries a stable ``code``, a ``details`` dict and an optional
@@ -280,6 +280,11 @@ class DhcpError(ServiceError):
 class DhcpTimeoutError(DhcpError):
     """No DHCP server answered."""
     code = "service.dhcp.timeout"
+
+
+class VoiceError(ServiceError):
+    """A phone cannot make that call."""
+    code = "service.voice"
 
 
 # --- terminals -------------------------------------------------------------

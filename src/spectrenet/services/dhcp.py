@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Callable
 from ..addresses import LIMITED_BROADCAST, UNSPECIFIED, Mac, to_ip, to_network
 from ..clock import Timer
 from ..errors import (SpectreError, ConfigurationError, DhcpTimeoutError, NetworkError, PacketError)
-from ..packets.dhcp import (ACK, DISCOVER, NAK, OFFER, RELEASE, REQUEST, DhcpMessage)
+from ..packets.dhcp import (ACK, DISCOVER, NAK, OFFER, RELEASE, REQUEST, DhcpMessage, agent_switch)
 
 if TYPE_CHECKING:
     from ..devices import Device
@@ -25,13 +25,16 @@ class DhcpPool:
     dns: tuple[IPv4Address, ...] = ()
     domain: str = ""
     lease: int = 86400
+    tftp: tuple[IPv4Address, ...] = ()  # option 150, for phones
 
     @classmethod
     def make(cls, name: str, network: str, router: str | None = None, dns: "str | list[str] | None" = None,
-             domain: str = "", lease: int = 86400) -> "DhcpPool":
+             domain: str = "", lease: int = 86400,
+             tftp: "str | list[str] | None" = None) -> "DhcpPool":
         servers = [dns] if isinstance(dns, str) else dns or []
+        phones = [tftp] if isinstance(tftp, str) else tftp or []
         return cls(name, to_network(network), to_ip(router) if router else None,
-                   tuple(map(to_ip, servers)), domain, lease)
+                   tuple(map(to_ip, servers)), domain, lease, tuple(map(to_ip, phones)))
 
 
 @dataclass
@@ -49,6 +52,8 @@ class DhcpServer:
     pools: dict[str, DhcpPool] = field(default_factory=dict)
     excluded: list[tuple[IPv4Address, IPv4Address]] = field(default_factory=list)
     bindings: dict[IPv4Address, Binding] = field(default_factory=dict)
+
+    trust_agents: bool = True  # answer requests that a switch marked with option 82 but no relay sent on
 
     def __post_init__(self) -> None:
         self.socket = self.device.stack.udp_open(SERVER_PORT, self._receive)
@@ -95,6 +100,10 @@ class DhcpServer:
         except PacketError:
             return
         mac, now = message.client_mac, self.device.clock.now
+        if message.agent and message.relay_ip == UNSPECIFIED and not self.trust_agents \
+                and agent_switch(message.agent) != self.device.base_mac:
+            self.device.emit("dhcp.untrusted_relay", mac=mac, kind=message.kind)
+            return
         if message.kind == RELEASE:
             if message.client_ip in self.bindings and self.bindings[message.client_ip].mac == mac:
                 del self.bindings[message.client_ip]
@@ -127,11 +136,11 @@ class DhcpServer:
             self._reply(ACK, message, pool, iface, ip)
 
     def _reply(self, kind: int, to: DhcpMessage, pool: DhcpPool, iface: "Interface", ip: IPv4Address) -> None:
-        reply = DhcpMessage(kind, to.xid, to.client_mac, server_id=iface.ip)
+        reply = DhcpMessage(kind, to.xid, to.client_mac, server_id=iface.ip, agent=to.agent)
         if kind != NAK:
             reply = DhcpMessage(kind, to.xid, to.client_mac, your_ip=ip, server_id=iface.ip,
                                 netmask=pool.network.netmask, router=pool.router, dns=pool.dns,
-                                lease=pool.lease, domain=pool.domain)
+                                lease=pool.lease, domain=pool.domain, tftp=pool.tftp, agent=to.agent)
         self.socket.send(reply.encode(), LIMITED_BROADCAST, CLIENT_PORT, interface=iface)
 
 
@@ -184,11 +193,13 @@ class DhcpClient:
         self.state = "INIT"
 
     def interface_changed(self) -> None:
-        if self.iface.is_up:
-            self.start()
-        else:
-            self._cancel()
+        self._cancel()
+        if not self.iface.is_up:
             self.state = "INIT"
+        elif self.device.dhcp_wait:
+            self._after(self.device.dhcp_wait, self.start)
+        else:
+            self.start()
 
     def _cancel(self) -> None:
         for timer in self._timers:
@@ -268,6 +279,7 @@ class DhcpClient:
         self._after(lease, self._expired, background=True)
         self.device.emit("dhcp.bound", interface=self.iface.name, ip=message.your_ip, server=self.server)
         self._finish(None)
+        self.device.address_bound(self.iface, message)
 
     def _renew(self) -> None:
         self.state = "RENEWING"

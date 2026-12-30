@@ -69,12 +69,15 @@ class Discovery:
         address = port.ip or next((i.ip for i in sorted(
             self.device.interfaces.values(), key=lambda i: not isinstance(i, Svi)) if i.ip and i.is_up), None)
         vlan = (port.access_vlan if port.mode == "access" else port.native_vlan) if port.switched else None
+        voice = port.voice_vlan if port.switched and port.mode == "access" else None
         return Introduction(protocol, self.device.hostname, port.name if protocol == "CDP" else port.short,
                             self.platform, f"spectre-net simulated {self.device.kind}", self.capabilities, address,
-                            vlan, self.hold[protocol], self.device.base_mac, port.half_duplex)
+                            vlan, self.hold[protocol], self.device.base_mac, port.half_duplex, voice,
+                            self.device.watts if self.device.feed else None)
 
     def _send(self, protocol: str, port: Port, ttl: int | None = None) -> None:
-        if not (self.running[protocol] and port.is_up and (port.cdp if protocol == "CDP" else port.lldp_transmit)):
+        if not (self.running[protocol] and port.is_up and (port.cdp if protocol == "CDP" else port.lldp_transmit)) \
+                or port.monitoring:
             return
         info = self.describe(protocol, port)
         payload = (info if ttl is None else replace(info, ttl=ttl)).encode()
@@ -106,6 +109,7 @@ class Discovery:
         if key not in self._table:
             self.device.emit("neighbor.found", interface=port.name, protocol=protocol, name=info.device, port=info.port)
         self._table[key] = Neighbor(port, info, self.device.clock.now + info.ttl)
+        self.device.neighbor_heard(port, info)
         ours = self.describe(protocol, port).vlan
         if protocol == "CDP" and None not in (ours, info.vlan) and ours != info.vlan:
             self.device.emit("cdp.native_mismatch", interface=port.name, local=ours, remote=info.vlan,

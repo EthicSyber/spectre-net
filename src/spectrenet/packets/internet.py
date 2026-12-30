@@ -32,6 +32,7 @@ class IPv4:
     dont_fragment: bool = False
     more_fragments: bool = False
     offset: int = 0  # in bytes
+    dscp: int = 0  # how urgent it is, 0 to 63 (RFC 2474): 46 for voice, 24 for call signalling
     # Never on the wire: how the packet looked before the device handling it now translated its addresses.
     came_as: "IPv4 | None" = field(default=None, compare=False, repr=False)
 
@@ -49,7 +50,7 @@ class IPv4:
         if self.offset % 8:
             raise PacketEncodeError("IPv4: fragment offsets must be multiples of 8")
         flags = self.dont_fragment << 14 | self.more_fragments << 13 | self.offset // 8
-        head = pack("IPv4", "!BBHHHBBH", 0x45, 0, self.size, self.ident, flags,
+        head = pack("IPv4", "!BBHHHBBH", 0x45, self.dscp << 2, self.size, self.ident, flags,
                     self.ttl, self.proto, 0) + self.src.packed + self.dst.packed
         return head[:10] + struct.pack("!H", checksum(head)) + head[12:] + self.payload
 
@@ -57,7 +58,7 @@ class IPv4:
     def decode(cls, data: bytes, *, quoted: bool = False) -> "IPv4":
         """``quoted`` allows the shortened packets found inside ICMP errors."""
         need("IPv4", data, 20)
-        vihl, _, length, ident, flags, ttl, proto, _ = struct.unpack("!BBHHHBBH", data[:12])
+        vihl, tos, length, ident, flags, ttl, proto, _ = struct.unpack("!BBHHHBBH", data[:12])
         header = (vihl & 15) * 4
         if vihl >> 4 != 4 or header < 20 or length < header:
             raise MalformedPacketError("IPv4: bad version or header length")
@@ -65,7 +66,7 @@ class IPv4:
         if checksum(data[:header]):
             raise ChecksumError("IPv4: header checksum mismatch")
         return cls(IPv4Address(data[12:16]), IPv4Address(data[16:20]), proto, data[header:length],
-                   ttl, ident, bool(flags & 0x4000), bool(flags & 0x2000), (flags & 0x1FFF) * 8)
+                   ttl, ident, bool(flags & 0x4000), bool(flags & 0x2000), (flags & 0x1FFF) * 8, tos >> 2)
 
     def fragments(self, mtu: int) -> list["IPv4"]:
         """Split to fit ``mtu``. Offsets stay relative to the original packet."""

@@ -13,10 +13,11 @@ from .internet import checksum
 
 CDP_MAC, LLDP_MAC = Mac("01:00:0c:cc:cc:cc"), Mac("01:80:c2:00:00:0e")
 ETH_LLDP = 0x88CC
+_MED = b"\x00\x12\xbb"  # LLDP-MED: the additions for phones (ANSI/TIA-1057)
 _CDP_LLC = b"\xaa\xaa\x03\x00\x00\x0c\x20\x00"
 # capability: (IOS letter, CDP bit, LLDP letter, LLDP bit)
 CAPABILITIES = {"router": ("R", 0x01, "R", 0x10), "switch": ("S", 0x08, "B", 0x04), "igmp": ("I", 0x20, "", 0),
-                "host": ("H", 0x10, "S", 0x80)}
+                "host": ("H", 0x10, "S", 0x80), "phone": ("P", 0x80, "T", 0x20)}
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,8 @@ class Introduction:
     ttl: int = 180
     chassis: Mac = Mac(0)  # LLDP only
     half_duplex: bool = False  # CDP only
+    voice_vlan: int | None = None  # where a switch wants phones to put their calls
+    watts: float | None = None  # what a device that runs on power from the cable asks for
 
     def encode(self) -> bytes:
         return self._encode_cdp() if self.protocol == "CDP" else self._encode_lldp()
@@ -46,6 +49,10 @@ class Introduction:
         if self.vlan is not None:
             fields.append((10, pack("CDP", "!H", self.vlan)))
         fields += [(11, b"\0" if self.half_duplex else b"\1"), (5, self.description.encode())]
+        if self.voice_vlan is not None:
+            fields.insert(-1, (14, pack("CDP", "!BH", 1, self.voice_vlan)))
+        if self.watts is not None:
+            fields.insert(-1, (16, pack("CDP", "!H", round(self.watts * 1000))))
         body = b"".join(pack("CDP", "!HH", kind, len(value) + 4) + value for kind, value in fields)
         if len(body) % 2:  # an even length avoids CDP's own rule for odd checksums
             kind, value = fields[-1]
@@ -62,6 +69,13 @@ class Introduction:
                 fields.append((8, b"\5\1" + self.address.packed + b"\2\0\0\0\1\0"))
             if self.vlan is not None:
                 fields.append((127, b"\x00\x80\xc2\x01" + pack("LLDP", "!H", self.vlan)))
+            if self.voice_vlan is not None or self.watts is not None:
+                fields.append((127, _MED + b"\1" + (b"\0\x13\3" if "phone" in self.capabilities else b"\0\x0b\4")))
+            if self.voice_vlan is not None:  # for voice, tagged, with priority 5 and DSCP 46
+                policy = 1 << 24 | 1 << 22 | self.voice_vlan << 9 | 5 << 6 | 46
+                fields.append((127, _MED + b"\2" + pack("LLDP", "!I", policy)))
+            if self.watts is not None:
+                fields.append((127, _MED + b"\4\x53" + pack("LLDP", "!H", round(self.watts * 10))))
         return b"".join(pack("LLDP", "!H", kind << 9 | len(value)) + value for kind, value in fields) + b"\0\0"
 
 
@@ -88,23 +102,32 @@ def decode_cdp(data: bytes, length: int) -> Introduction:
         "CDP", _text(found, 1), _text(found, 3), _text(found, 6), _text(found, 5).rstrip(),
         tuple(name for name, c in CAPABILITIES.items() if bits & c[1]),
         IPv4Address(addresses[9:13]) if len(addresses) >= 13 else None,
-        int.from_bytes(found[10], "big") if 10 in found else None, body[1], half_duplex=found.get(11) == b"\0")
+        int.from_bytes(found[10], "big") if 10 in found else None, body[1], half_duplex=found.get(11) == b"\0",
+        voice_vlan=int.from_bytes(found[14][1:3], "big") if len(found.get(14, b"")) >= 3 else None,
+        watts=int.from_bytes(found[16][:2], "big") / 1000 if len(found.get(16, b"")) >= 2 else None)
 
 
 def decode_lldp(data: bytes) -> Introduction:
     found: dict[int, bytes] = {}
+    extra: dict[bytes, bytes] = {}  # fields that belong to one organisation or another
     for kind, value in _lldp_fields(data):
-        found.setdefault(kind, value)
+        if kind == 127:
+            extra.setdefault(value[:4], value[4:])
+        else:
+            found.setdefault(kind, value)
     if not {1, 2, 3} <= found.keys() or len(found[1]) != 7 or len(found[3]) != 2:
         raise MalformedPacketError("LLDP: a required field is missing")
-    address, extra = found.get(8, b""), found.get(127, b"")
+    address, vlan = found.get(8, b""), extra.get(b"\x00\x80\xc2\x01", b"")
+    policy, power = extra.get(_MED + b"\2", b""), extra.get(_MED + b"\4", b"")
     bits = int.from_bytes(found.get(7, b"")[2:4], "big")
     return Introduction(
         "LLDP", _text(found, 5), found[2][1:].decode("utf-8", "replace"), "", _text(found, 6),
         tuple(name for name, c in CAPABILITIES.items() if bits & c[3]),
         IPv4Address(address[2:6]) if address[:2] == b"\5\1" and len(address) >= 6 else None,
-        int.from_bytes(extra[4:6], "big") if extra[:4] == b"\x00\x80\xc2\x01" else None,
-        int.from_bytes(found[3], "big"), Mac(found[1][1:]))
+        int.from_bytes(vlan[:2], "big") if len(vlan) >= 2 else None,
+        int.from_bytes(found[3], "big"), Mac(found[1][1:]),
+        voice_vlan=int.from_bytes(policy, "big") >> 9 & 0xFFF if len(policy) == 4 and policy[0] == 1 else None,
+        watts=int.from_bytes(power[1:3], "big") / 10 if len(power) == 3 else None)
 
 
 def _text(found: dict[int, bytes], kind: int) -> str:

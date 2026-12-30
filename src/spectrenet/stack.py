@@ -172,13 +172,13 @@ class IPStack:
 
     def send(self, proto: int, payload: bytes, dst: IPv4Address, *, src: IPv4Address | None = None,
              ttl: int | None = None, dont_fragment: bool = False,
-             interface: Interface | None = None) -> None:
+             interface: Interface | None = None, dscp: int = 0) -> None:
         """Send from this device. Raises NetworkError when it cannot leave at all."""
         if len(payload) > 65515:
             raise MessageTooLongError(f"{len(payload)} bytes do not fit in one IPv4 packet")
         self._ident = (self._ident + 1) & 0xFFFF
         packet = IPv4(src or UNSPECIFIED, dst, proto, payload, self.ttl if ttl is None else ttl,
-                      self._ident, dont_fragment)
+                      self._ident, dont_fragment, dscp=dscp)
         if interface is not None:  # broadcast out of a chosen interface, as DHCP needs
             self._transmit(replace(packet, src=src or interface.ip or UNSPECIFIED), interface, dst)
         elif self.is_local(dst):
@@ -470,13 +470,13 @@ class IPStack:
 
     def send_udp(self, sport: int, data: bytes, dst: IPv4Address, dport: int, *,
                  src: IPv4Address | None = None, interface: Interface | None = None,
-                 ttl: int | None = None) -> None:
+                 ttl: int | None = None, dscp: int = 0) -> None:
         if len(data) > 65507:
             raise MessageTooLongError(f"{len(data)} bytes do not fit in one UDP datagram")
         if src is None:
             src = (interface.ip or UNSPECIFIED) if interface else self.source_for(dst)
         self.send(UDP, UdpDatagram(sport, dport, data).encode(src, dst), dst, src=src, ttl=ttl,
-                  interface=interface)
+                  interface=interface, dscp=dscp)
 
     def _receive_udp(self, packet: IPv4, iface: Interface | None) -> None:
         datagram = UdpDatagram.decode(packet.payload, packet.src, packet.dst)

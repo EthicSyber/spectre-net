@@ -7,23 +7,27 @@ real equipment forgets it when switched off.
 from __future__ import annotations
 
 import json
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any
 
+from .addresses import Mac
 from .appliances import Appliance, Camera, Printer
 from .devices import KINDS as MAIN_KINDS
-from .devices import PC, CiscoDevice, Device
+from .devices import PC, CiscoDevice, Device, Switch
 from .errors import SpectreError, ConfigurationError
 from .firewall import Firewall
 from .home import HomeRouter
 from .link import Link
 from .network import Network
-from .plain import Hub, MediaConverter, PlainDevice, UnmanagedSwitch
+from .phones import Phone
+from .plain import Hub, MediaConverter, PlainDevice, PowerInjector, UnmanagedSwitch
 from .services import DhcpPool
+from .services.voice import Line, PhoneEntry
 
 VERSION = 1
-KINDS = {**MAIN_KINDS, **{c.kind: c for c in (Hub, UnmanagedSwitch, MediaConverter, Printer, Camera, Firewall,
-                                           HomeRouter)}}
+KINDS = {**MAIN_KINDS, **{c.kind: c for c in (Hub, UnmanagedSwitch, MediaConverter, Printer, Camera, Phone, Firewall,
+                                           HomeRouter, PowerInjector)}}
 
 
 def network_to_dict(net: Network) -> dict[str, Any]:
@@ -39,9 +43,11 @@ def network_to_dict(net: Network) -> dict[str, Any]:
 
 def _device_to_dict(device: Device) -> dict[str, Any]:
     data: dict[str, Any] = {"name": device.name, "kind": device.kind, "mac": str(device.base_mac),
-                            "powered": device.powered, "ports": [p.name for p in device.ports]}
+                            "powered": device.switched_on, "ports": [p.name for p in device.ports]}
     if isinstance(device, (PlainDevice, Appliance, HomeRouter)):
         data["options"] = device.options
+    if isinstance(device, Switch) and device.supply:
+        data["poe"] = device.supply.budget
     if isinstance(device, CiscoDevice):
         data["config"] = device.running_config
         if device.startup_config is not None:
@@ -61,13 +67,21 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
             data["dhcp_server"] = {
                 "pools": [{"name": p.name, "network": str(p.network),
                            "router": str(p.router) if p.router else None,
-                           "dns": [str(s) for s in p.dns], "domain": p.domain, "lease": p.lease}
+                           "dns": [str(s) for s in p.dns], "domain": p.domain, "lease": p.lease,
+                           "tftp": [str(s) for s in p.tftp]}
                           for p in device.dhcp_server.pools.values() if p.network],
                 "excluded": [[str(a), str(b)] for a, b in device.dhcp_server.excluded]}
     if device.dns_server and not isinstance(device, HomeRouter):
         data["dns_server"] = {
             "forwarder": str(device.dns_server.forwarder) if device.dns_server.forwarder else None,
             "records": [[r.name, r.type, r.value, r.ttl] for r in device.dns_server.records]}
+    if device.call_server and not isinstance(device, CiscoDevice):
+        server = device.call_server
+        data["call_server"] = {
+            "address": str(server.address) if server.address else None,
+            "lines": {str(tag): [line.number, line.name] for tag, line in server.lines.items()},
+            "phones": [[str(p.mac) if p.mac else None, {str(b): t for b, t in p.lines.items()}]
+                       for p in server.phones.values()]}
     if device.http_servers and not isinstance(device, (Appliance, HomeRouter)):
         data["http_servers"] = {str(port): s.pages for port, s in device.http_servers.items()}
     return data
@@ -128,13 +142,20 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
             for pool in data["dhcp_server"]["pools"]:
                 server.add_pool(DhcpPool.make(**pool))
     else:
-        device = kind(data["name"], data["ports"])
+        extra = {"poe": data["poe"]} if data.get("poe") else {}
+        device = kind(data["name"], data["ports"], **extra)
         device.configure(data["config"])
         device.startup_config = data.get("startup_config")
     if "dns_server" in data:
         server = device.serve_dns(forwarder=data["dns_server"]["forwarder"])
         for name, type_, value, ttl in data["dns_server"]["records"]:
             server.add(name, value, type_, ttl, ptr=False)
+    if "call_server" in data:
+        saved, voice = data["call_server"], device.serve_voice()
+        voice.set_address(IPv4Address(saved["address"]) if saved["address"] else None)
+        voice.lines = {int(tag): Line(*line) for tag, line in saved["lines"].items()}
+        voice.phones = {n: PhoneEntry(Mac(mac) if mac else None, {int(b): t for b, t in lines.items()})
+                        for n, (mac, lines) in enumerate(saved["phones"], 1)}
     for port, pages in data.get("http_servers", {}).items():
         device.serve_http(pages, int(port))
     return device

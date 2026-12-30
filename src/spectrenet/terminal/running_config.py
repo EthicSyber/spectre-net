@@ -6,6 +6,11 @@ from typing import TYPE_CHECKING, Iterable
 from ..flows import PROTOCOLS
 from ..interfaces import Interface, Port, PortChannel, SubInterface, Svi
 from ..nat import TIMEOUTS
+from ..power import MOST
+from ..qos import COS_TO_DSCP
+from ..recovery import CAUSES
+from ..snooping import ARP_RATE
+from ..storm import TRAFFIC
 
 if TYPE_CHECKING:
     from ..devices import CiscoDevice
@@ -36,6 +41,8 @@ def running_config(device: "CiscoDevice") -> str:
     lines += [f"ip host {name} {ip}" for name, ip in device.resolver.hosts.items()]
     server = device.dhcp_server
     if server:
+        if server.trust_agents:
+            lines.append("ip dhcp relay information trust-all")
         for low, high in server.excluded:
             lines.append(f"ip dhcp excluded-address {low}" + (f" {high}" if high != low else ""))
         for pool in server.pools.values():
@@ -48,6 +55,8 @@ def running_config(device: "CiscoDevice") -> str:
                 lines.append(" dns-server " + " ".join(map(str, pool.dns)))
             if pool.domain:
                 lines.append(f" domain-name {pool.domain}")
+            if pool.tftp:
+                lines.append(" option 150 ip " + " ".join(map(str, pool.tftp)))
             if pool.lease != 86400:
                 days, rest = divmod(pool.lease, 86400)
                 lines.append(f" lease {days} {rest // 3600} {rest % 3600 // 60}")
@@ -76,6 +85,11 @@ def running_config(device: "CiscoDevice") -> str:
                 lines.append(f" name {vlan.name}")
             if vlan.shutdown:
                 lines.append(" shutdown")
+    if bridge:
+        lines += _protection(device)
+    if device.kind != "switch":
+        from .voice import running
+        lines += running(device)
     lines.append("!")
     # port-channels come first, so that loading this never copies their settings onto the cables
     for iface in sorted(device.interfaces.values(), key=lambda i: not isinstance(i, PortChannel)):
@@ -89,6 +103,8 @@ def running_config(device: "CiscoDevice") -> str:
         via = " ".join(str(v) for v in (route.interface and route.interface.name, route.next_hop) if v)
         lines.append(f"ip route {route.network.network_address} {route.network.netmask} {via}"
                      + (f" {route.distance}" if route.distance != 1 else ""))
+    if bridge:
+        lines += _late(device)
     return "\n".join([*lines, *_nat(device), *_access_lists(device), "!", "end"])
 
 
@@ -137,17 +153,23 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
             out.append(f"switchport trunk native vlan {iface.native_vlan}")
         if iface.allowed_vlans is not None:
             out.append(f"switchport trunk allowed vlan {vlan_ranges(iface.allowed_vlans)}")
+        if iface.voice_vlan:
+            out.append(f"switchport voice vlan {iface.voice_vlan}")
+        if iface.protected:
+            out.append("switchport protected")
         if iface.mode == "trunk":
             out.append("switchport mode trunk")
         if iface.portfast:
             out.append("spanning-tree portfast")
+        elif iface.voice_vlan:
+            out.append("no spanning-tree portfast")
         if iface.bpduguard:
             out.append("spanning-tree bpduguard enable")
         if iface.stp_cost is not None:
             out.append(f"spanning-tree cost {iface.stp_cost}")
         if iface.stp_priority != 128:
             out.append(f"spanning-tree port-priority {iface.stp_priority}")
-        out += _security(iface)
+        out += _security(iface) + _guard(iface)
     else:
         if isinstance(iface, Port) and device.kind == "layer3switch":
             out.append("no switchport")
@@ -164,6 +186,10 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
     if isinstance(iface, Port):
         out += [f"no {words}" for words, on in (("cdp enable", iface.cdp), ("lldp transmit", iface.lldp_transmit),
                                                 ("lldp receive", iface.lldp_receive)) if not on]
+    if isinstance(iface, Port) and device.supply and iface.physical:
+        o = device.supply.outlet(iface)
+        limit = f" max {round(o.maximum * 1000)}" if o.maximum != MOST and o.mode != "never" else ""
+        out += [f"power inline {o.mode}{limit}"] if o.mode != "auto" or limit else []
     if isinstance(iface, Port) and iface.lacp_priority != 32768:
         out.append(f"lacp port-priority {iface.lacp_priority}")
     if isinstance(iface, Port) and iface.member:
@@ -193,5 +219,78 @@ def _security(port: Port) -> list[str]:
         out.append(f"{start} mac-address sticky")
     for mac, entry in s.addresses.items():
         if entry.kind != "dynamic":
-            out.append(f"{start} mac-address {'sticky ' if entry.kind == 'sticky' else ''}{mac.cisco}")
+            out.append(f"{start} mac-address {'sticky ' if entry.kind == 'sticky' else ''}{mac.cisco}"
+                       + " vlan voice" * entry.voice)
     return [*out, start] if s.enabled else out
+
+
+def _protection(device: "CiscoDevice") -> list[str]:
+    """Global settings from ports.py that the interfaces do not depend on."""
+    s, qos, recovery = device.bridge.snooping, device.bridge.qos, device.recovery
+    out = ["ip dhcp snooping"] if s.enabled else []
+    if s.vlans:
+        out.append(f"ip dhcp snooping vlan {vlan_ranges(s.vlans)}")
+    if not s.agent:
+        out.append("no ip dhcp snooping information option")
+    if not s.verify_mac:
+        out.append("no ip dhcp snooping verify mac-address")
+    if s.inspected:
+        out.append(f"ip arp inspection vlan {vlan_ranges(s.inspected)}")
+    for name in dict.fromkeys(s.arp_filters.values()):
+        out.append(f"ip arp inspection filter {name} vlan "
+                   f"{vlan_ranges(v for v, n in s.arp_filters.items() if n == name)}")
+    out += ["errdisable recovery cause all"] if recovery.causes == set(CAUSES) else \
+        [f"errdisable recovery cause {cause}" for cause in sorted(recovery.causes)]
+    if recovery.interval != 300:
+        out.append(f"errdisable recovery interval {recovery.interval}")
+    if qos.enabled:
+        out.append("mls qos")
+    if qos.cos_to_dscp != COS_TO_DSCP:
+        out.append("mls qos map cos-dscp " + " ".join(map(str, qos.cos_to_dscp)))
+    for rules in s.arp_lists.values():
+        out += ["!", f"arp access-list {rules.name}"]
+        for allow, ip, mac in rules.rules:
+            where = f"ip host {ip} mac host {mac.cisco}" if ip else "ip any mac any"
+            out.append(f" {'permit' if allow else 'deny'} {where}")
+    return out
+
+
+def _late(device: "CiscoDevice") -> list[str]:
+    """Global settings that name interfaces, so they come after them."""
+    out = [f"ip source binding {b.mac.cisco} vlan {b.vlan} {b.ip} interface {b.port.name}"
+           for b in device.bridge.snooping.configured.values()]
+    for s in device.bridge.mirror.sessions.values():
+        start = f"monitor session {s.number}"
+        out += [f"{start} source interface {p.name} {way}" for p, way in s.ports.items()]
+        out += [f"{start} source vlan {v} {way}" for v, way in s.vlans.items()]
+        if s.destination:
+            out.append(f"{start} destination interface {s.destination.name}" + " encapsulation replicate" * s.replicate)
+    return out
+
+
+def _guard(port: Port) -> list[str]:
+    g, out = port.guard, []
+    if g.dhcp_trust:
+        out.append("ip dhcp snooping trust")
+    if g.dhcp_rate:
+        out.append(f"ip dhcp snooping limit rate {g.dhcp_rate}")
+    if g.arp_trust:
+        out.append("ip arp inspection trust")
+    if g.arp_rate != ARP_RATE:
+        out.append(f"ip arp inspection limit {f'rate {g.arp_rate}' if g.arp_rate else 'none'}")
+    if g.verify_source:
+        out.append("ip verify source")
+    for traffic in TRAFFIC:
+        level = g.storm.get(traffic)
+        if level:
+            numbers = f"{level.rising:g}" + (f" {level.falling:g}" if level.falling != level.rising else "")
+            out.append(f"storm-control {traffic} level {'pps ' if level.unit == 'pps' else ''}{numbers}")
+    if g.storm_action != "filter":
+        out.append(f"storm-control action {g.storm_action}")
+    if port.trust:
+        out.append(f"mls qos trust {port.trust}")
+    if port.trust_phone:
+        out.append("mls qos trust device cisco-phone")
+    if port.priority_queue:
+        out.append("priority-queue out")
+    return out

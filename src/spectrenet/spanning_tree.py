@@ -215,9 +215,9 @@ class Instance:
         if entry is None or not entry.port.is_up:
             return
         port, tag = entry.port, None
-        if port.mode == "trunk":
+        if port.mode == "trunk" or self.vlan != port.access_vlan:
             bpdu = replace(bpdu, vlan=self.vlan)
-            tag = None if self.vlan == port.native_vlan else self.vlan
+            tag = None if port.mode == "trunk" and self.vlan == port.native_vlan else self.vlan
         payload = bpdu.encode()
         port.send_frame(Ethernet(IEEE_MAC if bpdu.vlan is None else PVST_MAC, port.mac,
                                  len(payload), payload, tag))
@@ -336,7 +336,7 @@ class SpanningTree:
             port.err_disable("bpduguard")
             return
         if port.mode == "access":
-            vlan = port.access_vlan
+            vlan = tag if tag is not None and port.carries(tag) else port.access_vlan
         else:
             vlan = tag or port.native_vlan
             if bpdu.vlan not in (None, vlan):

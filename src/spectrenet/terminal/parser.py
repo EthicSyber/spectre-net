@@ -25,6 +25,12 @@ def _number(low: int, high: int) -> Callable[[str], int]:
     return parse
 
 
+def _percent(text: str) -> float:
+    if not re.fullmatch(r"\d{1,3}(\.\d{1,2})?", text) or float(text) > 100:
+        raise ValueError
+    return float(text)
+
+
 def _interface(text: str) -> str:
     name = full_name(text)
     if not re.match(rf"({'|'.join(KINDS)})\d", name):
@@ -86,6 +92,11 @@ PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "netip": (_zero(_ip), "A.B.C.D"), "netmask": (_zero(_mask), "A.B.C.D  mask"),
     "icmpnumber": (_number(0, 255), "<0-255>  ICMP type or code"),
     "prefix": (_number(1, 32), "<1-32>"),
+    "session": (_number(1, 66), "<1-66>  session number"), "rate": (_number(1, 2048), "<1-2048>  packets a second"),
+    "recovery": (_number(30, 86400), "<30-86400>  seconds"), "dscp": (_number(0, 63), "<0-63>"),
+    "milliwatts": (_number(4000, 30000), "<4000-30000>  milliwatts"), "percent": (_percent, "<0.00 - 100.00>"),
+    "pps": (_number(0, 10_000_000), "<0-10000000>  packets a second"), "tag": (_number(1, 720), "<1-720>  tag"),
+    "button": (_number(1, 10), "<1-10>  button"),
     "size": (_number(36, 18024), "<36-18024>"),
 }
 

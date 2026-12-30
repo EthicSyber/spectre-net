@@ -6,6 +6,7 @@ from .devices import PC, Layer3Switch, Router, Switch
 from .firewall import Firewall
 from .home import HomeRouter
 from .network import Network
+from .phones import Phone
 from .plain import Hub, MediaConverter, UnmanagedSwitch
 
 
@@ -297,4 +298,115 @@ def internet(seed: int = 0) -> Network:
     return net
 
 
-LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet}
+def phones(seed: int = 0) -> Network:
+    """Phones that get their power, network and number through one cable, on a switch that trusts nobody.
+
+    ::
+
+        pc1 -- phone1 (1001) --\\
+        pc2 -- phone2 (1002) ---\\
+        camera -----------------  sw1 (PoE) ------- r1 (call server, DHCP)
+        visitor (rogue DHCP) ---/   |
+        probe (gets copies) ---/    | a slow 10 Mbit/s cable
+                                   sw2 (PoE) ------ phone3 (1003), camera2
+
+    VLAN 10 holds the PCs and cameras, VLAN 20 the phones. sw1 refuses the
+    visitor's DHCP answers and forged ARP. The probe sees what phone1's port
+    carries. "spare" is a phone in a drawer.
+    """
+    net = Network(seed)
+    r1 = net.add(Router("r1", 1))
+    sw1 = net.add(Switch("sw1", 8, poe=60))
+    sw2 = net.add(Switch("sw2", ["g0/1", "g0/2", "g0/3", "g0/4", "e0/1"], poe=30))
+    for name in ("phone1", "phone2", "phone3", "spare"):
+        net.add(Phone(name))
+    for name in ("camera", "camera2"):
+        fixed = ("10.3.10.50/24", "10.3.10.1") if name == "camera2" else ()
+        net.add(Camera(name, *fixed, adapter=False, bitrate=12_000_000 if fixed else 500_000))
+    for name in ("pc1", "pc2"):
+        net.add(PC(name, ip="dhcp", os="windows" if name == "pc2" else "linux"))
+    visitor = net.add(PC("visitor", "10.3.10.66/24"))
+    visitor.serve_dhcp("10.3.10.0/24", router="10.3.10.66", dns="10.3.10.66", name="ROGUE")
+    net.add(PC("probe"))
+
+    lines = "".join(f"""
+        voice register dn {n}
+         number 100{n}
+         name {name}
+        voice register pool {n}
+         id mac {net[f"phone{n}"].lan.mac.cisco}
+         number 1 dn {n}""" for n, name in enumerate(("Reception", "Workshop", "Warehouse"), 1))
+    r1.configure("""
+        ip dhcp excluded-address 10.3.10.1 10.3.10.99
+        ip dhcp excluded-address 10.3.20.1 10.3.20.99
+        ip dhcp relay information trust-all
+        ip dhcp pool PCS
+         network 10.3.10.0 255.255.255.0
+         default-router 10.3.10.1
+        ip dhcp pool PHONES
+         network 10.3.20.0 255.255.255.0
+         default-router 10.3.20.1
+         option 150 ip 10.3.20.1
+        interface g0/0
+         no shutdown
+        interface g0/0.10
+         encapsulation dot1q 10
+         ip address 10.3.10.1 255.255.255.0
+        interface g0/0.20
+         encapsulation dot1q 20
+         ip address 10.3.20.1 255.255.255.0
+        voice service voip
+         sip
+          registrar server
+        voice register global
+         mode cme
+         source-address 10.3.20.1""" + lines)
+    shared = """
+        spanning-tree mode rapid-pvst
+        vlan 10
+         name PCS
+        vlan 20
+         name PHONES
+        ip dhcp snooping
+        ip dhcp snooping vlan 10,20"""
+    sw1.configure(shared + """
+        ip arp inspection vlan 10,20
+        errdisable recovery cause dhcp-rate-limit
+        interface range g0/1 - 7
+         switchport access vlan 10
+         spanning-tree portfast
+         ip dhcp snooping limit rate 15
+         storm-control broadcast level pps 200
+        interface range g0/1 - 2
+         switchport voice vlan 20
+        interface range g0/6 , g0/8
+         switchport mode trunk
+         no spanning-tree portfast
+         ip dhcp snooping trust
+         no ip dhcp snooping limit rate
+         ip arp inspection trust
+         no storm-control broadcast level
+        monitor session 1 source interface g0/1
+        monitor session 1 destination interface g0/7 encapsulation replicate""")
+    sw2.configure(shared + """
+        interface range g0/1 - 4
+         switchport access vlan 10
+         switchport voice vlan 20
+         ip dhcp snooping limit rate 15
+        interface e0/1
+         switchport mode trunk
+         ip dhcp snooping trust""")
+
+    for port, name in enumerate(("phone1", "phone2", "camera", "visitor"), 1):
+        net.connect(f"sw1:g0/{port}", name)
+    net.connect("pc1", "phone1:pc")
+    net.connect("pc2", "phone2:pc")
+    net.connect("sw1:g0/6", "sw2:e0/1")
+    net.connect("sw1:g0/7", "probe")
+    net.connect("sw1:g0/8", "r1:g0/0")
+    net.connect("sw2:g0/1", "phone3")
+    net.connect("sw2:g0/2", "camera2")
+    return net
+
+
+LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones}

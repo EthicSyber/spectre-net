@@ -11,6 +11,7 @@ from .errors import ConfigurationError
 from .interfaces import Interface, Port, full_name
 from .packets import Ethernet
 from .packets.stp import IEEE_MAC
+from .power import MOST, PowerSupply
 
 if TYPE_CHECKING:
     from .link import Link
@@ -256,16 +257,22 @@ class UnmanagedSwitch(Learner, PlainDevice):
 
     VLAN tags and spanning tree frames pass straight through. LLDP and LACP frames
     stop here, as the standard says they must. It cannot protect itself from a loop.
+    ``poe`` is how many watts it can share between phones and cameras over their cables.
     """
 
     kind = "unmanaged"
 
-    def __init__(self, name: str, ports: "int | list[str]" = 5) -> None:
+    def __init__(self, name: str, ports: "int | list[str]" = 5, *, poe: float | None = None) -> None:
         super().__init__(name)
         for port_name in [f"g0/{n}" for n in range(1, ports + 1)] if isinstance(ports, int) else ports:
             self.add_port(port_name)
 
-    options: dict[str, Any] = {}
+        if poe:
+            self.supply = PowerSupply(self, poe)
+
+    @property
+    def options(self) -> dict[str, Any]:
+        return {"poe": self.supply.budget} if self.supply else {}
 
     def handle_frame(self, port: Port, frame: Ethernet) -> None:
         if not self.learn(port, frame):
@@ -337,3 +344,23 @@ class MediaConverter(PlainDevice):
     def status(self) -> str:
         way = "on" if self.link_fault_pass_through else "off"
         return self._lights(f"media converter, link fault pass-through {way} (Gi0/1 copper, Gi0/2 fibre)")
+
+
+class PowerInjector(MediaConverter):
+    """Adds power to one cable, for a phone or camera on a switch without PoE.
+
+    The switch goes in g0/1 and the device in g0/2. Data passes straight through.
+    """
+
+    kind = "injector"
+
+    def __init__(self, name: str, ports: "list[str] | None" = None) -> None:
+        super().__init__(name, ports)
+        self.fibre.medium = "copper"
+        self.supply = PowerSupply(self, MOST, [self.fibre])
+
+    options: dict[str, Any] = {}
+
+    def status(self) -> str:
+        outlet = self.supply.outlet(self.fibre)
+        return self._lights(f"power injector, {outlet.watts:g} W to {outlet.load.name if outlet.load else 'nothing'}")

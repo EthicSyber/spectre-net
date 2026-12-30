@@ -7,9 +7,10 @@ from .events import Event
 from .firewall import Firewall
 from .home import HomeRouter
 from .network import Network
-from .plain import Hub, MediaConverter, UnmanagedSwitch
+from .phones import Phone
+from .plain import Hub, MediaConverter, PowerInjector, UnmanagedSwitch
 
-__version__ = "0.4.2"
-__all__ = ["Camera", "Capture", "Hub", "MediaConverter", "PC", "Printer", "Device", "Layer3Switch", "Router",
-           "Switch", "UnmanagedSwitch", "SpectreError", "Event",
+__version__ = "0.5.0"
+__all__ = ["Camera", "Capture", "Hub", "MediaConverter", "PC", "Phone", "PowerInjector",
+           "Printer", "Device", "Layer3Switch", "Router", "Switch", "UnmanagedSwitch", "SpectreError", "Event",
            "Firewall", "HomeRouter", "Network", "__version__"]

@@ -16,8 +16,9 @@ from ..nat import TIMEOUTS, Dynamic, Pool, Static
 from ..packets import TCP, UDP
 from ..port_security import VIOLATIONS, PortSecurity
 from ..services.dhcp import DhcpPool
+from ..snooping import ArpList
 from ..tools import Ping, Traceroute
-from . import show
+from . import messages, ports, show, voice
 from .base import Terminal
 from .parser import Command, complete, match
 from .rules import expected, parse_rule
@@ -59,7 +60,7 @@ class CiscoTerminal(Terminal):
     device: "CiscoDevice"
     console_events: tuple[str, ...] = (
         "link.*", "arp.conflict", "stp.bpduguard", "stp.native_mismatch", "stp.dispute", "security.violation",
-        "channel.*", "cdp.native_mismatch", "acl.logged")
+        "channel.*", "cdp.native_mismatch", "acl.logged", *messages.EVENTS)
 
     def __init__(self, device: "CiscoDevice") -> None:
         super().__init__(device)
@@ -68,12 +69,14 @@ class CiscoTerminal(Terminal):
         self.vlan = 0
         self.pool: DhcpPool | None = None
         self.access_list: AccessList | None = None
+        self.arp_list: ArpList | None = None
+        self.voice: Any = None  # the line or phone being configured
         self._line = ""
         self._log: list[str] = []
         self._offs: list[Callable[[], None]] = []
         if device.network:
             self._offs = [device.network.on(pattern, self._logged) for pattern in self.console_events]
-        self._tables = {mode: [c for c in table if c.on(device.kind)] for mode, table in self._commands().items()}
+        self._tables = {mode: [c for c in table if c.on(device.kind)] for mode, table in self._every_command().items()}
 
     def close(self) -> None:
         """Stop collecting console log messages."""
@@ -85,7 +88,10 @@ class CiscoTerminal(Terminal):
     def prompt(self) -> str:
         suffix = {"user": ">", "exec": "#", "config": "(config)#", "if": "(config-if)#",
                   "subif": "(config-subif)#", "range": "(config-if-range)#", "vlan": "(config-vlan)#",
-                  "dhcp": "(dhcp-config)#", "stdacl": "(config-std-nacl)#", "extacl": "(config-ext-nacl)#"}[self.mode]
+                  "dhcp": "(dhcp-config)#", "stdacl": "(config-std-nacl)#", "extacl": "(config-ext-nacl)#",
+                  "arpacl": "(config-arp-nacl)#", "voip": "(conf-voi-serv)#", "voipsip": "(conf-serv-sip)#",
+                  "vglobal": "(config-register-global)#", "vdn": "(config-register-dn)#",
+                  "vpool": "(config-register-pool)#"}[self.mode]
         return self.device.hostname + suffix
 
     def _logged(self, event: "Event") -> None:
@@ -144,6 +150,8 @@ class CiscoTerminal(Terminal):
         elif event.name == "stp.dispute":
             lines = [f"%SPANTREE-2-BLOCK_DISPUTE: Blocking {short_name(name)} on VLAN{event.vlan:04d}. "
                      "The neighbour does not hear this switch."]
+        elif event.name != "stp.native_mismatch":
+            lines = messages.lines(event)
         else:
             lines = [f"%SPANTREE-2-RECV_PVID_ERR: Received BPDU with inconsistent peer vlan id {event.remote} "
                      f"on {name} VLAN{event.local}."]
@@ -202,15 +210,16 @@ class CiscoTerminal(Terminal):
         table = self._tables[self.mode]
         try:
             command, args = match(table, line)
-        except (InvalidInputError, AmbiguousCommandError) as first:
+        except (InvalidInputError, AmbiguousCommandError, IncompleteCommandError) as first:
             if self.mode in ("user", "exec", "config"):
                 raise
             # IOS lets you type global commands from inside a submode
             try:
                 command, args = match(self._tables["config"], line)
-            except InvalidInputError as second:
-                deeper = isinstance(first, InvalidInputError) and \
-                    first.details["position"] >= second.details["position"]
+            except (InvalidInputError, AmbiguousCommandError, IncompleteCommandError) as second:
+                if not isinstance(first, InvalidInputError) or not isinstance(second, InvalidInputError):
+                    raise (first if not isinstance(first, InvalidInputError) else second) from None
+                deeper = first.details["position"] >= second.details["position"]
                 raise (first if deeper else second) from None
             if command.pattern not in ("exit", "end"):
                 self.mode = "config"
@@ -227,6 +236,14 @@ class CiscoTerminal(Terminal):
         return "% Unrecognized command"
 
     # --- the command tables ------------------------------------------------
+    def _every_command(self) -> dict[str, list[Command]]:
+        """The tables below, with those from the other files added."""
+        tables = self._commands()
+        for more in (ports.commands(self, parse_vlans), voice.commands(self)):
+            for mode, table in more.items():
+                tables[mode] = [*tables.get(mode, []), *table]
+        return tables
+
     def _commands(self) -> dict[str, list[Command]]:
         d, on_if = self.device, self._each
 
@@ -334,6 +351,8 @@ class CiscoTerminal(Terminal):
             Command("no ip host <word>", lambda name: d.resolver.hosts.pop(name.lower(), None) and None),
             Command("ip dhcp pool <word>", self._dhcp_pool, ROUTED),
             Command("no ip dhcp pool <word>", self._no_dhcp_pool, ROUTED),
+            Command("ip dhcp relay information trust-all", lambda: self._trust_agents(True), ROUTED),
+            Command("no ip dhcp relay information trust-all", lambda: self._trust_agents(False), ROUTED),
             Command("ip dhcp excluded-address <ip>", self._exclude, ROUTED),
             Command("ip dhcp excluded-address <ip> <ip>", self._exclude, ROUTED),
             *self._access_list_commands(), *self._nat_commands(),
@@ -414,8 +433,9 @@ class CiscoTerminal(Terminal):
             ("no switchport port-security mac-address <mac>", lambda m: self._secure(lambda s: s.forget(m))),
             ("switchport port-security mac-address sticky", lambda: self._secure(lambda s: s.set_sticky(True))),
             ("no switchport port-security mac-address sticky", lambda: self._secure(lambda s: s.set_sticky(False))),
-            ("switchport port-security mac-address sticky <mac>",
-             lambda m: self._secure(lambda s: s.allow(m, "sticky"))),
+            *((f"switchport port-security mac-address {sticky}<mac>{end}",
+               lambda m, kind=sticky.strip() or "configured", on=bool(end): self._secure(lambda s: s.allow(m, kind, on)))
+              for sticky, end in (("sticky ", ""), ("sticky ", " vlan voice"), ("", " vlan voice"))),
             ("no switchport port-security mac-address sticky <mac>", lambda m: self._secure(lambda s: s.forget(m))),
             ("switchport port-security aging time <aging>",
              lambda n: self._secure(lambda s: setattr(s, "aging_minutes", n))),
@@ -629,6 +649,9 @@ class CiscoTerminal(Terminal):
 
     def _server(self) -> Any:
         return self.device.dhcp_server or self.device.serve_dhcp()
+
+    def _trust_agents(self, on: bool) -> None:
+        self._server().trust_agents = on
 
     def _dhcp_pool(self, name: str) -> None:
         self.pool = self._server().pools.setdefault(name, DhcpPool(name))

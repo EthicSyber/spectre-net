@@ -18,10 +18,11 @@ class SecureMac:
     kind: str  # "configured", "sticky" or "dynamic"
     learned: float = 0.0
     seen: float = 0.0
+    voice: bool = False  # heard in the voice VLAN rather than the access VLAN
 
 
 class PortSecurity:
-    """Settings and learned addresses for one port. All of them belong to its access VLAN."""
+    """Settings and learned addresses for one port. A phone in the voice VLAN counts like any other device."""
 
     def __init__(self, port: "Port") -> None:
         self.port = port
@@ -66,7 +67,7 @@ class PortSecurity:
             if entry.kind == old:
                 entry.kind = new
 
-    def allow(self, mac: "Mac | str", kind: str = "configured") -> None:
+    def allow(self, mac: "Mac | str", kind: str = "configured", voice: bool = False) -> None:
         mac = Mac(mac)
         if mac.is_group:
             raise ConfigurationError(f"{mac} is a multicast address")
@@ -77,7 +78,7 @@ class PortSecurity:
         if self._elsewhere(mac):
             raise ConfigurationError(f"Found duplicate mac-address {mac.cisco}.")
         now = self._now
-        self.addresses[mac] = SecureMac(kind, now, now)
+        self.addresses[mac] = SecureMac(kind, now, now, voice)
         self.port.device.bridge.flush(mac=mac)
 
     def forget(self, mac: "Mac | str") -> None:
@@ -103,6 +104,12 @@ class PortSecurity:
     def active(self) -> bool:
         return self.enabled and self.port.is_up
 
+    def vlan(self, entry: SecureMac) -> int:
+        return entry.voice and self.port.voice_vlan or self.port.access_vlan
+
+    def holds(self, mac: Mac, vlan: int) -> bool:
+        return mac in self.addresses and self.vlan(self.addresses[mac]) == vlan
+
     def _elsewhere(self, mac: Mac) -> bool:
         return any(p is not self.port and p.security.enabled and p.access_vlan == self.port.access_vlan
                    and mac in p.security.addresses for p in self.port.device.bridge.ports)
@@ -114,18 +121,21 @@ class PortSecurity:
                 if entry.kind == "dynamic" and self._now - since >= self.aging_minutes * 60:
                     del self.addresses[mac]
 
-    def admit(self, mac: Mac) -> bool:
+    def admit(self, mac: Mac, vlan: int) -> bool:
         """Check a frame's sender, learning it if there is room. False means drop the frame."""
         self.expire()
         self.last_source = mac
         entry = self.addresses.get(mac)
         if entry:
             entry.seen = self._now
+            if entry.kind != "configured":
+                entry.voice = vlan != self.port.access_vlan
             return True
         if len(self.addresses) < self.maximum and not self._elsewhere(mac):
-            self.addresses[mac] = SecureMac("sticky" if self.sticky else "dynamic", self._now, self._now)
+            self.addresses[mac] = SecureMac("sticky" if self.sticky else "dynamic", self._now, self._now,
+                                            vlan != self.port.access_vlan)
             self.port.device.bridge.flush(mac=mac)
-            self.port.device.emit("mac.learned", vlan=self.port.access_vlan, mac=mac, interface=self.port.name)
+            self.port.device.emit("mac.learned", vlan=vlan, mac=mac, interface=self.port.name)
             return True
         if self.violation != "protect":
             self.violations += 1

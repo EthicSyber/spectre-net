@@ -10,7 +10,7 @@ Every packet is built and read byte by byte on a simulated clock, so nothing is 
 needs Python 3.10 or newer.
 
 **Devices so far:** Linux and Windows PCs, switches, layer 3 switches, routers, firewalls, home routers, hubs, unmanaged
-switches, media converters, printers and cameras.
+switches, media converters, printers, cameras, IP phones and power injectors.
 
 ## Try it
 
@@ -19,6 +19,7 @@ pip install spectre-net                # or "pip install ." in a copy of the sou
 spectre-net                          # opens a sample office: 3 PCs, 3 switches, a router and a server
 spectre-net internet                 # a home, an office and a branch, with NAT and a firewall
 spectre-net shop                     # hub, unmanaged switch, fibre converters, printer and camera
+spectre-net phones                   # IP phones and cameras powered by their network cables, and a guarded switch
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
 ```
@@ -44,6 +45,23 @@ In the `internet` lab (`spectre-net internet`), where three sites hide behind th
 | `use fw` | `packet-tracer input outside tcp 198.51.100.10 1234 192.0.2.3 443` | why a packet would be refused |
 | `use office1` | `ping www.example.net` | nothing, until you type `fixup protocol icmp` on `fw`, under `configure terminal` |
 | `use r1` | `enable`, `show ip nat translations`, `show access-lists` | address sharing and filtering on a router |
+
+In the `phones` lab (`spectre-net phones`), where one cable brings a phone its power, its network and its number:
+
+| At | Type | What happens |
+|---|---|---|
+| `lab>` | `look phone1`, `call phone1 1002` | what the phone knows, then a call and how it sounded at both ends |
+| `use sw1` | `enable`, `show power inline`, `show cdp neighbors` | who draws power, and how much is left |
+| `use sw1` | `show ip dhcp snooping binding`, `show ip arp inspection` | what the switch knows about each device; `visitor` runs a false DHCP server and gets nowhere |
+| `use r1` | `enable`, `show voice register pool all`, `show sip-ua status registrar` | the router is the call server |
+| `lab>` | `capture probe.pcap probe`, `call phone1 1002`, `capture stop` | a mirrored port sees the call; Wireshark can read its SIP and RTP |
+
+A slow cable leads to `sw2`, and `camera2` behind it sends more than fits. So voice has to go first:
+
+1. `dial phone1 1003`, `use pc1`, `ffplay -t 5 rtsp://10.3.10.50/live`, `exit`, `hangup phone1`. The call was unusable.
+2. On `sw2`: `enable`, `configure terminal`, `mls qos`, `interface g0/1`, `mls qos trust cos`, `interface e0/1`,
+   `priority-queue out`, `end`, `exit`.
+3. Do step 1 again. The video still loses packets, and the call is clear.
 
 In the `shop` lab (`spectre-net shop`), full of simple boxes:
 
@@ -107,6 +125,26 @@ fw.zone("g0/1", "inside", "10.0.0.1/24")                            # trust leve
 fw.configure("access-list IN extended permit tcp any host 10.0.0.5 eq www\naccess-group IN in interface outside")
 ```
 
+```python
+from spectrenet import Network, PC, Phone, Switch
+
+net = Network()
+sw = net.add(Switch("sw1", 8, poe=60))                              # 60 watts to share between its ports
+sw.configure("interface range g0/1 - 8\n spanning-tree portfast")
+for n in (1, 2):
+    sw.access(f"g0/{n}", 10)
+    sw.voice(f"g0/{n}", 20)                                         # the phone in VLAN 20, a PC behind it in VLAN 10
+    net.connect(f"sw1:g0/{n}", net.add(Phone(f"phone{n}")))
+    net.connect(f"phone{n}:pc", net.add(PC(f"pc{n}", f"10.0.10.{n}/24")))
+server = net.add(PC("server", "10.0.20.1/24"))
+sw.access("g0/8", 20)
+net.connect("sw1:g0/8", server)
+server.serve_dhcp("10.0.20.0/24", tftp="10.0.20.1")                 # tells phones where the call server is
+server.serve_voice({"1001": net["phone1"], "1002": net["phone2"]})
+net.run(5)
+print(net["phone1"].call("1002", seconds=5))                        # or dial(), answer() and hang_up()
+```
+
 * **Time is simulated.** `net.run(5)` advances five seconds instantly, `net.step()` runs one event, and
   `net.converge()` lets a new lab settle for a minute. Ping, traceroute and lookups run the clock themselves.
 * **The engine never prints.** Subscribe instead: `net.on("packet.dropped", handler)`, `"link.*"` or `"*"`.
@@ -135,6 +173,17 @@ fw.configure("access-list IN extended permit tcp any host 10.0.0.5 eq www\nacces
 * A home router blocks everything from the internet except replies and forwarded ports. The public address also works
   from inside. It cannot connect if the network on its internet side uses the same addresses as the home.
 * A PC behind NAT cannot watch a camera out on the internet, because the video arrives as something nobody asked for.
+* Phones and cameras without an adapter only start on a port that gives power, about half a second after they are
+  plugged in. When the budget runs out the last one stays dark until another lets go.
+* A phone learns its voice VLAN by CDP or LLDP, gets an address by DHCP, fetches its settings by TFTP from the server in
+  option 150 and registers with SIP. Sound goes straight from phone to phone, 50 packets a second each way.
+* Call quality is an estimate from delay, jitter and loss, after ITU-T G.107.
+* Each cable direction holds 500 waiting frames per priority. Without `mls qos` they leave in the order they came. With
+  it, a switch wipes the markings from every port it was not told to trust.
+* With DHCP snooping, a switch marks requests with option 82, and Cisco-style routers ignore those until
+  `ip dhcp relay information trust-all`, a classic trap.
+* ARP inspection refuses devices with a fixed address unless an `arp access-list` or `ip source binding` vouches for them.
+* A mirror's destination port only sends copies. The device on it is cut off from the network.
 * Fibre ports only take fibre cables, so copper devices need a media converter at each end.
 * CDP is on and LLDP is off until `lldp run`. Neighbours stay listed until their hold time runs out.
 * Cisco-style devices lose the first ping to a new neighbour while they do ARP. Linux and Windows PCs queue it.
@@ -144,20 +193,22 @@ fw.configure("access-list IN extended permit tcp any host 10.0.0.5 eq www\nacces
 ## What is not modelled
 
 OSPF, IPv6, time-based and reflexive access lists, access lists on switch ports, NAT of outside addresses, NAT on layer
-3 switches, VPNs, failover, TCP sequence checks on the firewall, UPnP, Wi-Fi, PAgP, MST, port security on trunks,
-automatic err-disable recovery, passwords,
-DHCP relay, TCP congestion control and more than one address per interface. Cameras send made-up data, not pictures.
+3 switches, VPNs, failover, TCP sequence checks on the firewall, UPnP, Wi-Fi, PAgP, MST, port security on trunks, VLAN
+access maps, private VLANs, 802.1X, remote mirroring, policing, shaping and policy maps, encrypted calls, video calls,
+transfer, hold and voicemail, calls through NAT, Cisco's own phone protocol (SCCP), passwords, DHCP relay, TCP
+congestion control and more than one address per interface. Cameras and phones send made-up data, not pictures or sound.
 The Cisco-style terminals cover common commands, not all of IOS or ASA, and contain no Cisco software. Behaviour follows
 the published standards and has not been compared with real equipment.
 
 ## Where things are
 
-`clock` and `events` drive everything. `packets/` holds the wire formats, `interfaces` and `link` the ports and
-cables. Layer 2 is `bridge`, `spanning_tree`, `rapid`, `channels` (EtherChannel) and `port_security`. Then come
-`stack` (layer 3), `tcp` (layer 4) and `services/` (DNS, DHCP, web, printing and video). `discovery` is CDP and LLDP,
-`flows` rewrites addresses and ports, `access_lists`, `nat`, `connections`, `firewall` and `home` build on it.
-`plain` holds hubs, unmanaged switches and converters, and `appliances` holds printers and cameras.
-`devices` assembles them, and `terminal/` puts command lines on top. Run the tests with `pytest`.
+`clock` and `events` drive everything. `packets/` holds the wire formats, `interfaces` and `link` the ports and cables.
+Layer 2 is `bridge`, `spanning_tree`, `rapid`, `channels` (EtherChannel) and `port_security`. `snooping` (DHCP snooping,
+ARP inspection, source guard), `storm`, `mirror`, `qos`, `power` and `recovery` are the rest of a switch. Then come
+`stack` (layer 3), `tcp` (layer 4) and `services/` (DNS, DHCP, web, printing, video, SIP, voice and TFTP). `discovery`
+is CDP and LLDP, `flows` rewrites addresses and ports, `access_lists`, `nat`, `connections`, `firewall` and `home` build
+on it. `plain` holds hubs, unmanaged switches and converters, and `appliances` holds printers and cameras, and `phones`
+the phone. `devices` assembles them, and `terminal/` puts command lines on top. Run the tests with `pytest`.
 
 ## Licence
 

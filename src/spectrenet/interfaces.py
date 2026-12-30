@@ -10,6 +10,7 @@ from .addresses import Mac
 from .errors import InterfaceError, VlanError
 from .packets import ETH_IPV4, Ethernet
 from .port_security import PortSecurity
+from .snooping import PortGuard
 
 if TYPE_CHECKING:
     from .channels import Member
@@ -119,6 +120,7 @@ class Port(Interface):
         self.switched = switched
         self.mode = "access"
         self.access_vlan = 1
+        self.voice_vlan: int | None = None  # a second, tagged VLAN on an access port, for a phone
         self.native_vlan = 1
         self.allowed_vlans: frozenset[int] | None = None  # None means all
         self.portfast = False
@@ -131,6 +133,11 @@ class Port(Interface):
         self.member: "Member | None" = None  # its place in an EtherChannel
         self.lacp_priority = 32768
         self.medium = "copper"
+        self.own_vlan: int | None = None  # the VLAN a phone tags its own traffic with
+        self.guard = PortGuard()
+        self.protected = False  # hears nothing from other protected ports on the same switch
+        self.monitoring = False  # only sends copies of other ports' traffic
+        self.trust, self.trust_phone, self.priority_queue = "", False, False  # see qos.py
         self.cdp = self.lldp_transmit = self.lldp_receive = True
 
     @property
@@ -166,8 +173,11 @@ class Port(Interface):
         """Shut the port because something is wrong, until someone resets it."""
         self.err_disabled, self.err_reason = True, reason
         self.refresh()
+        self.device.port_shut(self)
 
     def refresh(self) -> None:
+        if self.device.supply:
+            self.device.supply.check(self)
         super().refresh()
         if self.link:
             peer = self.link.other(self)
@@ -176,23 +186,26 @@ class Port(Interface):
 
     def carries(self, vlan: int) -> bool:
         if self.mode == "access":
-            return vlan == self.access_vlan
+            return vlan in (self.access_vlan, self.voice_vlan)
         return self.allowed_vlans is None or vlan in self.allowed_vlans
 
     def send(self, dst: Mac, ethertype: int, payload: bytes) -> None:
-        self.send_frame(Ethernet(dst, self.mac, ethertype, payload))
+        priority = payload[1] >> 5 if self.own_vlan and ethertype == ETH_IPV4 else 0
+        self.send_frame(Ethernet(dst, self.mac, ethertype, payload, self.own_vlan, priority))
 
     def send_frame(self, frame: Ethernet) -> None:
-        self.send_raw(frame.encode())
+        self.device.sending(self, frame)
+        self.send_raw(frame.encode(), self.device.urgent(self, frame))
 
-    def send_raw(self, raw: bytes) -> None:
+    def send_raw(self, raw: bytes, urgent: bool = False) -> None:
+        """``urgent`` frames overtake the others that are waiting for the cable."""
         if not self.is_up or self.link is None:
             self.device.emit("frame.dropped", interface=self.name, reason="interface is down", raw=raw)
             return
         self.counters["tx_packets"] += 1
         self.counters["tx_bytes"] += len(raw)
         self.device.emit("frame.sent", interface=self.name, raw=raw)
-        self.link.transmit(self, raw)
+        self.link.transmit(self, raw, urgent)
 
 
 class PortChannel(Port):
@@ -270,7 +283,8 @@ class Svi(Interface):
 
     def send(self, dst: Mac, ethertype: int, payload: bytes) -> None:
         self.counters["tx_packets"] += 1
-        self.device.bridge.forward(None, self.vlan, Ethernet(dst, self.mac, ethertype, payload))
+        frame = self.device.bridge.qos.mark(Ethernet(dst, self.mac, ethertype, payload))
+        self.device.bridge.forward(None, self.vlan, frame)
 
 
 class SubInterface(Interface):

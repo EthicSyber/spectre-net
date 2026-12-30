@@ -20,16 +20,20 @@ from .packets.lacp import ETH_SLOW, SLOW_MAC
 from .packets.stp import IEEE_MAC, PVST_MAC
 from .nat import RouterGate
 from .port_security import PortSecurity
+from .power import PowerSupply
+from .recovery import Recovery
 from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, HttpServer, Resolver
 from .services.dns import reverse_name
 from .services.printing import print_document
 from .services.rtsp import StreamResult, watch
+from .services.voice import CallServer
 from .stack import IPStack
 from .tcp import TcpConnection
 from .tools import Ping, PingResult, Traceroute, TraceResult
 
 if TYPE_CHECKING:
     from .network import Network
+    from .packets.discovery import Introduction
     from .terminal.base import Terminal
 
 DEFAULT_ROUTE = IPv4Network("0.0.0.0/0")
@@ -39,6 +43,10 @@ class Device:
     """Shared behaviour. Every device has interfaces, an IP stack and a resolver."""
 
     kind = "device"
+    adapter = True  # has its own plug
+    power_class = 0  # 1 to 4 for devices that can run on power from their cable (see power.py)
+    watts = 0.0  # what it really uses
+    dhcp_wait = 0.0  # seconds to wait for word from the switch before asking for an address
     shared = False  # True for hubs, where everyone takes turns on one cable
     forwarding = False
     default_ttl = 64
@@ -52,7 +60,10 @@ class Device:
         self.name = self.hostname = name
         self.network: "Network | None" = None
         self.base_mac = Mac(0)
-        self.powered = True
+        self.powered = True  # running now
+        self.switched_on = True  # its own switch. A device without an adapter also needs power from its cable
+        self.feed: "Port | None" = None  # the port that powers it
+        self.supply: "PowerSupply | None" = None  # what it can give others
         self.interfaces: dict[str, Interface] = {}
         self.stack = IPStack(self, forwarding=self.forwarding, ttl=self.default_ttl,
                              queue_while_arping=self.queue_while_arping, arp_timeout=self.arp_timeout)
@@ -60,6 +71,7 @@ class Device:
         self.dhcp_clients: dict[str, DhcpClient] = {}
         self.dhcp_server: DhcpServer | None = None
         self.dns_server: DnsServer | None = None
+        self.call_server: CallServer | None = None
         self.discovery: "Discovery | None" = None
         self.http_servers: dict[int, HttpServer] = {}
         self._dhcp_socket: Any = None
@@ -164,21 +176,65 @@ class Device:
         if frame.dst == port.mac or frame.dst.is_group:
             self.stack.receive(iface, frame.ethertype, frame.payload, broadcast=frame.dst.is_group)
 
+    def neighbor_heard(self, port: Port, info: "Introduction") -> None:
+        """A neighbour introduced itself with CDP or LLDP."""
+        if self.supply:
+            self.supply.heard(port, info)
+
+    def address_bound(self, iface: Interface, lease: DhcpMessage) -> None:
+        """DHCP gave an interface its address, or renewed it."""
+
+    def port_shut(self, port: Port) -> None:
+        """A port was shut because something was wrong."""
+
+    def sending(self, port: Port, frame: Ethernet) -> None:
+        """A frame is about to leave."""
+
+    def urgent(self, port: Port, frame: Ethernet) -> bool:
+        """Whether a frame may overtake others that wait for the same cable."""
+        return False
+
+    # --- power -------------------------------------------------------------
+    def cable_power(self, feed: "Port | None") -> None:
+        """Power arrived over the cable, or went away."""
+        self.feed, switched_on = feed, self.switched_on
+        if feed is None:
+            self.power_off()
+            self.switched_on = switched_on
+        elif switched_on:
+            self.power_on()
+
+    def _tell_feed(self) -> None:
+        """Let the port at the other end notice that this device wants power, or no longer does."""
+        link = self.ports[0].link if self.power_class and not self.adapter and self.ports else None
+        if link:
+            port = link.other(self.ports[0])
+            if port.device.supply:
+                port.device.supply.check(port)
+
     def power_off(self) -> None:
+        self.switched_on = False
         if self.powered:
             self.stack.reset()
             for client in self.dhcp_clients.values():
                 client.stop(release=False)
             self.resolver.cache.clear()
+            if self.call_server:
+                self.call_server.reset()
             if self.discovery:
                 self.discovery.clear()
             self.powered = False
             self.emit("device.power", on=False)
             for iface in list(self.interfaces.values()):
                 iface.refresh()
+        self._tell_feed()
 
     def power_on(self) -> None:
-        if not self.powered:
+        """Switch it on. Without an adapter it only starts once its cable brings power."""
+        self.switched_on = True
+        if not self.adapter and self.feed is None:
+            self._tell_feed()
+        elif not self.powered:
             self.powered = True
             self.emit("device.power", on=True)
             for iface in list(self.interfaces.values()):
@@ -252,16 +308,26 @@ class Device:
 
     def serve_dhcp(self, network: str | None = None, router: str | None = None,
                    dns: "str | list[str] | None" = None, *, name: str = "LAN", domain: str = "",
-                   lease: int = 86400, exclude: Iterable[tuple[str, str]] = ()) -> DhcpServer:
-        """Start a DHCP server, with a first pool when ``network`` is given."""
-        pool = DhcpPool.make(name, network, router, dns, domain, lease) if network else None
+                   lease: int = 86400, exclude: Iterable[tuple[str, str]] = (),
+                   tftp: "str | list[str] | None" = None) -> DhcpServer:
+        """Start a DHCP server, with a first pool when ``network`` is given. ``tftp`` tells phones where to go."""
+        pool = DhcpPool.make(name, network, router, dns, domain, lease, tftp) if network else None
         if not self.dhcp_server:
-            self.dhcp_server = DhcpServer(self)
+            # Cisco gear ignores requests marked by a snooping switch until "ip dhcp relay information trust-all"
+            self.dhcp_server = DhcpServer(self, trust_agents=not isinstance(self, (Router, Switch)))
         if pool:
             self.dhcp_server.add_pool(pool)
         for first, last in exclude:
             self.dhcp_server.exclude(first, last)
         return self.dhcp_server
+
+    def serve_voice(self, numbers: "dict[str, Any] | None" = None) -> CallServer:
+        """Start a call server for phones. ``numbers`` maps each number to a phone, its MAC address, or None for any."""
+        if not self.call_server:
+            self.call_server = CallServer(self)
+        for number, phone in (numbers or {}).items():
+            self.call_server.add(number, phone)
+        return self.call_server
 
     def serve_http(self, pages: dict[str, str] | None = None, port: int = 80) -> HttpServer:
         self.http_servers[port] = HttpServer(self, pages, port)
@@ -453,6 +519,8 @@ class CiscoDevice(Device):
             for port in [m.port for m in iface.members]:
                 self.bridge.channels.leave(port)
                 port.set_admin(False)  # as IOS does, so the loose cables cannot make a loop
+            self.bridge.mirror.forget(iface)
+            self.bridge.snooping.forget(iface)
         elif isinstance(iface, Port):
             raise InterfaceError("Physical interfaces cannot be removed")
         self.set_ip(iface.name, None)
@@ -491,14 +559,21 @@ class Router(CiscoDevice):
 
 
 class Switch(CiscoDevice):
-    """A layer 2 switch with VLANs and spanning tree. Its VLAN interfaces are for management."""
+    """A layer 2 switch with VLANs and spanning tree. Its VLAN interfaces are for management.
+
+    ``poe`` is how many watts it can share between phones and cameras over their
+    network cables. Without it, the ports carry data only.
+    """
 
     kind = "switch"
     introduction = ("SIM-L2SW", ("switch", "igmp"))
 
-    def __init__(self, name: str, ports: "int | list[str]" = 8) -> None:
+    def __init__(self, name: str, ports: "int | list[str]" = 8, *, poe: float | None = None) -> None:
         super().__init__(name)
         self.bridge = Bridge(self)
+        self.recovery = Recovery(self)
+        if poe:
+            self.supply = PowerSupply(self, poe)
         if isinstance(ports, int):
             ports = [f"g0/{n}" for n in range(1, ports + 1)]
         for port_name in ports:
@@ -517,6 +592,27 @@ class Switch(CiscoDevice):
         if match and 1 <= int(match.group(1)) <= MAX_CHANNELS:
             return PortChannel(self, int(match.group(1)))
         return super()._create_special(name)
+
+    def receive(self, port: Port, raw: bytes) -> None:
+        if port.monitoring:
+            self.emit("frame.dropped", interface=port.name, reason="the port only sends copies", raw=raw)
+            return
+        if self.bridge.mirror.sessions:
+            try:
+                self.bridge.mirror.copy(port, Ethernet.decode(raw), "rx")
+            except PacketDecodeError:
+                pass  # damaged frames are not copied
+        super().receive(port, raw)
+
+    def sending(self, port: Port, frame: Ethernet) -> None:
+        if self.bridge.mirror.sessions:
+            self.bridge.mirror.copy(port, frame, "tx")
+
+    def urgent(self, port: Port, frame: Ethernet) -> bool:
+        return self.bridge.qos.urgent(port, frame)
+
+    def port_shut(self, port: Port) -> None:
+        self.recovery.shut(port)
 
     def handle_frame(self, port: Port, frame: Ethernet) -> None:
         if frame.dst == SLOW_MAC and frame.ethertype == ETH_SLOW:
@@ -565,6 +661,22 @@ class Switch(CiscoDevice):
         self.bridge.set_access(self._switch_port(port), vlan)
         if portfast is not None:
             self.portfast(port, portfast)
+
+    def voice(self, port: str, vlan: int | None) -> None:
+        """Tell a phone on this port to use its own VLAN. As on real switches, this also turns PortFast on."""
+        entry = self._switch_port(port)
+        if vlan is not None:
+            self.bridge.add_vlan(vlan) if vlan not in self.bridge.vlans else None
+            self.portfast(port)
+        self.bridge.set_port(entry, voice_vlan=vlan)
+        self.discovery.interface_changed(entry)  # the phone should not have to wait for the next round
+
+    def power_inline(self, port: str, mode: str = "auto", maximum: float = 30.0) -> None:
+        """How a port gives power: "auto", "static" (keep it aside) or "never"."""
+        if not self.supply:
+            raise ConfigurationError(f"{self.name} does not supply power",
+                                     hint='Give it a budget in watts: Switch("sw1", poe=124)')
+        self.supply.set_mode(self._switch_port(port), mode, maximum)
 
     def trunk(self, port: str, allowed: "Iterable[int] | None" = None, native: int = 1) -> None:
         """Carry many VLANs, tagged. ``allowed=None`` means all of them."""

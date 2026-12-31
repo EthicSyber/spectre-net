@@ -73,7 +73,7 @@ def test_the_builder_leaves_other_folders_alone(tmp_path: Path) -> None:
     assert (tmp_path / "mine.txt").read_text() == "keep me"
 
 
-@pytest.mark.parametrize("what", ["challenges", "tours", "python"])
+@pytest.mark.parametrize("what", ["challenges", "tours", "python", "shift"])
 def test_the_lab_terminal(what: str, tmp_path: Path) -> None:
     _python(str(Path(__file__).resolve()), what, str(tmp_path), cwd=tmp_path)
 
@@ -98,6 +98,49 @@ def _play(play, steps: list) -> dict:  # type: ignore[no-untyped-def]
         answer = json.loads(play.run(line))
         assert not any(w in answer["out"] for w in WRONG), f"{line}: {answer['out']}"
     return answer
+
+
+def _shift() -> None:
+    """The game: every ghost gets through an open office, and its ward stops it without stopping anybody's work."""
+    import shift  # type: ignore[import-not-found]
+
+    def ask(what: str, *args: str) -> dict:  # type: ignore[type-arg]
+        return json.loads(getattr(shift, what)(*args))
+
+    def stuck() -> list:  # type: ignore[type-arg]
+        return [name for name in shift.JOBS if ask("job", name)["wrong"]]
+
+    assert set(shift.CLUES) == set(shift.HAUNTINGS) and ask("about")["nights"]
+    for ghost, (_, name) in shift.CLUES.items():
+        ward = shift.WARDS[name]
+        for socket in ("sw1", "sw2"):
+            where = socket if socket in ward.where else "r1"
+            ask("open_shift", socket)
+            answer = ask("attack", ghost)
+            assert answer["worked"] and any(f[6] for f in answer["frames"]), (ghost, socket)
+            answer = ask("cast", where, name)
+            assert answer["on"] and answer["typed"] and answer["wards"][where] == [name]
+            assert stuck() == []
+            assert not ask("attack", ghost)["worked"], (ghost, socket)
+            assert stuck() == []
+            assert not ask("cast", where, name)["on"]
+            assert ask("attack", ghost)["worked"], f"{name} was not taken down"
+    ask("open_shift")
+    ask("cast", "r1", "slam")
+    assert stuck() == ["shop", "out"]
+    assert ask("cast", "r1", "door")["wards"]["r1"] == ["door"] and stuck() == []  # one replaces the other
+    ask("cast", "sw2", "sick")
+    assert stuck() == ["staff2"]
+    met: set = set()
+    open_wards: set = set()
+    for night in shift.NIGHTS:
+        met |= set(night.meet)
+        open_wards |= set(night.wards)
+        for when, ghost, socket in night.visits:
+            ward = shift.WARDS[shift.CLUES[ghost][1]]
+            assert ghost in met and ward.name in open_wards and ward.cost <= night.sparks
+            assert (socket in shift.SOCKETS) == ("sw1" in ward.where)
+        assert list(night.visits) == sorted(night.visits)
 
 
 def _main(what: str, folder: str) -> None:
@@ -128,6 +171,8 @@ def _main(what: str, folder: str) -> None:
                 names = {n["id"] for n in answer["net"]["nodes"]}
                 assert names == set(play.NET["net"].devices)
                 assert all({f[1], f[2]} <= names for f in answer["frames"])
+    elif what == "shift":
+        _shift()
     else:
         play.open_lab("office")
         answer = json.loads(play.run_python("net = Network()\nnet.add(PC('a', '10.0.0.1/24'))\nnet.add(PC('b', '10.0.0.2/24'))\n"

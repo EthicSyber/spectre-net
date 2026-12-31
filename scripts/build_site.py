@@ -534,6 +534,7 @@ def topbar(active: str) -> str:
     <a class="brand" href="index.html" aria-label="spectre-net home"><img src="assets/img/icon-64.png" alt="" width="34" height="34"><span>spectre-net</span></a>
     <nav class="mainnav" aria-label="Main">
       {nav("play.html", "Lab", "lab")}
+      {nav("shift.html", "Game", "game")}
       {nav("quickstart.html", "Docs", "docs")}
       {nav("api.html", "API", "api")}
       <a href="{REPO}" target="_blank" rel="noopener" class="gh">{GITHUB_SVG}<span>GitHub</span></a>
@@ -586,7 +587,7 @@ def shell(title: str, description: str, page: str, kind: str, active: str, body:
   <div class="footer-inner">
     <div class="footer-brand"><img src="assets/img/icon-64.png" alt="" width="28" height="28">spectre-net</div>
     <nav aria-label="Footer">
-      <a href="play.html">Lab terminal</a><a href="quickstart.html">Docs</a><a href="api.html">API</a>
+      <a href="play.html">Lab terminal</a><a href="shift.html">The night shift</a><a href="quickstart.html">Docs</a><a href="api.html">API</a>
       <a href="{REPO}" target="_blank" rel="noopener">GitHub</a><a href="{PYPI}" target="_blank" rel="noopener">PyPI</a>
     </nav>
     <p>Version {VERSION}, by <a href="https://github.com/EthicSyber" target="_blank" rel="noopener">EthicSyber</a>, under the <a href="{REPO}/blob/main/LICENSE" target="_blank" rel="noopener">MIT licence</a>. Contains no Cisco software, and is not connected with Cisco.</p>
@@ -756,7 +757,7 @@ def build(out: Path, runtime: bool = False) -> list[str]:
     shutil.copytree(SITE_SRC / "img", out / "assets" / "img")
     for name in ("icon.png", "social-preview.jpg"):
         shutil.copy(ROOT / "assets" / name, out / "assets" / "img" / name)
-    for name in ("ui.js", "worker.js", "play.py", "ghosts.py"):
+    for name in ("ui.js", "worker.js", "play.py", "ghosts.py", "shift.js", "shift.py"):
         shutil.copy(SITE_SRC / "play" / name, lab / name)
     (lab / "spectrenet.json").write_text(package_json(), encoding="utf-8")
     (lab / "runtime" / "NOTICE.txt").write_text(RUNTIME_NOTICE, encoding="utf-8")
@@ -767,7 +768,8 @@ def build(out: Path, runtime: bool = False) -> list[str]:
 
     rewrite = make_rewriter()
     pages: dict[str, Page] = {}
-    search: list[dict] = [{"p": "Lab", "t": "Lab terminal", "u": "play.html", "x": "Use the sample networks in your browser, without installing anything."}]
+    search: list[dict] = [{"p": "Lab", "t": "Lab terminal", "u": "play.html", "x": "Use the sample networks in your browser, without installing anything."},
+                          {"p": "Game", "t": "The night shift", "u": "shift.html", "x": "A game on top of spectre-net: guard an office network against the red ghosts, night after night."}]
     for section, items in PAGES:
         for slug, source, label in items:
             page = pages[slug] = Page(slug, source, rewrite)
@@ -790,7 +792,10 @@ def build(out: Path, runtime: bool = False) -> list[str]:
     missing = missing.replace("<head>", f'<head>\n<base href="{SITE_URL}">', 1)
     for name, text in (("index", home_page()), ("404", missing),
                        ("play", shell("Lab terminal - spectre-net", "Use simulated Cisco-style switches, routers and PCs in your browser, and watch "
-                                      "their packets cross the wires.", "play.html", "home", "lab", terminal, "wires.js scenes.js play/ui.js"))):
+                                      "their packets cross the wires.", "play.html", "home", "lab", terminal, "wires.js scenes.js play/ui.js")),
+                       ("shift", shell("The night shift - spectre-net", "A game played inside a simulated network: you are the good ghost, and you guard an "
+                                       "office against the red ones.", "shift.html", "home", "game",
+                                       (SITE_SRC / "shift.html").read_text(encoding="utf-8"), "wires.js play/shift.js"))):
         (out / f"{name}.html").write_text(text, encoding="utf-8")
         if name != "404":
             home.links += re.findall(r'href="([^"]+)"', text)

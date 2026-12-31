@@ -1,0 +1,42 @@
+<main id="main" class="shift" data-state="loading">
+
+<section class="hud" aria-label="The night so far">
+  <h1>The night shift</h1>
+  <div class="hud-item"><span>Time</span><b id="hour">23:00</b></div>
+  <div class="hud-item"><span id="trust-label">Trust</span><div class="trust" role="meter" aria-labelledby="trust-label" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i></i></div></div>
+  <div class="hud-item"><span>Sparks</span><b class="sparks" id="sparks" role="img" aria-label="Sparks"></b></div>
+  <div class="hud-item"><span>Score</span><b id="score">0</b></div>
+  <div class="hud-buttons"><button type="button" class="small" id="sound" aria-pressed="true">Sound</button><button type="button" class="small" id="pause">Pause</button></div>
+</section>
+
+<section class="shift-grid">
+  <div class="field" id="field">
+    <canvas id="office" role="img" aria-label="Map of the office. Your spectre moves along its cables."></canvas>
+    <p class="shout" id="shout" role="status"></p>
+    <div class="curtain" id="curtain" role="dialog" aria-modal="false" aria-labelledby="card-title">
+      <div class="night-card" id="card">
+        <h2 id="card-title">You are the good ghost</h2>
+        <p>The office sleeps, and its network is all yours. Red ghosts come through the wires at night. Get to the right switch or router in time and put up a ward.</p>
+        <p class="wait" id="wait">Starting...</p>
+        <div class="progress" aria-hidden="true"><i id="bar"></i></div>
+      </div>
+    </div>
+  </div>
+  <div class="wards" aria-label="Wards here"><p class="here" id="here">Click a device, or use the arrow keys, to move.</p><div class="ward-row" id="wards"></div></div>
+  <aside class="side">
+    <section class="signs"><h2 class="red">Red ghosts</h2><ol id="signs"></ol><p class="quiet" id="quiet">All quiet.</p></section>
+    <section class="typed"><h2>What your ward typed</h2><pre id="typed">Every ward is a real configuration. You will see it here.</pre></section>
+  </aside>
+</section>
+
+<section class="play-notes">
+  <h2>What is real here</h2>
+  <div class="uses">
+    <div><h3>The network decides</h3><p>The office is a spectre-net network whose switches and routers follow the real rules. A ghost attacks with real frames, and whether it gets through depends on what the devices do with them. Nothing is rolled with dice.</p></div>
+    <div><h3>So do your wards</h3><p>Each one types commands into a device. Some also stop a ghost they were not meant for, and the blunt ones stop your own people as well.</p></div>
+    <div><h3>What is only a game</h3><p>Sparks. On a real network you would leave every good ward up all the time. Practise typing them yourself in the <a href="play.html#haunted">haunted lab</a>, or read <a href="security.html">how the attacks work</a>.</p></div>
+  </div>
+  <p class="facts">Everything stays in this tab, and no packet reaches a real network. The first visit downloads about 13 MB, mostly Python. Built with <code>pip install spectre-net</code>, as <a href="games.html">In a game</a> shows.</p>
+</section>
+
+</main>

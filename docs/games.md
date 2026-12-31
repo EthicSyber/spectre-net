@@ -3,6 +3,15 @@
 spectre-net has no graphics and never prints. It tells you what happens, and your game decides what that looks like. The
 map in the [lab terminal](https://ethicsyber.github.io/spectre-net/play.html) works exactly this way.
 
+[The night shift](https://ethicsyber.github.io/spectre-net/shift.html) is a small game built this way, and you can play it in
+your browser. You guard an office against the [red ghosts](security.md). Its two halves are a good place to start your own:
+
+* [`site/play/shift.py`](https://github.com/EthicSyber/spectre-net/blob/main/site/play/shift.py) is the office. It types a
+  ward into a switch, lets a colleague open a page or a ghost attack, and reports what the network made of it, together with
+  the frames to draw.
+* [`site/play/shift.js`](https://github.com/EthicSyber/spectre-net/blob/main/site/play/shift.js) is the game: the clock, the
+  player, the score and the drawing. It never decides whether an attack works.
+
 ## Keep time together
 
 Simulated time stands still until you run it. In a game loop, let as much of it pass as you want each frame to show:

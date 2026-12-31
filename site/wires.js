@@ -212,7 +212,8 @@
   };
 
   // Sets frames flying in the order they were sent. A frame leaves once whatever caused it has arrived.
-  Wires.prototype.play = function (frames, done) {
+  // With `join` they fly beside those already under way. `this.lasts` says how many milliseconds it takes.
+  Wires.prototype.play = function (frames, done, join) {
     var hop = 560, beat = 0, last = null, at = {}, free = {}, plan = [], end = 0, self = this;
     frames.forEach(function (f) {
       if (!self.byId[f[1]] || !self.byId[f[2]]) return;
@@ -227,7 +228,8 @@
     });
     var rate = Math.max(1, end / (this.o.longest || 15000)), now = performance.now();
     plan.forEach(function (p) { p.start = now + p.start / rate; p.span = Math.max(150, hop / rate); });
-    this.flights = plan; this.done = done || null;
+    this.lasts = end / rate;
+    this.flights = join ? this.flights.concat(plan) : plan; this.done = done || null;
     if (still) { this.flights = []; plan.forEach(function (p) { if (self.o.onframe) self.o.onframe(p); }); if (done) done(); }
     this.wake();
     return plan.length;

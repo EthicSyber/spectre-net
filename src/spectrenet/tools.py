@@ -86,14 +86,14 @@ class Ping:
     def __init__(self, device: "Device", target: IP, *, count: int = 4, size: int = 56,
                  timeout: float = 4.0, interval: float | None = 1.0, ttl: int | None = None,
                  dont_fragment: bool = False, src: IP | None = None,
-                 on_done: Callable[[PingResult], None] | None = None) -> None:
+                 on_done: Callable[[PingResult], None] | None = None, background: bool = False) -> None:
         if count < 1 or timeout <= 0 or not 0 <= size <= 65507 or (interval is not None and interval < 0):
             raise ConfigurationError("ping: count, size, timeout and interval must be sensible numbers")
         if ttl is not None and not 1 <= ttl <= 255:
             raise ConfigurationError("ping: TTL must be between 1 and 255")
         self.device, self.count, self.size = device, count, size
         self.timeout, self.interval, self.ttl, self.dont_fragment = timeout, interval, ttl, dont_fragment
-        self.on_done, self.src = on_done, src
+        self.on_done, self.src, self.background = on_done, src, background
         self.result = PingResult(target, size)
         self.ident = device.next_ping_id()
         self.done = False
@@ -105,9 +105,10 @@ class Ping:
 
     def _send(self, seq: int) -> None:
         clock = self.device.clock
-        self._waiting[seq] = (clock.now, clock.after(self.timeout, self._settle, PingReply(seq, "timeout")))
+        self._waiting[seq] = (clock.now, clock.after(
+            self.timeout, self._settle, PingReply(seq, "timeout"), background=self.background))
         if self.interval is not None and seq < self.count:
-            clock.after(self.interval, self._send, seq + 1)
+            clock.after(self.interval, self._send, seq + 1, background=self.background)
         payload = bytes(i & 0xFF for i in range(self.size))
         try:
             _send_echo(self.device, self.ident, seq, payload, self.result.target, ttl=self.ttl, src=self.src,

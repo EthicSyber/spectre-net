@@ -297,6 +297,31 @@ class SignInError(WirelessError):
     code = "service.wifi.sign_in"
 
 
+class SnmpError(ServiceError):
+    """A device did not answer a monitoring question."""
+    code = "service.snmp"
+
+
+class ProxyError(ServiceError):
+    """A proxy refused or could not fetch a page."""
+    code = "service.proxy"
+
+
+class FileError(ServiceError):
+    """A file could not be read or written."""
+    code = "service.file"
+
+
+class NoFileError(FileError):
+    """No such file or directory."""
+    code = "service.file.missing"
+
+
+class StorageError(FileError):
+    """Input/output error."""
+    code = "service.file.io"
+
+
 class VoiceError(ServiceError):
     """A phone cannot make that call."""
     code = "service.voice"

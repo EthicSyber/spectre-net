@@ -64,6 +64,16 @@ def test_clock_refuses_misuse():
         clock.run()
 
 
+def test_a_busy_network_can_run_for_hours():
+    clock = Clock(event_limit=100)
+
+    def tick():
+        clock.after(1, tick)
+    tick()
+    clock.run(7200)
+    assert clock.now == 7200 and clock.events_run == 7200
+
+
 def test_event_patterns():
     bus, seen = EventBus(), []
     off = bus.on("packet.*", lambda e: seen.append(e.reason))

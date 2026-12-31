@@ -147,6 +147,7 @@ PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "mtu6": (_number(1280, 1500), "<1280-1500>"), "rainterval": (_number(4, 1800), "<4-1800>  seconds"),
     "channel": (_number(1, 165), "<1-165>  channel"), "dbm": (_dbm, "<-1 - 23>  dBm"),
     "wlanid": (_number(1, 4096), "<1-4096>  WLAN ID"), "txlevel": (_number(1, 8), "<1-8>  power level, 1 is the most"),
+    "stratum": (_number(1, 15), "<1-15>  stratum number"),
     "stations": (_number(1, 255), "<1-255>  clients"),
     "ralifetime": (_number(0, 9000), "<0-9000>  seconds"),
 }

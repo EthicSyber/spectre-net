@@ -11,9 +11,11 @@ from .bridge import Bridge
 from .channels import MAX_CHANNELS
 from .clock import Clock
 from .discovery import Discovery
+from .duties import Duties
 from .errors import (SpectreError, ConfigurationError, DeviceNotAttachedError, DnsError, InterfaceError,
                      NameNotFoundError, NetworkError, NoFreeInterfaceError, PacketDecodeError, PacketError,
                      TcpTimeoutError, TransportError, UnknownInterfaceError, WirelessError)
+from .events import Event
 from .interfaces import Interface, Loopback, Null, Port, PortChannel, SubInterface, Svi, full_name
 from .packets import DhcpMessage, DnsRecord, Ethernet, UdpDatagram
 from .packets.lacp import ETH_SLOW, SLOW_MAC
@@ -26,12 +28,13 @@ from .policy import Policy
 from .port_security import PortSecurity
 from .power import PowerSupply
 from .recovery import Recovery
-from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, HttpServer, Resolver
+from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, Resolver
 from .services.dns import reverse_name
 from .services.dhcp import relay
 from .services.radius import RadiusServer
 from .services.printing import print_document
 from .services.rtsp import StreamResult, watch
+from .services.syslog import CiscoJournal, Journal
 from .services.voice import CallServer
 from .routing import RoutingTable
 from .stack import IPStack
@@ -48,7 +51,7 @@ if TYPE_CHECKING:
 DEFAULT_ROUTE, DEFAULT_ROUTE6 = IPv4Network("0.0.0.0/0"), IPv6Network("::/0")
 
 
-class Device:
+class Device(Duties):
     """Shared behaviour. Every device has interfaces, an IP stack and a resolver."""
 
     kind = "device"
@@ -84,7 +87,7 @@ class Device:
         self.call_server: CallServer | None = None
         self.radius_server: RadiusServer | None = None
         self.discovery: "Discovery | None" = None
-        self.http_servers: dict[int, HttpServer] = {}
+        self._start_duties()
         self._dhcp_socket: Any = None
         self._ping_id = 0
 
@@ -101,9 +104,13 @@ class Device:
             iface.refresh()
         if self.discovery:
             self.discovery.start()
+        if self.powered:
+            self._duties_begin()
 
     def emit(self, name: str, /, **data: Any) -> None:
         if self.network:
+            if self.powered:
+                self._note(name, data)
             self.network.events.emit(name, self.network.clock.now, self.name, data)
 
     def next_ping_id(self) -> int:
@@ -159,6 +166,8 @@ class Device:
         self.stack.interface_changed(iface)
         if self.discovery and isinstance(iface, Port) and iface.physical:
             self.discovery.interface_changed(iface)
+        if self.agent:
+            self.agent.link_changed(iface)
         for other in list(self.interfaces.values()):
             if isinstance(other, SubInterface) and other.parent is iface:
                 other.refresh()
@@ -250,6 +259,7 @@ class Device:
                 self.call_server.reset()
             if self.discovery:
                 self.discovery.clear()
+            self._duties_end()
             self.powered = False
             self.emit("device.power", on=False)
             for iface in list(self.interfaces.values()):
@@ -266,6 +276,7 @@ class Device:
             self.emit("device.power", on=True)
             for iface in list(self.interfaces.values()):
                 iface.refresh()
+            self._duties_begin()
 
     # --- configuration -----------------------------------------------------
     def set_ip(self, interface: str, address: str | None) -> None:
@@ -418,10 +429,6 @@ class Device:
             self.radius_server.add(name, password)
         return self.radius_server
 
-    def serve_http(self, pages: dict[str, str] | None = None, port: int = 80) -> HttpServer:
-        self.http_servers[port] = HttpServer(self, pages, port)
-        return self.http_servers[port]
-
     # --- tools that run the clock until they finish ------------------------
     def _finish(self, done: Callable[[], bool]) -> None:
         self.clock.run(until=done)
@@ -511,24 +518,6 @@ class Device:
         if conn.error:
             raise conn.error
         return conn
-
-    def http_get(self, url: str) -> tuple[int, str]:
-        """Fetch ``http://host[:port]/path`` and return the status and body. IPv6 addresses go in [brackets]."""
-        match = re.fullmatch(r"(?:http://)?(\[[^]/]+\]|[^/:]+)(?::(\d{1,5}))?(/.*)?", url)
-        if not match:
-            raise ConfigurationError(f"{url!r} is not an http:// address")
-        host, port, path = match.group(1), int(match.group(2) or 80), match.group(3) or "/"
-        conn = self.tcp_connect(host.strip("[]"), port)
-        conn.send(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spectre-net\r\n\r\n".encode())
-        self._finish(lambda: conn.peer_closed or conn.state == "CLOSED")
-        if conn.error:
-            raise conn.error
-        conn.close()
-        head, _, body = bytes(conn.received).partition(b"\r\n\r\n")
-        try:
-            return int(head.split()[1]), body.decode("utf-8", "replace")
-        except (IndexError, ValueError):
-            raise TcpTimeoutError(f"{host} did not send a valid HTTP reply") from None
 
     def terminal(self) -> "Terminal":
         """A command line for this device, in the style that suits it."""
@@ -651,10 +640,12 @@ class CiscoDevice(Device):
     default_ttl = 255
     queue_while_arping = False
     arp_timeout = 14400.0
+    battery = False
     introduction: tuple[str, tuple[str, ...]] = ("SIM", ())  # platform and capabilities, for CDP and LLDP
 
     def __init__(self, name: str) -> None:
         super().__init__(name)
+        self.journal: Journal = CiscoJournal(self)
         self.discovery = Discovery(self, *self.introduction)
         self.excluded_dhcp: list[tuple[IPv4Address, IPv4Address]] = []
         self.startup_config: str | None = None
@@ -675,6 +666,16 @@ class CiscoDevice(Device):
     def terminal(self) -> "Terminal":
         from .terminal import CiscoTerminal
         return CiscoTerminal(self)
+
+    def _note(self, name: str, data: dict[str, Any]) -> None:
+        from .terminal import messages
+        if messages.wanted(name):
+            for line in messages.console(Event(name, self.clock.now, self.name, data), self):
+                self.journal.add(line)
+
+    def describe(self) -> str:
+        from .terminal.show import version
+        return version(self).split("\n")[0]
 
     def addresses_changed(self) -> None:
         if self.ospf:

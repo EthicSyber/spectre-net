@@ -4,9 +4,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ..interfaces import short_name
+from . import wireless
 from .show import clock_text
 
 if TYPE_CHECKING:
+    from ..devices import CiscoDevice
     from ..events import Event
 
 EVENTS = ("power.*", "snooping.dropped", "arp.refused", "guard.rate", "storm.detected", "port.recovering",
@@ -58,7 +60,7 @@ def _routing(event: "Event", debugging: "set[str] | frozenset[str]") -> list[str
     return [f"%IPV6_ND-4-DUPLICATE: Duplicate address {str(event.ip).upper()} on {name}"]
 
 
-def lines(event: "Event", debugging: "set[str] | frozenset[str]" = frozenset()) -> list[str]:
+def lines(event: "Event", device: "CiscoDevice", debugging: "set[str] | frozenset[str]" = frozenset()) -> list[str]:
     if event.name.split(".")[0] in ("ospf", "bgp", "gateway", "tunnel", "ipv6"):
         return _routing(event, debugging)
     name = getattr(event, "interface", "")
@@ -83,7 +85,7 @@ def lines(event: "Event", debugging: "set[str] | frozenset[str]" = frozenset()) 
     if event.name == "arp.refused":
         why = "ACL_DENY" if event.by_list else "DHCP_SNOOPING_DENY"
         return [f"%SW_DAI-4-{why}: 1 Invalid ARPs ({'Req' if event.request else 'Res'}) on {port}, vlan {event.vlan}."
-                f"([{event.mac.cisco}/{event.ip}/{event.target_mac.cisco}/{event.target_ip}/{clock_text(event.time)}])"]
+                f"([{event.mac.cisco}/{event.ip}/{event.target_mac.cisco}/{event.target_ip}/{clock_text(device, event.time)}])"]
     if event.name == "guard.rate":
         if event.what == "ARP":
             return [f"%SW_DAI-4-PACKET_RATE_EXCEEDED: {event.count} packets received in 1 seconds on {port}.",
@@ -102,3 +104,85 @@ def lines(event: "Event", debugging: "set[str] | frozenset[str]" = frozenset()) 
         return [f"%PM-4-ERR_RECOVER: Attempting to recover from {event.reason} err-disable state on {port}"]
     state = "REGISTER" if event.name == "voice.registered" else "UNREGISTER"
     return [f"%SIPPHONE-6-{state}: VOICE REGISTER POOL-{event.number} has {state.lower()}ed. IP:{event.ip}"]
+
+
+CONSOLE = ("link.*", "arp.conflict", "stp.bpduguard", "stp.native_mismatch", "stp.dispute", "security.violation",
+           "channel.*", "cdp.native_mismatch", "acl.logged", "ntp.*", *EVENTS, *wireless.EVENTS)
+_EXACT = {name for name in CONSOLE if not name.endswith("*")}
+_FAMILIES = {name.split(".")[0] for name in CONSOLE if name.endswith("*")}
+
+
+def wanted(name: str) -> bool:
+    """Whether an event gives a console message at all."""
+    return name in _EXACT or name.split(".")[0] in _FAMILIES
+
+
+def console(event: "Event", device: "CiscoDevice", debugging: "set[str] | frozenset[str]" = frozenset()) -> list[str]:
+    """What a router or switch writes on its console about an event."""
+    name = getattr(event, "interface", "")
+    if event.name in ("link.up", "link.down"):
+        state = event.name[5:]
+        if name.startswith(("Vlan", "Loopback", "Port-channel", "Tunnel", "Null")) or "." in name:
+            out = [f"%LINEPROTO-5-UPDOWN: Line protocol on Interface {name}, changed state to {state}"]
+        elif state == "down" and not event.admin_up:
+            out = [f"%LINK-5-CHANGED: Interface {name}, changed state to administratively down",
+                   f"%LINEPROTO-5-UPDOWN: Line protocol on Interface {name}, changed state to down"]
+        else:
+            out = [f"%LINK-3-UPDOWN: Interface {name}, changed state to {state}",
+                   f"%LINEPROTO-5-UPDOWN: Line protocol on Interface {name}, changed state to {state}"]
+    elif event.name == "acl.logged":
+        action = "permitted" if event.permitted else "denied"
+        if not event.extended:
+            out = [f"%SEC-6-IPACCESSLOGS: list {event.access_list} {action} {event.src} 1 packet"]
+        elif event.proto == "icmp":
+            out = [f"%SEC-6-IPACCESSLOGDP: list {event.access_list} {action} icmp {event.src} -> {event.dst} "
+                   f"({event.icmp[0]}/{event.icmp[1]}), 1 packet"]
+        elif event.proto in ("tcp", "udp"):
+            out = [f"%SEC-6-IPACCESSLOGP: list {event.access_list} {action} {event.proto} "
+                   f"{event.src}({event.sport}) -> {event.dst}({event.dport}), 1 packet"]
+        else:
+            out = [f"%SEC-6-IPACCESSLOGNP: list {event.access_list} {action} {event.proto} "
+                   f"{event.src} -> {event.dst}, 1 packet"]
+    elif event.name == "arp.conflict":
+        out = [f"%IP-4-DUPADDR: Duplicate address {event.ip} on {name}, sourced by {event.mac.cisco}"]
+    elif event.name == "stp.bpduguard":
+        out = [f"%SPANTREE-2-BLOCK_BPDUGUARD: Received BPDU on port {short_name(name)} with BPDU Guard "
+               "enabled. Disabling port.",
+               f"%PM-4-ERR_DISABLE: bpduguard error detected on {short_name(name)}, "
+               f"putting {short_name(name)} in err-disable state"]
+    elif event.name == "security.violation":
+        out = [f"%PORT_SECURITY-2-PSECURE_VIOLATION: Security violation occurred, caused by MAC address "
+               f"{event.mac.cisco} on port {name}."]
+        if event.action == "shutdown":
+            out.insert(0, f"%PM-4-ERR_DISABLE: psecure-violation error detected on {short_name(name)}, "
+                          f"putting {short_name(name)} in err-disable state")
+    elif event.name == "channel.misconfig":
+        out = [f"%PM-4-ERR_DISABLE: channel-misconfig error detected on {short_name(name)}, "
+               f"putting {short_name(name)} in err-disable state"]
+    elif event.name == "channel.joined":
+        out = [f"%EC-5-BUNDLE: Interface {name} joined port-channel {event.channel}"]
+    elif event.name == "channel.left":
+        out = [f"%EC-5-UNBUNDLE: Interface {name} left the port-channel {event.channel}"]
+    elif event.name == "channel.suspended":
+        out = [f"%EC-5-CANNOT_BUNDLE2: {short_name(name)} is not compatible with {event.channel} and will be "
+               f"suspended ({event.reason})"]
+    elif event.name == "cdp.native_mismatch":
+        out = [f"%CDP-4-NATIVE_VLAN_MISMATCH: Native VLAN mismatch discovered on {name} ({event.local}), "
+               f"with {event.neighbor} {event.remote_port} ({event.remote})."]
+    elif event.name == "stp.dispute":
+        out = [f"%SPANTREE-2-BLOCK_DISPUTE: Blocking {short_name(name)} on VLAN{event.vlan:04d}. "
+               "The neighbour does not hear this switch."]
+    elif event.name == "ntp.synchronized":
+        out = [f"%NTP-6-PEERREACH: Peer {event.server} is reachable"]
+    elif event.name == "ntp.lost":
+        out = [f"%NTP-4-PEERUNREACH: Peer {event.server} is unreachable"]
+    elif event.name == "ntp.stepped":
+        out = []
+    elif event.name.startswith(("wifi.", "capwap.")):
+        out = list(wireless.messages(event, device))
+    elif event.name != "stp.native_mismatch":
+        out = lines(event, device, debugging)
+    else:
+        out = [f"%SPANTREE-2-RECV_PVID_ERR: Received BPDU with inconsistent peer vlan id {event.remote} "
+               f"on {name} VLAN{event.local}."]
+    return out

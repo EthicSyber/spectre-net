@@ -11,6 +11,7 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any
 
+from . import lab_duties
 from .access_point import AccessPoint
 from .addresses import Mac
 from .appliances import Appliance, Camera, Printer
@@ -23,17 +24,20 @@ from .gadgets import Microwave, Smartphone
 from .home import HomeRouter
 from .interfaces import Interface
 from .link import Link
+from .monitor import Monitor
 from .network import Network
 from .phones import Phone
 from .plain import Hub, MediaConverter, PlainDevice, PowerInjector, UnmanagedSwitch
+from .servers import LoadBalancer, ProxyServer
 from .services import DhcpPool
+from .storage import Storage
 from .wlan import Profile
 from .services.voice import Line, PhoneEntry
 
 VERSION = 1
 KINDS = {**MAIN_KINDS, **{c.kind: c for c in (Hub, UnmanagedSwitch, MediaConverter, Printer, Camera, Phone, Firewall,
                                            HomeRouter, PowerInjector, Smartphone, Microwave, AccessPoint,
-                                           WirelessController)}}
+                                           WirelessController, LoadBalancer, ProxyServer, Storage, Monitor)}}
 
 
 def network_to_dict(net: Network) -> dict[str, Any]:
@@ -120,8 +124,10 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
             "lines": {str(tag): [line.number, line.name] for tag, line in server.lines.items()},
             "phones": [[str(p.mac) if p.mac else None, {str(b): t for b, t in p.lines.items()}]
                        for p in server.phones.values()]}
-    if device.http_servers and not isinstance(device, (Appliance, HomeRouter)):
-        data["http_servers"] = {str(port): s.pages for port, s in device.http_servers.items()}
+    if not isinstance(device, HomeRouter):
+        data.update(lab_duties.web_servers(device))
+    if isinstance(device, PC):
+        data.update(lab_duties.to_dict(device))
     return data
 
 
@@ -229,8 +235,9 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
         voice.lines = {int(tag): Line(*line) for tag, line in saved["lines"].items()}
         voice.phones = {n: PhoneEntry(Mac(mac) if mac else None, {int(b): t for b, t in lines.items()})
                         for n, (mac, lines) in enumerate(saved["phones"], 1)}
-    for port, pages in data.get("http_servers", {}).items():
-        device.serve_http(pages, int(port))
+    lab_duties.load_web_servers(device, data)
+    if isinstance(device, PC):
+        lab_duties.from_dict(device, data)
     return device
 
 

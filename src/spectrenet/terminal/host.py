@@ -21,6 +21,7 @@ from ..stack import ArpEntry
 from ..tools import PingReply, TraceResult
 from . import wifi
 from .base import Terminal, table
+from .server import ServerCommands
 
 if TYPE_CHECKING:
     from ..devices import PC
@@ -59,11 +60,40 @@ def _options(args: list[str], values: str, flags: str) -> tuple[dict[str, str], 
     return found, rest
 
 
+def _plumbing(line: str) -> tuple[list[str], str, bool]:
+    """Split at | and > outside quotes: the commands, the file to write, and whether to add to it."""
+    parts, quote, more = [""], "", False
+    marks = ""
+    at = 0
+    while at < len(line):
+        c = line[at]
+        if quote:
+            quote = "" if c == quote else quote
+        elif c in "\"'":
+            quote = c
+        elif c == "|" or c == ">" and line[at - 1:at] == " ":
+            if line[at:at + 2] == ">>":
+                more, at = True, at + 1
+            marks += c
+            parts.append("")
+            at += 1
+            continue
+        parts[-1] += c
+        at += 1
+    target = parts.pop().strip().strip("\"'") if marks.endswith(">") else ""
+    if marks.endswith(">") and not target:
+        return [""], "", False
+    return parts, target, more
+
+
 class HostTerminal(Terminal):
     device: "PC"
 
     def __init__(self, device: "PC") -> None:
         super().__init__(device)
+        self.cwd = "/home/user"
+        self.stdin: str | None = None  # what came through a pipe
+        more = self._more = ServerCommands(self)
         self._family: int | None = None  # 4 or 6 after "ip -4" or "ip -6"
         self.commands: dict[str, tuple[Callable[[list[str]], str], str]] = {
             "ping": (self._ping, "send echo requests to a host"),
@@ -86,14 +116,12 @@ class HostTerminal(Terminal):
             "nslookup": (self._nslookup, "look up a name or an address in DNS"),
             "dig": (self._dig, "query DNS in detail (-x for reverse)"),
             "host": (self._host, "look up a name or an address briefly"),
-            "curl": (self._curl, "fetch a web page"),
+            "curl": (more.curl, "fetch a web page (-i headers, -x proxy, -b and -c cookies, -o file)"),
             "lp": (self._lp, "print some text (lp -h PRINTER TEXT)"),
             "lpr": (self._lp, "the same, Windows style (lpr -S PRINTER TEXT)"),
             "ffplay": (self._ffplay, "watch a camera (ffplay -t SECONDS rtsp://CAMERA/live)"),
             "nc": (self._nc, "test a TCP port (nc -zv host port)"),
             "hostname": (self._hostname, "show or set this computer's name"),
-            "cat": (self._cat, "show /etc/hosts or /etc/resolv.conf"),
-            "type": (self._cat, "the same, Windows style"),
             "uname": (self._uname, "show the system name"),
             "ver": (self._uname, "the same, Windows style"),
             "history": (self._history, "show earlier commands"),
@@ -102,6 +130,8 @@ class HostTerminal(Terminal):
             "help": (self._help, "show this list"),
             "exit": (self._exit, "close the terminal"),
         }
+        last = {name: self.commands.pop(name) for name in ("history", "clear", "cls", "help", "exit")}
+        self.commands |= {**more.commands(), **last}
 
     @property
     def windows(self) -> bool:
@@ -109,7 +139,12 @@ class HostTerminal(Terminal):
 
     @property
     def prompt(self) -> str:
-        return "C:\\Users\\user>" if self.windows else f"user@{self.device.hostname}:~$ "
+        where = self.cwd
+        if self.windows:
+            return "C:" + ("/Users/user" + where[10:] if (where + "/").startswith("/home/user/") else where).replace(
+                "/", "\\") + ">"
+        short = "~" + where[10:] if (where + "/").startswith("/home/user/") else where
+        return f"user@{self.device.hostname}:{short}$ "
 
     def execute(self, line: str) -> str:
         if not line.strip():
@@ -117,12 +152,32 @@ class HostTerminal(Terminal):
         self.history.append(line)
         if not self.device.powered:
             return "The computer is switched off."
+        steps, target, more = _plumbing(line)
+        self.stdin = None
+        for step in steps:
+            out, good = self._command(step)
+            if not good:
+                return out
+            self.stdin = out
+        if target:
+            try:
+                self._more.write(target, out + "\n" * bool(out), more)
+            except SpectreError as exc:
+                return f"bash: {exc.message}" if not self.windows else exc.message
+            return ""
+        return out
+
+    def _command(self, line: str) -> tuple[str, bool]:
+        """Run one command. Also says whether that went well."""
+        if not line.strip():
+            return ("The syntax of the command is incorrect." if self.windows else
+                    "bash: syntax error near unexpected token"), False
         try:
-            quoted = line.split()[0].lower().startswith("netsh")
+            quoted = line.split()[0].lower().startswith(("netsh", "echo", "findstr"))
             words = (wifi.words(line) if quoted else line.split()) if self.windows \
                 else shlex.split(line)
         except ValueError as exc:
-            return f"bash: syntax error: {exc}"
+            return f"bash: syntax error: {exc}", False
         name = words[0].lower() if self.windows else words[0]
         name = name.removesuffix(".exe")
         if name == "sudo" and len(words) > 1:
@@ -131,14 +186,14 @@ class HostTerminal(Terminal):
         try:
             if name not in self.commands:
                 raise UnknownCommandError(name)
-            return self.commands[name][0](words[1:]).rstrip("\n")
+            return self.commands[name][0](words[1:]).rstrip("\n"), True
         except UnknownCommandError:
             if self.windows:
                 return (f"'{name}' is not recognized as an internal or external command,\n"
-                        "operable program or batch file.")
-            return f"{name}: command not found"
+                        "operable program or batch file."), False
+            return f"{name}: command not found", False
         except SpectreError as exc:
-            return f"{name}: {exc.message}"
+            return f"{name}: {exc.message}", False
 
     # --- reachability ------------------------------------------------------
     @staticmethod
@@ -405,6 +460,8 @@ class HostTerminal(Terminal):
                     f"    inet {i.address} brd {i.address.network.broadcast_address} scope global{dynamic} {i.name}",
                     f"       valid_lft {life} preferred_lft {life}",
                 ]
+                out += [line for ip in i.shared for line in (
+                    f"    inet {ip}/32 scope global {i.name}", "       valid_lft forever preferred_lft forever")]
             if not link_only and self._family != 4:
                 out += self._inet6(i)
         if names and not out:
@@ -519,6 +576,8 @@ class HostTerminal(Terminal):
 
     def _netsh(self, args: list[str]) -> str:
         words = [a.lower() for a in args]
+        if words[:1] == ["winhttp"]:
+            return self._winhttp(args[1:])
         if words[:1] == ["wlan"]:
             return wifi.netsh(self.device, args[1:])
         if len(words) != 4 or not all(full.startswith(w) and len(w) > 2 for w, full in zip(
@@ -531,6 +590,19 @@ class HostTerminal(Terminal):
                      for j, ip, n, state in self._neighbours6() if j is i]
             out += ["", f"Interface {number}: {self._adapter(i)}", "", table(rows, (46, 19, 20))]
         return "\n".join(out)
+
+    def _winhttp(self, args: list[str]) -> str:
+        words = [a.lower() for a in args]
+        if words[:2] == ["set", "proxy"] and len(args) > 2:
+            self.device.set_proxy(args[2].rpartition("=")[2].strip('"'), args[3].strip('"').split(";") if args[3:] else ())
+        elif words[:2] == ["reset", "proxy"]:
+            self.device.set_proxy(None)
+        elif words[:2] != ["show", "proxy"]:
+            raise UsageError("use: netsh winhttp show proxy, set proxy HOST:3128 or reset proxy")
+        proxy = self.device.proxy
+        return "\nCurrent WinHTTP proxy settings:\n\n" + (
+            f"    Proxy Server(s) :  {proxy[0]}:{proxy[1]}\n    Bypass List     :  "
+            f"{';'.join(self.device.no_proxy) or '(none)'}" if proxy else "    Direct access (no proxy server).")
 
     def _neighbours(self) -> list[tuple]:
         stack, now = self.device.stack, self.device.clock.now
@@ -909,26 +981,6 @@ class HostTerminal(Terminal):
             or f"{name} has no {kind} record"
 
     # --- everything else ---------------------------------------------------
-    def _curl(self, args: list[str]) -> str:
-        urls = [a for a in args if not a.startswith("-")]
-        if len(urls) != 1:
-            return "curl: try 'curl http://host/path'"
-        found = re.fullmatch(r"(?:http://)?(\[[^]/]+\]|[^/:]+)(?::(\d+))?(/.*)?", urls[0])
-        if not found:
-            return "curl: (3) URL rejected: only http:// addresses are supported"
-        host, port = found.group(1).strip("[]"), found.group(2) or "80"
-        try:
-            self.device.resolve(host)
-        except DnsError:
-            return f"curl: (6) Could not resolve host: {host}"
-        try:
-            status, body = self.device.http_get(urls[0])
-        except TcpRefusedError:
-            return f"curl: (7) Failed to connect to {host} port {port}: Connection refused"
-        except (TransportError, NetworkError) as exc:
-            return f"curl: (28) Failed to connect to {host} port {port}: {exc.message}"
-        return f"HTTP/1.1 {status}\n\n{body}" if "-i" in args else body
-
     def _lp(self, args: list[str]) -> str:
         opts, rest = _options(args, "hHSPd", "")
         printer = next((opts[o] for o in "hHSd" if o in opts), None)
@@ -980,22 +1032,6 @@ class HostTerminal(Terminal):
             raise TerminalError("the specified hostname is invalid")
         self.device.hostname = args[0]
         return ""
-
-    def _cat(self, args: list[str]) -> str:
-        path = args[0].replace("\\", "/").lower() if args else ""
-        r = self.device.resolver
-        if path.endswith("etc/hosts"):
-            return "\n".join(
-                ["127.0.0.1\tlocalhost", *(f"{ip}\t{name}" for name, ip in [*r.hosts.items(), *r.hosts6.items()])]
-            )
-        if path == "/etc/resolv.conf":
-            return "\n".join(
-                [
-                    *([f"search {r.domain}"] if r.domain else []),
-                    *(f"nameserver {s}" for s in r.servers + self.device.stack.v6.dns),
-                ]
-            )
-        raise TerminalError(f"{args[0] if args else ''}: No such file or directory")
 
     def _uname(self, args: list[str]) -> str:
         if self.windows:

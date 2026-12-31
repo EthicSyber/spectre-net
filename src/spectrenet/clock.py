@@ -73,14 +73,15 @@ class Clock:
     def run(self, seconds: float | None = None, *, until: Callable[[], bool] | None = None) -> None:
         """Run until idle, until ``seconds`` have passed, or until ``until()`` is true.
 
-        With ``seconds`` alone the clock always advances by exactly that much.
+        With ``seconds`` alone the clock always advances by exactly that much. ``event_limit`` stops a runaway
+        network: it counts the events of one simulated minute, or of the whole run when ``seconds`` is not given.
         """
         if seconds is not None and not 0 <= seconds < float("inf"):
             raise SchedulingError(f"Cannot run for {seconds} seconds")
         self._enter()
         try:
             deadline = None if seconds is None else self.now_ns + round(seconds * NS)
-            count = 0
+            count, minute = 0, self.now_ns + 60 * NS
             while not (until and until()):
                 if deadline is None and self.idle:
                     return
@@ -88,6 +89,8 @@ class Clock:
                     if deadline is not None:
                         self.now_ns = max(self.now_ns, deadline)
                     return
+                if deadline is not None and self.now_ns >= minute:
+                    count, minute = 0, self.now_ns + 60 * NS
                 count += 1
                 if count >= self.event_limit:
                     raise EventLimitError(

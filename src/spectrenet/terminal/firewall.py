@@ -13,7 +13,7 @@ from ..firewall import TIMEOUTS, NetworkObject, Translate, connection_flags, dur
 from ..flows import PROTOCOLS, SYN
 from ..interfaces import Interface, Port, SubInterface
 from ..packets import ICMP, TCP, UDP, Icmp, IPv4, TcpSegment, UdpDatagram
-from . import show, show_routing
+from . import monitoring, show, show_routing
 from .base import table
 from .cisco import CiscoTerminal, error_text
 from .parser import Command
@@ -79,7 +79,7 @@ class FirewallTerminal(CiscoTerminal):
             Command("show conn", shown(conn)), Command("show conn count", shown(conn_count)),
             Command("show xlate", shown(xlate)), Command("show nat", shown(nat)),
             Command("show access-list", shown(access_list)), Command("show access-list <word>", shown(access_list)),
-            Command("show logging", shown(logging)), Command("clear logging buffer", d.messages.clear),
+            Command("show logging", shown(logging)), Command("clear logging buffer", lambda: (d.messages.clear(), d.journal.clear())[1]),
             Command("show dhcpd binding", shown(dhcp_binding)),
             Command("clear conn", lambda: self._clear(False)), Command("clear conn all", lambda: self._clear(False)),
             Command("clear xlate", lambda: self._clear(True)),
@@ -461,7 +461,7 @@ def access_list(d: "Firewall", name: str | None = None) -> str:
 
 def logging(d: "Firewall") -> str:
     return "\n".join(["Syslog logging: enabled", f"    Buffer logging: {len(d.messages)} messages logged",
-                      *(f"{show.clock_text(time).split('.')[0]}: {text}" for time, text in d.messages)])
+                      *(f"{note.stamp.strip('*.').split('.')[0]}: {note.text}" for note in d.journal.notes)])
 
 
 def dhcp_binding(d: "Firewall") -> str:
@@ -525,6 +525,7 @@ def running_config(d: "Firewall") -> str:
         out.append(f"dhcpd address {low}-{high} {zone}")
         if zone in d.dhcp_enabled:
             out.append(f"dhcpd enable {zone}")
+    out += monitoring.running(d)
     out += ["!", "policy-map global_policy", " class inspection_default", *["  inspect icmp"] * d.inspect_icmp,
             "!", "end"]
     return "\n".join(out)

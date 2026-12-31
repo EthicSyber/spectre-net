@@ -14,6 +14,7 @@ from .devices import PC
 from .labs import LABS
 from .network import Network
 from .phones import Phone
+from .storage import Storage
 from .terminal import Terminal
 
 HELP = """Lab commands:
@@ -34,6 +35,8 @@ HELP = """Lab commands:
   map                     where everything wireless is, and how well it hears its access point
   heat NAME [SECONDS]     start a microwave oven
   refill NAME             give a printer paper and toner
+  fail NAME DRIVE         break a drive of a storage box, such as "fail nas 1";
+                          "replace NAME DRIVE" puts in a new one
   unplug A B / plug A B   pull a cable out, or put it back
   connect A B             add a cable, such as "connect laptop sw1:g0/3"
   disconnect A B          take a cable away for good
@@ -117,6 +120,12 @@ class Shell:
             if not isinstance(printer, Printer):
                 return f"{printer.name} is not a printer."
             printer.refill()
+        elif word in ("fail", "replace"):
+            box = net[args[0]]
+            if not isinstance(box, Storage):
+                return f"{box.name} is not a storage box."
+            getattr(box, word)(int(args[1]))
+            return box.status().splitlines()[0]
         elif word in ("call", "dial", "hangup"):
             return self._call(word, *args)
         elif word in ("join", "leave"):

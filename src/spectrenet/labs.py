@@ -8,9 +8,12 @@ from .devices import PC, Laptop, Layer3Switch, Router, Switch
 from .firewall import Firewall
 from .gadgets import Microwave, Smartphone
 from .home import HomeRouter
+from .monitor import Monitor
 from .network import Network
 from .phones import Phone
 from .plain import Hub, MediaConverter, UnmanagedSwitch
+from .servers import LoadBalancer, ProxyServer
+from .storage import Storage
 
 
 def office(seed: int = 0) -> Network:
@@ -709,5 +712,102 @@ def wireless(seed: int = 0) -> Network:
     return net
 
 
+def datacentre() -> Network:
+    """A small data centre: a web shop on three servers behind two load balancers, with its files on a storage box.
+
+    The shop is http://shop.lab/, at an address that lb1 and lb2 share. web1, web2 and web3 read its pages from
+    a shared folder on nas, over a storage network of their own. db keeps its data on a network disk of the same
+    box. Office PCs reach the internet only through proxy, which keeps copies and refuses games.example. mon
+    watches everything, and collects the logs. Every clock follows infra.
+    """
+    net = Network()
+    core = net.add(Layer3Switch("core", 24))
+    san = net.add(Switch("san", 8))
+    infra = net.add(PC("infra", "10.0.10.5/24", "10.0.10.1", "10.0.10.5"))
+    lb1 = net.add(LoadBalancer("lb1", "10.0.10.11/24", "10.0.10.1", "10.0.10.5"))
+    lb2 = net.add(LoadBalancer("lb2", "10.0.10.12/24", "10.0.10.1", "10.0.10.5"))
+    webs = [net.add(PC(f"web{n}", f"10.0.10.2{n}/24", "10.0.10.1", "10.0.10.5", interfaces=2)) for n in (1, 2, 3)]
+    db = net.add(PC("db", "10.0.10.31/24", "10.0.10.1", "10.0.10.5", interfaces=2))
+    proxy = net.add(ProxyServer("proxy", "10.0.10.40/24", "10.0.10.1", "10.0.10.5", allow="10.0.0.0/8"))
+    mon = net.add(Monitor("mon", "10.0.10.50/24", "10.0.10.1", "10.0.10.5"))
+    nas = net.add(Storage("nas", "10.0.30.5/24", drives=4, spares=1))
+    pc1 = net.add(PC("pc1", "10.0.20.10/24", "10.0.20.1", "10.0.10.5"))
+    pc2 = net.add(PC("pc2", "10.0.20.11/24", "10.0.20.1", "10.0.10.5", os="windows"))
+    www = net.add(PC("www", "198.51.100.10/24", "198.51.100.1"))
+    core.configure("""
+        ip routing
+        spanning-tree mode rapid-pvst
+        vlan 10
+         name SERVERS
+        vlan 20
+         name OFFICE
+        interface range g0/1 - 12
+         switchport access vlan 10
+         spanning-tree portfast
+        interface range g0/13 - 20
+         switchport access vlan 20
+         spanning-tree portfast
+        interface g0/24
+         no switchport
+         ip address 198.51.100.1 255.255.255.0
+        interface vlan 10
+         ip address 10.0.10.1 255.255.255.0
+        interface vlan 20
+         ip address 10.0.20.1 255.255.255.0
+         ip access-group OFFICE in
+        ip access-list extended OFFICE
+         permit ip any 10.0.0.0 0.255.255.255
+         permit icmp any any
+        ntp server 10.0.10.5
+        logging host 10.0.10.50
+        snmp-server community public RO
+        snmp-server community change-me RW
+        snmp-server host 10.0.10.50 version 2c public
+        snmp-server enable traps
+        snmp-server location Room 1, rack 3""")
+    san.configure("""
+        spanning-tree mode rapid-pvst
+        interface range g0/1 - 8
+         spanning-tree portfast""")
+    infra.serve_dns({"shop.lab": "10.0.10.100", "infra.lab": "10.0.10.5", "mon.lab": "10.0.10.50",
+                     "proxy.lab": "10.0.10.40", "core.lab": "10.0.10.1", "www.example.net": "198.51.100.10",
+                     "www.games.example": "198.51.100.10"})
+    infra.serve_time(stratum=2)
+    nas.share("shop", "10.0.30.0/24", files={
+        "index.html": "<h1>Shop</h1>\n<p>Everything must go.</p>\n", "about.html": "<h1>About us</h1>\n"})
+    disk = nas.disk("db", 50, "10.0.30.31", formatted=True)
+    for number, web in enumerate(webs, 1):
+        web.set_ip("eth1", f"10.0.30.2{number}/24")
+        web.mount("10.0.30.5:/shop", "/var/www", later=True)
+        web.serve_http({"/who": f"{web.name}\n"}, root="/var/www", delay=0.02, workers=4, max_age=30)
+    db.set_ip("eth1", "10.0.30.31/24")
+    db.mount(db.attach_disk("10.0.30.5", disk, later=True), "/data", later=True)
+    for priority, balancer in ((110, lb1), (100, lb2)):
+        balancer.pool("shop", [f"10.0.10.2{n}" for n in (1, 2, 3)], check="/", balance="leastconn")
+        balancer.virtual("shop", "shop")
+        balancer.share("10.0.10.100", priority=priority)
+    proxy.block("games.example")
+    www.serve_http({"/": "<h1>Hello from the internet</h1>\n"}, max_age=300)
+    for pc in (pc1, pc2):
+        pc.set_proxy("10.0.10.40", skip=[".lab", "10.*"])
+    for device in (lb1, lb2, *webs, db, proxy, mon, pc1, pc2):
+        device.sync_time("10.0.10.5")
+    for device in (lb1, lb2, *webs, db, proxy):
+        device.log_to("10.0.10.50")
+    mon.watch("http://shop.lab/", "http", name="shop")
+    for device in (lb1, lb2, *webs, db, proxy, infra):
+        mon.watch(str(device["eth0"].ip), name=device.name)
+    mon.watch("10.0.10.1", "snmp", name="core")
+    for number, device in enumerate((infra, lb1, lb2, *webs, db, proxy, mon), 1):
+        net.connect(core[f"g0/{number}"], device["eth0"])
+    for number, device in enumerate((pc1, pc2), 13):
+        net.connect(core[f"g0/{number}"], device)
+    net.connect(core["g0/24"], www)
+    for number, device in enumerate((*webs, db), 1):
+        net.connect(san[f"g0/{number}"], device["eth1"])
+    net.connect(san["g0/8"], nas)
+    return net
+
+
 LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones, "branches": branches,
-        "wireless": wireless}
+        "wireless": wireless, "datacentre": datacentre}

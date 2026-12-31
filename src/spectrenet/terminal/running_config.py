@@ -29,7 +29,7 @@ def vlan_ranges(vlans: Iterable[int]) -> str:
 
 
 def running_config(device: "CiscoDevice") -> str:
-    from . import ipv6, routing, wireless
+    from . import ipv6, monitoring, routing, wireless
     lines = ["!", "version 15.2", "!", f"hostname {device.hostname}", "!"]
     bridge = getattr(device, "bridge", None)
     if device.like == "layer3switch" and device.stack.forwarding:
@@ -119,7 +119,7 @@ def running_config(device: "CiscoDevice") -> str:
     lines += routing.running(device)
     if bridge:
         lines += _late(device)
-    return "\n".join([*lines, *_nat(device), *_access_lists(device), "!", "end"])
+    return "\n".join([*lines, *_nat(device), *_access_lists(device), *monitoring.running(device), "!", "end"])
 
 
 def _nat(device: "CiscoDevice") -> list[str]:

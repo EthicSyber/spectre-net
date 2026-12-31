@@ -9,12 +9,15 @@ from .events import Event
 from .firewall import Firewall
 from .gadgets import Microwave, Smartphone
 from .home import HomeRouter
+from .monitor import Monitor
 from .network import Network
 from .phones import Phone
 from .plain import Hub, MediaConverter, PowerInjector, UnmanagedSwitch
+from .servers import LoadBalancer, ProxyServer
+from .storage import Storage
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 __all__ = ["AccessPoint", "Camera", "Capture", "Hub", "Laptop", "Microwave", "Smartphone", "WirelessController",
            "MediaConverter", "PC", "Phone", "PowerInjector",
            "Printer", "Device", "Layer3Switch", "Router", "Switch", "UnmanagedSwitch", "SpectreError", "Event",
-           "Firewall", "HomeRouter", "Network", "__version__"]
+           "Firewall", "HomeRouter", "LoadBalancer", "Monitor", "Network", "ProxyServer", "Storage", "__version__"]

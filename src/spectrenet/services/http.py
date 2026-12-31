@@ -1,52 +1,211 @@
-"""A very small web server, so there is something to fetch over TCP."""
+"""A small web server, and asking one for a page."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import inspect
+from collections import deque
+from typing import TYPE_CHECKING, Any, Callable
 
+from ..errors import ConfigurationError, NetworkError, PacketError, SpectreError, TcpResetError, TcpTimeoutError
+from ..packets.http import HttpMessage, HttpReader, request, response
 from ..tcp import TcpConnection
 
 if TYPE_CHECKING:
+    from ..clock import Timer
     from ..devices import Device
 
-REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found"}
+BACKLOG = 128  # requests that may wait for a free worker
 
 
 class HttpServer:
-    def __init__(self, device: "Device", pages: dict[str, str] | None = None, port: int = 80) -> None:
+    """``pages`` maps paths to text, to ``(status, text)``, or to a function that returns either.
+
+    A function may take the request, an HttpMessage. ``root`` serves files from a folder of the device
+    instead, which may well be on another machine. A page takes ``delay`` seconds of work, and only
+    ``workers`` pages are worked on at a time; the others wait.
+    """
+
+    def __init__(self, device: "Device", pages: "dict[str, Any] | None" = None, port: int = 80, *, delay: float = 0.0,
+                 workers: int = 8, root: str = "", max_age: int | None = None) -> None:
+        if delay < 0 or workers < 1:
+            raise ConfigurationError("A web server needs at least one worker, and a delay of 0 or more")
         self.device, self.port = device, port
-        self.pages = pages if pages is not None else {"/": f"<h1>{device.name}</h1>\n"}
-        self._buffers: dict[TcpConnection, bytes] = {}
-        device.stack.tcp.listen(port, self._accept)
+        self.pages = pages if pages is not None else {} if root else {"/": f"<h1>{device.name}</h1>\n"}
+        self.delay, self.workers, self.root, self.max_age = delay, workers, root, max_age
+        self.requests = self.busy = 0
+        self._waiting: deque[tuple[TcpConnection, HttpMessage]] = deque()
+        self._timers: "set[Timer]" = set()
+        self.running = False
+        self.start()
+
+    def start(self) -> None:
+        if not self.running:
+            self.device.stack.tcp.listen(self.port, self._accept)
+            self.running = True
 
     def close(self) -> None:
-        self.device.stack.tcp.unlisten(self.port)
+        if self.running:
+            self.device.stack.tcp.unlisten(self.port)
+            self.running = False
+
+    def reset(self) -> None:
+        """The power went off in the middle of everything."""
+        for timer in self._timers:
+            timer.cancel()
+        self._timers.clear()
+        self._waiting.clear()
+        self.busy = 0
+
+    @property
+    def load(self) -> int:
+        """Requests in progress or waiting."""
+        return self.busy + len(self._waiting)
 
     def _accept(self, conn: TcpConnection) -> None:
-        self._buffers[conn] = b""
-        conn.on_data = self._data
-        conn.on_close = self._closed
+        reader = HttpReader()
 
-    def _closed(self, conn: TcpConnection) -> None:
-        self._buffers.pop(conn, None)
+        def data(_: TcpConnection, chunk: bytes) -> None:
+            if not conn.on_data:
+                return
+            try:
+                message = reader.feed(chunk)
+            except PacketError:
+                self._send(conn, None, response(400, "Bad request\n"))
+                return
+            if message:
+                conn.on_data = lambda *_: None
+                self._asked(conn, message)
+        conn.on_data, conn.on_close = data, lambda c: c.close()
+
+    def _asked(self, conn: TcpConnection, message: HttpMessage) -> None:
+        self.requests += 1
+        if self.busy >= self.workers:
+            if len(self._waiting) >= BACKLOG:
+                self._send(conn, message, response(503, "Too busy\n"))
+            else:
+                self._waiting.append((conn, message))
+            return
+        self.busy += 1
+        if self.delay:
+            timer = self.device.clock.after(self.delay, lambda: (self._timers.discard(timer), self._work(conn, message)))
+            self._timers.add(timer)
+        else:
+            self._work(conn, message)
+
+    def _work(self, conn: TcpConnection, message: HttpMessage) -> None:
+        path = message.target.split("?")[0]
+        if message.method not in ("GET", "HEAD", "POST"):
+            self._done(conn, message, 405, "Not allowed\n")
+        elif path in self.pages:
+            page = self.pages[path]
+            if callable(page):
+                page = page(message) if inspect.signature(page).parameters else page()
+            status, body = page if isinstance(page, (tuple, list)) else (200, page)
+            self._done(conn, message, status, body)
+        elif self.root:
+            name = self.root.rstrip("/") + path + "index.html" * path.endswith("/")
+
+            def read(data: "bytes | None", error: SpectreError | None) -> None:
+                missing = getattr(error, "code", "") == "service.file.missing"
+                self._done(conn, message, 200 if error is None else 404 if missing else 500,
+                           data if error is None else "Not found\n" if missing else "The files cannot be reached\n")
+            self.device.files.read(name, read)
+        else:
+            self._done(conn, message, 404, "Not found\n")
+
+    def _done(self, conn: TcpConnection, message: HttpMessage, status: int, body: "bytes | str") -> None:
+        headers = {"Server": "spectre-net", "Content-Type": "text/html"}
+        if self.max_age is not None and status == 200:
+            headers["Cache-Control"] = f"max-age={self.max_age}" if self.max_age else "no-store"
+        self._send(conn, message, response(status, body, headers))
+        self.busy = max(0, self.busy - 1)
+        if self._waiting:
+            later = self._waiting.popleft()
+            self.requests -= 1  # it was counted when it came
+            self._asked(*later)
+
+    def _send(self, conn: TcpConnection, message: HttpMessage | None, answer: HttpMessage) -> None:
+        conn.on_data = lambda *_: None
+        self.device.emit("http.request", client=conn.remote[0], path=message.target if message else "",
+                         status=answer.status)
+        if message and message.method == "HEAD":
+            answer.body = b""
+        try:
+            conn.send(answer.encode())
+        except SpectreError:
+            return  # whoever asked has gone
         conn.close()
+
+
+class Fetch:
+    """One question to a web server. ``on_done(message, error)`` gets the answer.
+
+    ``ip`` and ``port`` say where to connect, which is the proxy if one is used.
+    """
+
+    def __init__(self, device: "Device", ip: Any, port: int, message: HttpMessage, on_done: Callable, *,
+                 timeout: float = 30.0, background: bool = False, src: Any = None,
+                 connect_timeout: float | None = None) -> None:
+        self.device, self.on_done, self.done = device, on_done, False
+        self.sent = False  # whether the server was reached and got the question
+        self.reader = HttpReader(response=True, head_only=message.method == "HEAD")
+        self.timer = device.clock.after(timeout, self._late, timeout, background=background)
+        self.conn: TcpConnection | None = None
+        self._impatient: Any = None
+        try:
+            self.conn = device.stack.tcp.connect(ip, port, src=src, background=background)
+        except NetworkError as exc:
+            self._finish(None, exc)
+            return
+        self._impatient = connect_timeout and device.clock.after(
+            connect_timeout, self._unreached, connect_timeout, background=background)
+
+        def ask(conn: TcpConnection) -> None:
+            self.sent = True
+            conn.send(message.encode())
+        self.conn.on_connect = ask
+        self.conn.on_data, self.conn.on_close = self._data, self._closed
+
+    def _unreached(self, timeout: float) -> None:
+        if not self.sent:
+            self._late(timeout)
+
+    def _late(self, timeout: float) -> None:
+        self._finish(None, TcpTimeoutError(f"No answer within {timeout:g} seconds"))
+        self.conn.abort()
 
     def _data(self, conn: TcpConnection, data: bytes) -> None:
-        if conn not in self._buffers:
+        if self.done:
             return
-        self._buffers[conn] += data
-        if b"\r\n\r\n" not in self._buffers[conn]:
+        try:
+            message = self.reader.feed(data)
+        except PacketError as exc:
+            self._finish(None, exc)
+            conn.abort()
             return
-        line = self._buffers.pop(conn).split(b"\r\n")[0].decode("latin-1").split()
-        if len(line) != 3 or line[0] != "GET":
-            status, body = 400, "Bad request\n"
-        elif line[1] in self.pages:
-            status, body = 200, self.pages[line[1]]
-            body = body() if callable(body) else body
-        else:
-            status, body = 404, "Not found\n"
-        self.device.emit("http.request", client=conn.remote[0], path=line[1] if len(line) > 1 else "",
-                         status=status)
-        raw = body.encode()
-        conn.send(f"HTTP/1.1 {status} {REASONS[status]}\r\nServer: spectre-net\r\n"
-                  f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode() + raw)
+        if message:
+            self._finish(message, None)
+            conn.close()
+
+    def _closed(self, conn: TcpConnection) -> None:
+        message = self.reader.end() if conn.peer_closed else None
+        self._finish(message, None if message else conn.error or TcpResetError("The server closed the connection early"))
         conn.close()
+
+    def _finish(self, message: HttpMessage | None, error: SpectreError | None) -> None:
+        if self.done:
+            return
+        self.done = True
+        self.timer.cancel()
+        if self._impatient:
+            self._impatient.cancel()
+        self.on_done(message, error)
+
+
+def get(device: "Device", host: str, port: int, path: str, on_done: Callable, **options: Any) -> None:
+    """Look a name up and fetch a page, all in the background of whatever else happens."""
+    def found(ips: list, error: SpectreError | None) -> None:
+        if error:
+            on_done(None, error)
+        else:
+            Fetch(device, ips[0], port, request("GET", path, host), on_done, **options)
+    device.resolver.resolve(host.strip("[]"), found)

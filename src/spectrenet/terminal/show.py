@@ -1,6 +1,7 @@
 """Output of the "show" commands, laid out like IOS."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from ipaddress import IPv4Network
 from typing import TYPE_CHECKING
 
@@ -15,18 +16,25 @@ from .running_config import vlan_ranges
 from .show_routing import tunnel_lines
 
 if TYPE_CHECKING:
-    from ..devices import CiscoDevice
+    from ..devices import CiscoDevice, Device
 
 
-def clock_text(seconds: float) -> str:
-    whole = int(seconds)
-    ms = int(round((seconds - whole) * 1000)) % 1000
-    return f"Mar  {1 + whole // 86400} {whole // 3600 % 24:02d}:{whole // 60 % 60:02d}:{whole % 60:02d}.{ms:03d}"
+def clock_text(d: "Device", seconds: float) -> str:
+    """A moment of simulated time the way the device's own clock shows it: Mar  1 00:00:12.345."""
+    date = datetime.fromtimestamp(round(d.wall.at(seconds), 3), timezone.utc)
+    return f"{date:%b} {date.day:>2} {date:%H:%M:%S}.{round(date.microsecond / 1000) % 1000:03d}"
+
+
+def stamp(d: "Device", seconds: float) -> str:
+    """The same, with a star for a clock that nobody set."""
+    return "*" * (not d.wall.known) + "." * (d.wall.source == "ntp" and not d.time_service.synchronized) \
+        + clock_text(d, seconds)
 
 
 def clock(d: "CiscoDevice") -> str:
-    date, time = clock_text(d.clock.now).rsplit(" ", 1)
-    return f"*{time} UTC Mon {' '.join(date.split())} 1993"
+    date = d.wall.date()
+    mark, text = stamp(d, d.clock.now)[:1], clock_text(d, d.clock.now).rsplit(" ", 1)[1]
+    return f"{mark if mark in '*.' else ''}{text} UTC {date:%a %b} {date.day} {date.year}"
 
 
 def _uptime(d: "CiscoDevice") -> str:
@@ -233,7 +241,7 @@ def dhcp_binding(d: "CiscoDevice") -> str:
     for b in d.dhcp_server.active() if d.dhcp_server else []:
         client = f"01{b.mac.value:012x}"
         dotted = ".".join(client[i:i + 4] for i in range(0, len(client), 4))
-        out.append(f"{b.ip!s:<20}{dotted:<24}{clock_text(b.expires).rsplit('.', 1)[0]:<24}Automatic")
+        out.append(f"{b.ip!s:<20}{dotted:<24}{clock_text(d, b.expires).rsplit('.', 1)[0]:<24}Automatic")
     return "\n".join(out)
 
 

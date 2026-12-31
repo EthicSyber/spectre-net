@@ -12,14 +12,14 @@ from ..addresses import to_ip
 from ..errors import (AmbiguousCommandError, ConfigurationError, SpectreError, DnsError, IncompleteCommandError,
                       InterfaceError, InvalidInputError, NetworkError, TerminalError, UnknownInterfaceError)
 from ..channels import BALANCE
-from ..interfaces import Interface, Port, SubInterface, full_name, short_name
+from ..interfaces import Interface, Port, SubInterface, full_name
 from ..nat import TIMEOUTS, Dynamic, Pool, Static
 from ..packets import TCP, UDP
 from ..port_security import VIOLATIONS, PortSecurity
 from ..services.dhcp import DhcpPool
 from ..snooping import ArpList
 from ..tools import Ping, Traceroute
-from . import ipv6, messages, ports, routing, show, show_routing, voice, wireless
+from . import ipv6, messages, monitoring, ports, routing, show, show_routing, voice, wireless
 from .base import Terminal
 from .parser import Command, complete, match
 from .rules import expected, parse_rule
@@ -59,9 +59,7 @@ class CiscoTerminal(Terminal):
     """
 
     device: "CiscoDevice"
-    console_events: tuple[str, ...] = (
-        "link.*", "arp.conflict", "stp.bpduguard", "stp.native_mismatch", "stp.dispute", "security.violation",
-        "channel.*", "cdp.native_mismatch", "acl.logged", *messages.EVENTS, *wireless.EVENTS)
+    console_events = messages.CONSOLE
 
     def __init__(self, device: "CiscoDevice") -> None:
         super().__init__(device)
@@ -102,67 +100,8 @@ class CiscoTerminal(Terminal):
     def _logged(self, event: "Event") -> None:
         if event.device != self.device.name:
             return
-        name = getattr(event, "interface", "")
-        if event.name in ("link.up", "link.down"):
-            state = event.name[5:]
-            if name.startswith(("Vlan", "Loopback", "Port-channel", "Tunnel", "Null")) or "." in name:
-                lines = [f"%LINEPROTO-5-UPDOWN: Line protocol on Interface {name}, changed state to {state}"]
-            elif state == "down" and not event.admin_up:
-                lines = [f"%LINK-5-CHANGED: Interface {name}, changed state to administratively down",
-                         f"%LINEPROTO-5-UPDOWN: Line protocol on Interface {name}, changed state to down"]
-            else:
-                lines = [f"%LINK-3-UPDOWN: Interface {name}, changed state to {state}",
-                         f"%LINEPROTO-5-UPDOWN: Line protocol on Interface {name}, changed state to {state}"]
-        elif event.name == "acl.logged":
-            action = "permitted" if event.permitted else "denied"
-            if not event.extended:
-                lines = [f"%SEC-6-IPACCESSLOGS: list {event.access_list} {action} {event.src} 1 packet"]
-            elif event.proto == "icmp":
-                lines = [f"%SEC-6-IPACCESSLOGDP: list {event.access_list} {action} icmp {event.src} -> {event.dst} "
-                         f"({event.icmp[0]}/{event.icmp[1]}), 1 packet"]
-            elif event.proto in ("tcp", "udp"):
-                lines = [f"%SEC-6-IPACCESSLOGP: list {event.access_list} {action} {event.proto} "
-                         f"{event.src}({event.sport}) -> {event.dst}({event.dport}), 1 packet"]
-            else:
-                lines = [f"%SEC-6-IPACCESSLOGNP: list {event.access_list} {action} {event.proto} "
-                         f"{event.src} -> {event.dst}, 1 packet"]
-        elif event.name == "arp.conflict":
-            lines = [f"%IP-4-DUPADDR: Duplicate address {event.ip} on {name}, sourced by {event.mac.cisco}"]
-        elif event.name == "stp.bpduguard":
-            lines = [f"%SPANTREE-2-BLOCK_BPDUGUARD: Received BPDU on port {short_name(name)} with BPDU Guard "
-                     "enabled. Disabling port.",
-                     f"%PM-4-ERR_DISABLE: bpduguard error detected on {short_name(name)}, "
-                     f"putting {short_name(name)} in err-disable state"]
-        elif event.name == "security.violation":
-            lines = [f"%PORT_SECURITY-2-PSECURE_VIOLATION: Security violation occurred, caused by MAC address "
-                     f"{event.mac.cisco} on port {name}."]
-            if event.action == "shutdown":
-                lines.insert(0, f"%PM-4-ERR_DISABLE: psecure-violation error detected on {short_name(name)}, "
-                                f"putting {short_name(name)} in err-disable state")
-        elif event.name == "channel.misconfig":
-            lines = [f"%PM-4-ERR_DISABLE: channel-misconfig error detected on {short_name(name)}, "
-                     f"putting {short_name(name)} in err-disable state"]
-        elif event.name == "channel.joined":
-            lines = [f"%EC-5-BUNDLE: Interface {name} joined port-channel {event.channel}"]
-        elif event.name == "channel.left":
-            lines = [f"%EC-5-UNBUNDLE: Interface {name} left the port-channel {event.channel}"]
-        elif event.name == "channel.suspended":
-            lines = [f"%EC-5-CANNOT_BUNDLE2: {short_name(name)} is not compatible with {event.channel} and will be "
-                     f"suspended ({event.reason})"]
-        elif event.name == "cdp.native_mismatch":
-            lines = [f"%CDP-4-NATIVE_VLAN_MISMATCH: Native VLAN mismatch discovered on {name} ({event.local}), "
-                     f"with {event.neighbor} {event.remote_port} ({event.remote})."]
-        elif event.name == "stp.dispute":
-            lines = [f"%SPANTREE-2-BLOCK_DISPUTE: Blocking {short_name(name)} on VLAN{event.vlan:04d}. "
-                     "The neighbour does not hear this switch."]
-        elif event.name.startswith(("wifi.", "capwap.")):
-            lines = list(wireless.messages(event, self.device))
-        elif event.name != "stp.native_mismatch":
-            lines = messages.lines(event, self.debugging)
-        else:
-            lines = [f"%SPANTREE-2-RECV_PVID_ERR: Received BPDU with inconsistent peer vlan id {event.remote} "
-                     f"on {name} VLAN{event.local}."]
-        self._log += [f"*{show.clock_text(event.time)}: {line}" for line in lines]
+        stamp = show.stamp(self.device, event.time)
+        self._log += [f"{stamp}: {line}" for line in messages.console(event, self.device, self.debugging)]
         del self._log[:-200]
 
     def debug(self, what: str, on: bool) -> str:
@@ -270,6 +209,7 @@ class CiscoTerminal(Terminal):
             ipv6.commands(self),
             routing.commands(self),
             wireless.commands(self),
+            monitoring.commands(self),
         ):
             for mode, table in more.items():
                 tables[mode] = [*tables.get(mode, []), *table]

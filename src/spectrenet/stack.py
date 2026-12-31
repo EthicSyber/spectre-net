@@ -39,6 +39,11 @@ class UdpSocket:
 
     def __init__(self, stack: "IPStack", port: int, handler: Callable, on_error: Callable | None) -> None:
         self.stack, self.port, self.handler, self.on_error = stack, port, handler, on_error
+        self.asked: Any = None  # our address in the datagram that is being handled
+
+    def answer(self, data: bytes, dst: IP, dport: int) -> None:
+        """Send from the address that was asked, which need not be the one on the way back."""
+        self.send(data, dst, dport, src=self.asked if self.asked and self.stack.is_local(self.asked) else None)
 
     def send(self, data: bytes, dst: IP, dport: int, **options: Any) -> None:
         self.stack.send_udp(self.port, data, dst, dport, **options)
@@ -457,6 +462,7 @@ class IPStack(RoutingTable):
             return
         socket = self.udp_sockets.get(datagram.dport)
         if socket:
+            socket.asked = packet.dst
             socket.handler(datagram.payload, packet.src, datagram.sport, iface)
         elif self.is_local(packet.dst):
             self.drop(f"nothing is listening on UDP port {datagram.dport}", packet)

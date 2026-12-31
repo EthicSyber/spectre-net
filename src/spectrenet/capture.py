@@ -1,6 +1,7 @@
 """Packet capture, readable summaries, and export for Wireshark."""
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,8 +19,15 @@ from .packets.capwap import CONTROL_PORT, DATA_PORT, Capwap, unload
 from .packets.capwap import NAMES as CAPWAP_NAMES
 from .packets.eapol import Eap
 from .packets.gateways import HSRP_PORT, VRRP, HsrpMessage, VrrpMessage
+from .packets.iscsi import ISCSI_PORT
+from .packets.iscsi import NAMES as ISCSI_NAMES
+from .packets.ntp import CLIENT, NTP_PORT, SERVER, Ntp
 from .packets.radius import CODES, EAP, RADIUS_PORT, USER, Radius
+from .packets.rpc import MOUNT, MOUNT_PORT, NFS, NFS_CALLS, NFS_PORT, PORTMAP, PORTMAP_PORT, RpcReply, read_rpc
 from .packets.sip import SIP_PORT, Rtp, SipMessage
+from .packets.snmp import PDUS, SNMP_PORT, TRAP_PORT, Snmp
+from .packets.syslog import SHORT, SYSLOG_PORT, SyslogMessage
+from .services.snmp import label
 from .packets.lacp import COLLECTING, ETH_SLOW, SYNC, Lacpdu
 from .packets.stp import IEEE_MAC, PVST_MAC, Bpdu
 from .tunnels import GRE, GrePacket
@@ -125,6 +133,17 @@ def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
                 return "SIP", f"{head}SIP: {SipMessage.decode(udp.payload).start}"
             if 69 in (udp.sport, udp.dport) and udp.payload[:2] == b"\0\1":
                 return "TFTP", f"{head}TFTP, read {udp.payload[2:].split(bytes(1))[0].decode('latin-1')}"
+            if NTP_PORT in (udp.sport, udp.dport):
+                ntp = Ntp.decode(udp.payload)
+                kind = {CLIENT: "Client", SERVER: "Server"}.get(ntp.mode, f"mode {ntp.mode}")
+                return "NTP", f"{head}NTPv4, {kind}, stratum {ntp.stratum}"
+            if udp.dport == SYSLOG_PORT:
+                log = SyslogMessage.decode(udp.payload)
+                return "SYSLOG", f"{head}SYSLOG {log.facility_name}.{SHORT[log.severity]}: {log.text}"
+            if {SNMP_PORT, TRAP_PORT} & {udp.sport, udp.dport}:
+                snmp = Snmp.decode(udp.payload)
+                names = " ".join(label(n) for n, _ in snmp.bindings[:4]) + " ..." * (len(snmp.bindings) > 4)
+                return "SNMP", f"{head}C={snmp.community} {PDUS[snmp.pdu]} {names}"
             if udp.payload[:1] == b"\x80" and udp.payload[1:2] in (b"\0", b"\x60") and udp.sport % 2 == 0:
                 rtp = Rtp.decode(udp.payload)
                 return "RTP", f"{head}RTP {'voice' if rtp.kind == 0 else 'video'}, seq {rtp.seq}, " \
@@ -137,8 +156,10 @@ def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
         ack = f", ack {tcp.ack}" if tcp.flags & tcp.ACK else ""
         if tcp.payload and BGP_PORT in (tcp.sport, tcp.dport):
             return "BGP", f"{name} {ip.src}.{tcp.sport} > {ip.dst}.{tcp.dport}: BGP, {_describe_bgp(tcp.payload)}"
-        return "TCP", (f"{name} {ip.src}.{tcp.sport} > {ip.dst}.{tcp.dport}: Flags [{tcp.flag_text}], "
-                       f"seq {tcp.seq}{ack}, win {tcp.window}, length {len(tcp.payload)}")
+        inside = _describe_data(tcp) if tcp.payload else None
+        return inside[0] if inside else "TCP", (
+            f"{name} {ip.src}.{tcp.sport} > {ip.dst}.{tcp.dport}: Flags [{tcp.flag_text}], "
+            f"seq {tcp.seq}{ack}, win {tcp.window}, length {len(tcp.payload)}" + (f": {inside[1]}" if inside else ""))
     if ip.proto == ospf.OSPF:
         packet = ospf.OspfPacket.decode(ip.payload)
         return "OSPF", f"{head}OSPFv2, {_describe_ospf(packet.message)}, router {packet.router}, area {packet.area}"
@@ -152,6 +173,28 @@ def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
             f"protocol 0x{gre.proto:04x}" if gre.proto else "keepalive"
         return "GRE", f"{head}GREv0, length {len(ip.payload)}: {inside}"
     return name, f"{head}protocol {ip.proto}, length {len(ip.payload)}"
+
+
+def _describe_data(tcp: TcpSegment) -> "tuple[str, str] | None":
+    """What starts in a segment, if it is something known. The rest of a long message is plain TCP."""
+    data, ports = tcp.payload, {tcp.sport, tcp.dport}
+    line = data[:200].split(b"\r\n")[0]
+    if re.match(rb"HTTP/1\.[01] \d{3}|[A-Z]{3,7} \S+ HTTP/1\.[01]$", line):
+        return "HTTP", "HTTP: " + line.decode("latin-1")
+    try:
+        if ports & {NFS_PORT, MOUNT_PORT, PORTMAP_PORT} and len(data) > 12 and data[0] & 0x80:
+            message = read_rpc(data[4:].ljust(int.from_bytes(data[1:4], "big"), b"\0"))
+            if isinstance(message, RpcReply):
+                return "NFS", f"NFS reply xid {message.ident}"
+            program = {NFS: "NFS", MOUNT: "mount", PORTMAP: "portmap"}.get(message.program, message.program)
+            what = NFS_CALLS.get(message.procedure, message.procedure) if message.program == NFS else \
+                f"call {message.procedure}"
+            return "NFS", f"{program} {what} xid {message.ident}"
+        if ISCSI_PORT in ports and len(data) >= 48 and data[0] & 0x3F in ISCSI_NAMES:
+            return "ISCSI", f"iSCSI {ISCSI_NAMES[data[0] & 0x3F]}"
+    except PacketError:
+        pass
+    return None
 
 
 def _describe_ospf(message: "ospf.Message") -> str:
@@ -229,7 +272,8 @@ class Capture:
 
     def _keep(self, frame: CapturedFrame) -> None:
         if isinstance(self._only, str):
-            wanted = frame.protocol in self._only.upper().split(",")
+            names = self._only.upper().split(",")
+            wanted = frame.protocol in names or "TCP" in names and frame.protocol in ("HTTP", "NFS", "ISCSI")
         else:
             wanted = self._only is None or self._only(frame)
         if wanted:

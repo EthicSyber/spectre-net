@@ -18,7 +18,7 @@ needs Python 3.10 or newer.
 
 **Devices so far:** Linux and Windows PCs, switches, layer 3 switches, routers, firewalls, home routers, hubs, unmanaged
 switches, media converters, printers, cameras, IP phones, power injectors, Wi-Fi access points and their controllers,
-laptops and smartphones.
+laptops and smartphones, load balancers, proxies, storage boxes and monitoring servers.
 
 ## Try it
 
@@ -30,6 +30,7 @@ spectre-net shop                     # hub, unmanaged switch, fibre converters, 
 spectre-net phones                   # IP phones and cameras powered by their network cables, and a guarded switch
 spectre-net branches                 # two gateways, two internet providers and a branch, with OSPF, BGP, tunnels and IPv6
 spectre-net wireless                 # an office floor with three access points, to walk around with a laptop
+spectre-net datacentre               # a web shop on three servers, with load balancers, a proxy, storage and monitoring
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
 ```
@@ -98,6 +99,19 @@ In the `wireless` lab (`spectre-net wireless`), where devices have a place, in m
 Wireshark shows the recording encrypted. Under Preferences, Protocols, IEEE 802.11, Decryption keys, add a `wpa-pwd` key
 `welcome-in:Guest`, and it reads what the phone says, as it would on a real "wpa2" network. It has to have seen the
 phone join. With "wpa3" the password alone is not enough, which is the point of WPA3.
+
+In the `datacentre` lab (`spectre-net datacentre`), where something can break without the shop closing:
+
+| At | Type | What happens |
+|---|---|---|
+| `use pc1` | `curl http://shop.lab/who`, a few times | a different server answers each time |
+| `lab>` | `look lb1`, `power web1 off`, `wait 10`, `look lb1` | the load balancer stops using a dead server |
+| `lab>` | `power lb1 off`, `wait 5`, then `curl http://shop.lab/` on `pc1` | the second load balancer has the shared address now |
+| `use pc1` | `curl http://www.example.net/`, `curl -I http://www.example.net/`, `curl http://www.games.example/` | the proxy keeps a copy, and refuses a site |
+| `lab>` | `fail nas 2`, `look nas`, `replace nas 2`, `wait 4500`, `look nas` | a drive dies, the spare fills up in just over an hour, nothing is lost |
+| `use web1` | `df -h`, `ls /var/www`, `echo "<h1>Sale</h1>" > /var/www/index.html` | all three servers show the new page |
+| `use mon` | `tail /var/log/syslog`, `snmpwalk -v2c -c public 10.0.10.1 ifDescr` | everybody's logs, and what the switch tells about itself |
+| `lab>` | `look mon` | what is up, how busy the switch is, and the latest alerts |
 
 In the `shop` lab (`spectre-net shop`), full of simple boxes:
 
@@ -236,6 +250,35 @@ net["oven"].start(60)                                               # bad for 2.
 A `WirelessController` does the same for any number of `AccessPoint(..., managed=True)`, `HomeRouter("home",
 wifi="Home", password="...")` is a home router with Wi-Fi, and `PC.add_wifi()` fits a wireless card to a PC.
 
+```python
+from spectrenet import LoadBalancer, Monitor, Network, PC, Storage, Switch
+
+net = Network()
+sw = net.add(Switch("sw1", 8))
+sw.configure("interface range g0/1 - 8\n spanning-tree portfast")
+nas = net.add(Storage("nas", "10.0.0.5/24", drives=4, spares=1))    # RAID 5, or raid=0, 1, 6 or 10
+nas.share("web", "10.0.0.0/24", files={"index.html": "<h1>Hello</h1>\n"})
+for n in (1, 2):
+    web = net.add(PC(f"web{n}", f"10.0.0.1{n}/24"))
+    web.mount("10.0.0.5:/web", "/var/www", later=True)              # attach_disk() is for disks of its own
+    web.serve_http(root="/var/www")
+lb = net.add(LoadBalancer("lb", "10.0.0.20/24"))
+lb.pool("site", ["10.0.0.11", "10.0.0.12"], check="/")              # asks each server for "/" every 2 seconds
+lb.virtual("www", "site")
+mon = net.add(Monitor("mon", "10.0.0.30/24"))
+mon.watch("http://10.0.0.20/", "http", name="site")                 # also "ping", "tcp" and "snmp"
+for device in (nas, "web1", "web2", lb, mon):
+    net.connect(device, sw)
+net.run(30)
+net.faults.power_off("web1")
+nas.fail(0)
+net.run(30)
+print(net["web2"].http_get("http://10.0.0.20/"), mon.status(), nas.status(), sep="\n")
+```
+
+Any device can also `sync_time`, `log_to`, `enable_snmp` and `set_proxy`, and any PC can `serve_time` and `serve_logs`.
+`ProxyServer` is the proxy.
+
 * **Time is simulated.** `net.run(5)` advances five seconds instantly, `net.step()` runs one event, and
   `net.converge()` lets a new lab settle for a minute. Ping, traceroute and lookups run the clock themselves.
 * **The engine never prints.** Subscribe instead: `net.on("packet.dropped", handler)`, `"link.*"` or `"*"`.
@@ -300,6 +343,17 @@ wifi="Home", password="...")` is a home router with Wi-Fi, and `PC.add_wifi()` f
   wrong ones in a row a device stops trying by itself.
 * Managed access points find their controller by broadcast, or by an address they are given, and send all their clients'
   traffic to it through a CAPWAP tunnel. Without the controller they go off the air.
+* A load balancer notices a dead server after three failed checks, 2 seconds apart, and trusts it again after two good
+  ones. Requests in between fail or go elsewhere, and a server without a check is never missed.
+* Two load balancers share an address with VRRP. A connection does not survive the move, a new one does.
+* A proxy keeps a page as long as the web server allows. It sees names and addresses, so blocking works on those.
+* A program that reads a shared folder waits while the storage box is away, and carries on when it returns. Several
+  servers may use one share, but a network disk belongs to one: two would spoil each other's files.
+* RAID 5 survives one lost drive and RAID 6 two. One more before the rebuild is done and everything is gone. A rebuild
+  reads every drive, so it takes an hour or more.
+* Clocks drift a little until they follow a time server, and log lines carry the sender's own idea of the time.
+* Syslog and SNMP traps go over UDP, so the news that a cable came out is lost if it had to leave through that cable.
+* SNMP version 2c sends its password, the "community", in plain text.
 * Router ports without an address start shut down.
 * Starting TTL is 64 on Linux, 128 on Windows and 255 on network gear.
 
@@ -323,6 +377,11 @@ not encrypted and use a format of our own inside. On access points, `aaa` lines 
 bridged without `bridge-group` lines, and WPA3 is set from Python. `netsh wlan connect` takes `key=` and `user=`, which
 the real one does not. Sign-in and encryption are there to learn from, not to protect real data.
 
+Of the data centre: HTTPS and certificates, HTTP/2, load balancing below HTTP except plain TCP, SNMP version 3, syslog
+over TCP, NTP passwords, Windows file sharing (SMB), Fibre Channel, NVMe, NFS version 4, file permissions and locks,
+several paths to one disk, snapshots, virtual machines and containers. The settings files of the load balancer and the
+proxy take common HAProxy and Squid lines, not all.
+
 Cameras and phones send made-up data, not pictures or sound.
 The Cisco-style terminals cover common commands, not all of IOS or ASA, and contain no Cisco software. Behaviour follows
 the published standards and has not been compared with real equipment.
@@ -338,7 +397,8 @@ lists and route maps, `gateways` is HSRP and VRRP, and `tunnels` is GRE. `flows`
 `access_lists`, `nat`, `connections`, `firewall` and `home` build on it. `plain` holds hubs, unmanaged switches and
 converters, and `appliances` holds printers and cameras, and `phones` the phone. `air` is the shared radio, `wlan` the
 client's side of Wi-Fi and `wifi` the access point's, `ciphers` and `dragonfly` their mathematics, and `access_point`,
-`controller` and `gadgets` the devices. `devices` assembles them, and `terminal/` puts command lines on top. Run the
+`controller` and `gadgets` the devices. `clocks`, `files` and `duties` give every device a clock, files and server jobs.
+`balancer`, `servers`, `storage` and `monitor` are the data centre. `devices` assembles them, and `terminal/` puts command lines on top. Run the
 tests with `pytest`.
 
 ## Licence

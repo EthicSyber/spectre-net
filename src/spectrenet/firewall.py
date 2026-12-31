@@ -20,6 +20,7 @@ from .errors import ConfigurationError, InterfaceError, NoRouteError
 from .flows import ACK, PROTOCOLS, SYN, Endpoint, Flow, Gate, flow_of, is_error, rewrite, tcp_flags
 from .interfaces import Interface, Port
 from .packets import ICMP, TCP, IPv4
+from .packets.syslog import LOCAL4
 from .services import DhcpPool
 
 if TYPE_CHECKING:
@@ -334,6 +335,7 @@ class Firewall(Router):
         self.dhcp_options: dict[str, Any] = {"dns": (), "domain": "", "lease": 3600}
         self.dhcp_enabled: set[str] = set()
         self.messages: deque[tuple[float, str]] = deque(maxlen=500)
+        self.journal.facility = LOCAL4
 
     def attached(self) -> None:
         super().attached()
@@ -429,8 +431,15 @@ class Firewall(Router):
                 server.excluded.append((high + 1, network.broadcast_address))
 
     # --- the log -----------------------------------------------------------
+    def _note(self, name: str, data: "dict[str, Any]") -> None:
+        if name in ("link.up", "link.down"):
+            up = name == "link.up"
+            self.log(f"%ASA-4-{411001 if up else 411002}: Line protocol on Interface {data['interface']}, "
+                     f"changed state to {'up' if up else 'down'}")
+
     def log(self, text: str) -> None:
         self.messages.append((self.clock.now, text))
+        self.journal.add(text)
         self.emit("firewall.log", text=text)
 
     def power_off(self) -> None:

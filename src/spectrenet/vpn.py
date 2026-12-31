@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from .addresses import to_any, to_host_interface, to_ip
 from .devices import PC
 from .errors import ConfigurationError
+from .renamed import settings
 from .wireguard import FOLDER, PORT, WgPort, new_key, public_key, show_key, split_endpoint, text_of, up
 
 if TYPE_CHECKING:
@@ -18,20 +19,21 @@ class VpnGateway(PC):
     """A Linux machine with WireGuard. ``client`` lets one more computer in.
 
     ``vpn`` is its address inside the VPN with the size of that network. Clients use the gateway's own address in
-    the office, unless ``share`` is False: then the office's router needs a route back to the VPN's network.
+    the office, unless ``share_internet`` is False: then the office's router needs a route back to the VPN's network.
     """
 
     kind = "vpn"
     forwarding = True
 
+    @settings(interfaces="ports", share="share_internet")
     def __init__(self, name: str, ip: str | None = None, gateway: str | None = None,
                  dns: "str | list[str] | None" = None, *, vpn: str | None = "10.8.0.1/24", port: int = PORT,
-                 share: bool = True, os: str = "linux", interfaces: int = 1) -> None:
-        super().__init__(name, ip, gateway, dns, os=os, interfaces=interfaces)
+                 share_internet: bool = True, os: str = "linux", ports: int = 1) -> None:
+        super().__init__(name, ip, gateway, dns, os=os, ports=ports)
         if vpn:
             inner = to_host_interface(vpn)
             text = f"[Interface]\nAddress = {inner}\nListenPort = {port}\nPrivateKey = {new_key(self)}\n"
-            if share:
+            if share_internet:
                 text += f"PostUp = iptables -t nat -A POSTROUTING -s {inner.network} -j MASQUERADE\n"
             self.files.own.folders_to(FOLDER)
             up(self, NAME, text)

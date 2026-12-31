@@ -4,6 +4,7 @@ from __future__ import annotations
 import struct
 import zlib
 from dataclasses import dataclass
+from functools import lru_cache
 from ipaddress import IPv4Address
 
 from ..addresses import Mac
@@ -25,6 +26,13 @@ class Ethernet:
 
     def encode(self) -> bytes:
         """Wire bytes, padded to the 60-byte minimum and ending in the CRC."""
+        done = self.__dict__.get("_wire")  # a switch sends the same frame out of many ports
+        if done is None:
+            done = self._encode()
+            object.__setattr__(self, "_wire", done)
+        return done
+
+    def _encode(self) -> bytes:
         head = self.dst.packed + self.src.packed
         if self.vlan is not None:
             if not 1 <= self.vlan <= 4094:
@@ -34,6 +42,7 @@ class Ethernet:
         return body + struct.pack("<I", zlib.crc32(body))
 
     @classmethod
+    @lru_cache(256)  # everybody who hears a broadcast reads the same bytes
     def decode(cls, data: bytes) -> "Ethernet":
         need("Ethernet", data, 64)
         body, crc = data[:-4], struct.unpack("<I", data[-4:])[0]

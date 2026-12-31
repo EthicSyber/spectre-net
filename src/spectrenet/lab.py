@@ -28,6 +28,7 @@ from .link import Link
 from .mobile import CellTower, MobileModem
 from .modems import HeadEnd, Modem
 from .monitor import Monitor
+from .names import Names
 from .network import Network
 from .phones import Phone
 from .plain import Hub, MediaConverter, PlainDevice, PowerInjector, UnmanagedSwitch
@@ -56,12 +57,20 @@ def network_to_dict(net: Network) -> dict[str, Any]:
                    "plugged": c.plugged, **c.settings} for c in net.links],
         "places": {name: list(net.air.where(name)) for name in net.devices if name in net.air.spots},
         "walls": [[w.x1, w.y1, w.x2, w.y2, w.material] for w in net.air.walls],
+        **({"names": net.names.to_dict()} if net.names else {}),
     }
 
 
 def _device_to_dict(device: Device) -> dict[str, Any]:
-    data: dict[str, Any] = {"name": device.name, "kind": device.kind, "mac": str(device.base_mac),
+    base = next((c for c in type(device).__mro__ if KINDS.get(vars(c).get("kind", "")) is c), None)
+    if base is None:
+        raise ConfigurationError(f"{device.name} is a {type(device).__name__}, which cannot be saved",
+                                 hint="Build a type of your own on one that spectre-net has, such as PC or Switch.")
+    data: dict[str, Any] = {"name": device.name, "kind": base.kind, "mac": str(device.base_mac),
                             "powered": device.switched_on, "ports": [p.name for p in device.ports]}
+    if type(device) is not base:
+        data["type"], data["module"] = type(device).__name__, type(device).__module__
+        data["fields"] = {name: getattr(device, name) for name in device.saved_fields}
     if isinstance(device, (PlainDevice, Appliance, HomeRouter, AccessPoint, Internet)):
         data["options"] = device.options
     if isinstance(device, Switch) and device.supply:
@@ -152,7 +161,8 @@ def network_from_dict(data: dict[str, Any]) -> Network:
     if not isinstance(data, dict) or not early and data.get("spectrenet") != VERSION:
         raise ConfigurationError("This is not a spectre-net lab, or it is from another version")
     try:
-        net = Network(data.get("seed", 0), data.get("event_limit", 200_000))
+        net = Network(data.get("seed", 0), data.get("event_limit", 200_000),
+                      names=Names(**data.get("names", {})))
         for entry in data["devices"]:
             net.add(_device_from_dict(entry), mac=entry["mac"])
         for name, (x, y) in data.get("places", {}).items():
@@ -177,6 +187,20 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
     kind = KINDS.get(data["kind"])
     if kind is None:
         raise ConfigurationError(f"Unknown kind of device: {data['kind']!r}")
+    if "type" in data:
+        own = Device.own_types.get(f"{data.get('module')}.{data['type']}") or next(  # its file may have moved since
+            (c for c in reversed(Device.own_types.values()) if c.__name__ == data["type"]), None)
+        if own is None or not issubclass(own, kind):
+            raise ConfigurationError(f"{data['name']} is a {data['type']}, a type of device that is not known here",
+                                     hint=f"Import the module that defines class {data['type']} before you load the lab.")
+        kind = own
+    device = _build(kind, data)
+    for name, value in data.get("fields", {}).items():
+        setattr(device, name, value)
+    return device
+
+
+def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
     device: Device
     if issubclass(kind, (Modem, HeadEnd, CellTower, MobileModem)):
         return kind(data["name"], **data["options"])
@@ -190,7 +214,7 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
         elif issubclass(kind, Smartphone):
             device = kind(data["name"])
         else:
-            device = kind(data["name"], os=data["os"], **({"vpn": None} if kind is VpnGateway else {}))
+            device = kind(data["name"], os=data["os"], **({"vpn": None} if issubclass(kind, VpnGateway) else {}))
             device.interfaces.clear()
             device.dhcp_clients.clear()
             for name in data["ports"]:
@@ -257,7 +281,12 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
 
 def save(net: Network, path: "str | Path") -> Path:
     path = Path(path)
-    path.write_text(json.dumps(network_to_dict(net), indent=2) + "\n", encoding="utf-8")
+    try:
+        text = json.dumps(network_to_dict(net), indent=2)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"The lab cannot be written down: {exc}",
+                                 hint="Everything in saved_fields must be text, numbers, lists or dictionaries.") from exc
+    path.write_text(text + "\n", encoding="utf-8")
     return path
 
 

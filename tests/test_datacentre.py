@@ -258,7 +258,7 @@ def test_two_balancers_share_an_address():
     for lb, priority in zip(lbs, (110, 100)):
         lb.pool("shop", ["10.0.0.11"])
         lb.virtual("front", "shop", ip="10.0.0.100")
-        lb.share("10.0.0.100", priority=priority)
+        lb.share_address("10.0.0.100", priority=priority)
     net.run(5)
     assert [lb.active for lb in lbs] == [True, False]
     assert net["pc"].http_get("http://10.0.0.100/")[1] == "web1"

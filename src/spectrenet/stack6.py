@@ -416,7 +416,7 @@ class IPv6Stack(RoutingTable):
             entry.timer = self.device.clock.after(INTERVAL, self._ask_again, key)
             self._solicit(*key)
         else:
-            self.device.emit("neighbour.failed", interface=key[0].name, ip=key[1])
+            self.device.emit("ndp.failed", interface=key[0].name, ip=key[1])
             self._give_up(key, f"no answer from {key[1]}")
 
     def _give_up(self, key: "tuple[Interface, IPv6Address]", reason: str, tell: bool = True) -> None:
@@ -438,7 +438,7 @@ class IPv6Stack(RoutingTable):
             return
         if known.probes >= TRIES:
             self._forget(key)
-            self.device.emit("neighbour.lost", interface=key[0].name, ip=key[1])
+            self.device.emit("ndp.lost", interface=key[0].name, ip=key[1])
             return
         known.probes += 1
         known.timer = self.device.clock.after(INTERVAL, self._check, key, background=True)
@@ -451,7 +451,7 @@ class IPv6Stack(RoutingTable):
         now = self.device.clock.now
         if known is None:
             known = self.neighbours[key] = Neighbour(mac, now if confirmed else now - REACHABLE - 1)
-            self.device.emit("neighbour.learned", interface=iface.name, ip=ip, mac=mac)
+            self.device.emit("ndp.learned", interface=iface.name, ip=ip, mac=mac)
         elif known.static:
             return
         if known.mac != mac:
@@ -505,7 +505,9 @@ class IPv6Stack(RoutingTable):
         icmp = router_solicitation(iface.mac)
         iface.send(group_mac(ALL_ROUTERS), ETH_IPV6, IPv6(
             link.ip, ALL_ROUTERS, ICMP6, icmp.encode(link.ip, ALL_ROUTERS), 255).encode())
-        self._later(("solicit", iface), wait, self._ask_routers, iface, min(wait * 2, 3600.0))
+        # up to a tenth sooner or later, different for each device, so that a building full of PCs does not ask at once
+        own = (iface.mac.value * 2_654_435_761 & 0xFFFFFFFF) / 0xFFFFFFFF
+        self._later(("solicit", iface), wait * (0.9 + own / 5), self._ask_routers, iface, min(wait * 2, 3600.0))
 
     def _advertise(self, iface: "Interface", last: bool = False) -> None:
         """Tell everyone here that this is a router. ``last`` says goodbye."""

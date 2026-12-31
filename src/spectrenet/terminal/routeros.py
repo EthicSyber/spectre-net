@@ -52,8 +52,8 @@ class RouterOsTerminal(Terminal):
         return f"[admin@{self.device.hostname}] {self.path}> "
 
     # --- running lines -------------------------------------------------------------
-    def execute(self, line: str) -> str:
-        self.history.append(line)
+    def _execute(self, line: str) -> str:
+        self.history.append(self._typed)
         try:
             return self._run(line)
         except SpectreError as exc:

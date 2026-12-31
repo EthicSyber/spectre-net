@@ -194,11 +194,12 @@ class Traceroute:
     BASE_PORT = 33434
 
     def __init__(self, device: "Device", target: IP, *, max_hops: int = 30, probes: int = 3,
-                 timeout: float = 5.0, method: str = "udp") -> None:
+                 timeout: float = 5.0, method: str = "udp",
+                 on_done: Callable[[TraceResult], None] | None = None) -> None:
         if method not in ("udp", "icmp") or not 1 <= max_hops <= 255 or probes < 1 or timeout <= 0:
             raise ConfigurationError("traceroute: options must be sensible")
         self.device, self.max_hops, self.probes = device, max_hops, probes
-        self.timeout, self.method = timeout, method
+        self.timeout, self.method, self.on_done = timeout, method, on_done
         self.result = TraceResult(target)
         self.done = False
         self.ident = device.next_ping_id()
@@ -276,3 +277,5 @@ class Traceroute:
             self.device.stack.icmp_listeners.remove(self._receive)
         if self._socket:
             self._socket.close()
+        if self.on_done and self.result.hops and self.result.hops[0].probes:  # not when it could not even start
+            self.on_done(self.result)

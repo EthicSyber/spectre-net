@@ -1,0 +1,47 @@
+<main id="main" class="shift stormy" data-state="loading">
+
+<section class="hud" aria-label="The season so far">
+  <h1>Storm season</h1>
+  <div class="hud-item"><span>Storm</span><b id="storm">1</b></div>
+  <div class="hud-item"><span>Coins</span><b id="coins">0</b></div>
+  <div class="hud-item"><span>Patience</span><b class="hearts" id="hearts" role="img" aria-label="Patience"></b></div>
+  <div class="hud-item"><span>Score</span><b id="score">0</b></div>
+  <div class="hud-buttons"><button type="button" class="small" id="sound" aria-pressed="true">Sound</button><button type="button" class="small" id="leave" disabled>Start over</button></div>
+</section>
+
+<section class="shift-grid">
+  <div class="field" id="field">
+    <canvas id="sea" aria-hidden="true"></canvas>
+    <canvas id="office" role="img" aria-label="Map of the villages. Click one village and then another to lay a cable."></canvas>
+    <p class="shout" id="shout" role="status"></p>
+    <div class="curtain" id="curtain" role="dialog" aria-modal="false" aria-labelledby="card-title">
+      <div class="night-card" id="card">
+        <h2 id="card-title">Keep the lights on</h2>
+        <p>Every village needs a way to the lighthouse, and every storm cuts cables. Lay them so that there is always another way round.</p>
+        <p class="wait" id="wait">Starting...</p>
+        <div class="progress" aria-hidden="true"><i id="bar"></i></div>
+      </div>
+    </div>
+  </div>
+  <div class="wards" aria-label="What you can do">
+    <p class="here" id="here"></p>
+    <div class="ward-row" id="acts"></div>
+  </div>
+  <aside class="side">
+    <section class="forecast"><h2>Forecast</h2><p id="forecast">Calm so far.</p></section>
+    <section class="cables"><h2>Your cables</h2><ul id="cables" tabindex="0"></ul></section>
+    <section class="notes"><h2>Logbook</h2><ol id="notes" tabindex="0"></ol></section>
+  </aside>
+</section>
+
+<section class="play-notes">
+  <h2>What is real here</h2>
+  <div class="uses">
+    <div><h3>The villages find their own way</h3><p>Each one is a switch that runs rapid spanning tree. When lightning cuts a cable, they talk it over and wake up a spare one. Nobody tells them which.</p></div>
+    <div><h3>Dashed cables are resting</h3><p>A ring of switches would send some frames round for ever, so one cable of every ring waits in silence. It costs you coins, and it is the one that saves you.</p></div>
+    <div><h3>A light is a page that arrives</h3><p>Every house opens a page from the lighthouse, over the cables you laid. To see spanning tree at work with commands, open the <a href="play.html#office">office lab</a>.</p></div>
+  </div>
+  <p class="facts">Everything stays in this tab, and no packet reaches a real network. The first visit downloads about 13 MB, mostly Python.</p>
+</section>
+
+</main>

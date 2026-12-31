@@ -7,7 +7,8 @@ red ghosts, and so does anything that falls into their hands.
 Everything happens between simulated devices in your browser. The lab cannot reach a real network, and the attacks only
 work on it.
 
-To guard the same office against the clock, play [the night shift](https://ethicsyber.github.io/spectre-net/shift.html).
+To guard the same office against the clock, play [the night shift](https://ethicsyber.github.io/spectre-net/shift.html). Its
+second building adds a broadcast storm, VLAN hopping, a worm, an HSRP takeover and false OSPF routes.
 
 ## How to play
 

@@ -138,7 +138,7 @@ def from_dict(device: PC, data: dict[str, Any]) -> None:
     for name, text in data.get("wireguard", {}).items():
         up(d, name, text)
     for name, group, ip, priority in data.get("shared", []):
-        d.share(ip, priority=priority, group=group, interface=name)  # type: ignore[attr-defined]
+        d.share_address(ip, priority=priority, group=group, interface=name)  # type: ignore[attr-defined]
     for target, kind, name, every, community in data.get("watches", []):
         d.watch(target, kind, name=name, every=every, community=community)  # type: ignore[attr-defined]
     if isinstance(d, Storage) and "storage" in data:

@@ -117,6 +117,7 @@ class Monitor(PC):
         return watch
 
     def unwatch(self, name: str) -> None:
+        """Stop checking something, by the name it was given."""
         watch = self.watches.pop(name, None)
         if not watch:
             raise ConfigurationError(f"{self.name} does not watch {name!r}")
@@ -223,10 +224,10 @@ class Monitor(PC):
         first, watch.state = watch.state == "PENDING", "DOWN" if problem else "UP"
         watch.streak, watch.since, watch.reason = 0, self.clock.now, problem
         if problem:
-            self.emit("monitor.alert", name=watch.name, reason=problem)
+            self.emit("monitor.alert", watch=watch.name, reason=problem)
             self._tell(watch.name, problem, False)
         elif not first:
-            self.emit("monitor.recovered", name=watch.name)
+            self.emit("monitor.recovered", watch=watch.name)
             self._tell(watch.name, "works again", True)
 
     def _tell(self, name: str, text: str, solved: bool) -> None:

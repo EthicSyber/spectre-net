@@ -120,7 +120,7 @@ class Discovery:
             return True
         self.neighbors(protocol)  # lets go of anything that ran out
         if key not in self._table:
-            self.device.emit("neighbor.found", interface=port.name, protocol=protocol, name=info.device, port=info.port)
+            self.device.emit("neighbor.found", interface=port.name, protocol=protocol, neighbor=info.device, port=info.port)
         self._table[key] = Neighbor(port, info, self.device.clock.now + info.ttl)
         self.device.neighbor_heard(port, info)
         ours = self.describe(protocol, port).vlan

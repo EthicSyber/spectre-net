@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from ..events import Event
 
 NAMES = ("link.up", "link.down", "ospf.neighbor", "bgp.neighbor", "gateway.state", "arp.conflict", "filter.logged",
-         "firewall.logged", "stp.root", "dhcp.bound", "neighbor.found")
+         "firewall.rule", "stp.root", "dhcp.bound", "neighbor.found")
 
 
 def note(event: "Event", device: "CiscoDevice") -> list[tuple[int, str, str]]:
@@ -78,8 +78,8 @@ def _routeros(e: "Event", d: "CiscoDevice") -> list[tuple[int, str, str]]:
         return [(6, "vrrp,info", f"vrrp{e.group} now {e.new.upper()}")]
     if e.name == "dhcp.bound":
         return [(6, "dhcp,info", f"dhcp-client on {name} got IP address {getattr(e, 'ip', '')}")]
-    if e.name == "firewall.logged":
+    if e.name == "firewall.rule":
         flow = f"{e.src[0]}:{e.src[1]}->{e.dst[0]}:{e.dst[1]}" if e.src[1] else f"{e.src[0]}->{e.dst[0]}"
-        return [(6, "firewall,info", f"{e.prefix + ' ' if e.prefix else ''}{e.chain}: in:{e.came_in} out:{e.goes_out}, "
+        return [(6, "firewall,info", f"{e.prefix + ' ' if e.prefix else ''}{e.chain}: in:{e.in_interface} out:{e.out_interface}, "
                  f"proto {str(PROTOCOLS.get(e.proto, e.proto)).upper()}, {flow}, len {e.length}")]
     return []

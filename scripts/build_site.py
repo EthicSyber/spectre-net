@@ -72,6 +72,7 @@ PAGES = [
         ("python", "README.md#Use it from Python", "Use it from Python"),
         ("security", "docs/security.md", "Red ghosts"),
         ("games", "docs/games.md", "In a game"),
+        ("names", "docs/names.md", "Your own names"),
         ("realism", "README.md#What behaves like the real thing", "What behaves like the real thing"),
         ("limits", "README.md#What is not modelled", "What is not modelled"),
         ("checked", "docs/checked.md", "What is checked"),
@@ -86,6 +87,17 @@ PAGES = [
         ("inside", "README.md#Where things are", "Inside the code"),
         ("website", "docs/website.md", "This website"),
     ]),
+]
+# (slug, title, description, scripts)
+GAMES = [
+    ("arcade", "Games", "Three games played inside simulated networks: a race against red ghosts, a detective story and a season of storms.",
+     "wires.js arcade.js"),
+    ("shift", "The night shift", "A game played inside a simulated network: you are the good ghost, and you guard two buildings against the red ones.",
+     "wires.js play/kit.js play/shift.js"),
+    ("coldwire", "Cold wire", "A detective game in a simulated network: a red ghost has broken one thing, and you find it by asking the devices.",
+     "wires.js arcade.js play/kit.js play/coldwire.js"),
+    ("stormy", "Storm season", "A building game in a simulated network: lay cables between villages, and see whether they hold when lightning cuts some.",
+     "wires.js arcade.js play/kit.js play/stormy.js"),
 ]
 SOURCE_TO_SLUG = {src: slug for _, items in PAGES for slug, src, _ in items}
 MISSING: list[str] = []  # links to things that don't exist, found while rewriting
@@ -534,7 +546,7 @@ def topbar(active: str) -> str:
     <a class="brand" href="index.html" aria-label="spectre-net home"><img src="assets/img/icon-64.png" alt="" width="34" height="34"><span>spectre-net</span></a>
     <nav class="mainnav" aria-label="Main">
       {nav("play.html", "Lab", "lab")}
-      {nav("shift.html", "Game", "game")}
+      {nav("arcade.html", "Games", "game")}
       {nav("quickstart.html", "Docs", "docs")}
       {nav("api.html", "API", "api")}
       <a href="{REPO}" target="_blank" rel="noopener" class="gh">{GITHUB_SVG}<span>GitHub</span></a>
@@ -587,7 +599,7 @@ def shell(title: str, description: str, page: str, kind: str, active: str, body:
   <div class="footer-inner">
     <div class="footer-brand"><img src="assets/img/icon-64.png" alt="" width="28" height="28">spectre-net</div>
     <nav aria-label="Footer">
-      <a href="play.html">Lab terminal</a><a href="shift.html">The night shift</a><a href="quickstart.html">Docs</a><a href="api.html">API</a>
+      <a href="play.html">Lab terminal</a><a href="arcade.html">Games</a><a href="quickstart.html">Docs</a><a href="api.html">API</a>
       <a href="{REPO}" target="_blank" rel="noopener">GitHub</a><a href="{PYPI}" target="_blank" rel="noopener">PyPI</a>
     </nav>
     <p>Version {VERSION}, by <a href="https://github.com/EthicSyber" target="_blank" rel="noopener">EthicSyber</a>, under the <a href="{REPO}/blob/main/LICENSE" target="_blank" rel="noopener">MIT licence</a>. Contains no Cisco software, and is not connected with Cisco.</p>
@@ -751,13 +763,14 @@ def build(out: Path, runtime: bool = False) -> list[str]:
         shutil.rmtree(out)
     lab = out / "assets" / "play"
     (lab / "runtime").mkdir(parents=True)
-    for name in ("style.css", "site.js", "wires.js", "home.js"):
+    for name in ("style.css", "site.js", "wires.js", "home.js", "arcade.js"):
         shutil.copy(SITE_SRC / name, out / "assets" / name)
     shutil.copytree(SITE_SRC / "fonts", out / "assets" / "fonts")
     shutil.copytree(SITE_SRC / "img", out / "assets" / "img")
     for name in ("icon.png", "social-preview.jpg"):
         shutil.copy(ROOT / "assets" / name, out / "assets" / "img" / name)
-    for name in ("ui.js", "worker.js", "play.py", "ghosts.py", "shift.js", "shift.py"):
+    for name in ("ui.js", "worker.js", "kit.js", "shift.js", "coldwire.js", "stormy.js", "play.py", "ghosts.py", "warehouse.py", "shift.py",
+                 "coldwire.py", "stormy.py"):
         shutil.copy(SITE_SRC / "play" / name, lab / name)
     (lab / "spectrenet.json").write_text(package_json(), encoding="utf-8")
     (lab / "runtime" / "NOTICE.txt").write_text(RUNTIME_NOTICE, encoding="utf-8")
@@ -769,7 +782,7 @@ def build(out: Path, runtime: bool = False) -> list[str]:
     rewrite = make_rewriter()
     pages: dict[str, Page] = {}
     search: list[dict] = [{"p": "Lab", "t": "Lab terminal", "u": "play.html", "x": "Use the sample networks in your browser, without installing anything."},
-                          {"p": "Game", "t": "The night shift", "u": "shift.html", "x": "A game on top of spectre-net: guard an office network against the red ghosts, night after night."}]
+                          *({"p": "Games", "t": title, "u": f"{slug}.html", "x": text} for slug, title, text, _ in GAMES)]
     for section, items in PAGES:
         for slug, source, label in items:
             page = pages[slug] = Page(slug, source, rewrite)
@@ -793,9 +806,9 @@ def build(out: Path, runtime: bool = False) -> list[str]:
     for name, text in (("index", home_page()), ("404", missing),
                        ("play", shell("Lab terminal - spectre-net", "Use simulated Cisco-style switches, routers and PCs in your browser, and watch "
                                       "their packets cross the wires.", "play.html", "home", "lab", terminal, "wires.js scenes.js play/ui.js")),
-                       ("shift", shell("The night shift - spectre-net", "A game played inside a simulated network: you are the good ghost, and you guard an "
-                                       "office against the red ones.", "shift.html", "home", "game",
-                                       (SITE_SRC / "shift.html").read_text(encoding="utf-8"), "wires.js play/shift.js"))):
+                       *((slug, shell(f"{title} - spectre-net", text, f"{slug}.html", "home", "game",
+                                      (SITE_SRC / f"{slug}.html").read_text(encoding="utf-8"), scripts))
+                         for slug, title, text, scripts in GAMES)):
         (out / f"{name}.html").write_text(text, encoding="utf-8")
         if name != "404":
             home.links += re.findall(r'href="([^"]+)"', text)

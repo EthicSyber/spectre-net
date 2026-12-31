@@ -36,6 +36,7 @@ spectre-net datacentre               # a web shop on three servers, with load ba
 spectre-net world                    # five cities on one internet, with modems, a leased line, mobile internet and VPNs
 spectre-net vendors                  # Cisco, Juniper, Arista and MikroTik in one network, each with its own command line
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
+python examples/made_up_world.py     # a world where everything has another name
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
 ```
 
@@ -196,7 +197,7 @@ net.add(Hub("hub", speed=10))                                       # or 100
 net.add(Printer("printer", "10.0.0.20/24", paper=50))               # leave the address out for DHCP
 net.add(Camera("camera", "10.0.0.21/24", bitrate=2_000_000))
 net["a"].print_to("10.0.0.20", "hello", name="letter")
-print(net["a"].watch("10.0.0.21", seconds=5))                       # loss, rate and jitter
+print(net["a"].watch_camera("10.0.0.21", seconds=5))                       # loss, rate and jitter
 ```
 
 ```python
@@ -391,11 +392,15 @@ same on all of them, and `net.save` keeps everything.
 
 * **Time is simulated.** `net.run(5)` advances five seconds instantly, `net.step()` runs one event, and
   `net.converge()` lets a new lab settle for a minute. Ping, traceroute and lookups run the clock themselves.
+  In a game loop, `start_ping`, `start_traceroute` and `start_http_get` return at once and call you when they are done.
 * **The engine never prints.** Subscribe instead: `net.on("packet.dropped", handler)`, `"link.*"` or `"*"`.
   A game turns those events into animation, a lesson into explanations.
 * **Break it:** `net.faults` has `unplug`, `loss`, `delay`, `corrupt`, `duplicate`, `duplicate_ip`,
   `power_off` and `clear`.
-* **Keep it:** `net.save("lab.json")` and `Network.load("lab.json")`. `net.capture().save("x.pcap")`.
+* **Rename it:** `Network(names=Names(devices={"switch": "relay"}, commands={"ping": "knock"}))` gives things the names
+  of your own world, and everything works the same: [your own names](docs/names.md).
+* **Keep it:** `net.save("lab.json")` and `Network.load("lab.json")`, with
+  [device types of your own](docs/names.md#device-types-of-your-own) too. `net.capture().save("x.pcap")`.
 * **Errors** are one single-inheritance tree under `SpectreError`, in `errors.py`.
 
 ## What behaves like the real thing
@@ -551,9 +556,13 @@ client's side of Wi-Fi and `wifi` the access point's, `ciphers` and `dragonfly` 
 `controller` and `gadgets` the devices. `clocks`, `files` and `duties` give every device a clock, files and server jobs.
 `balancer`, `servers`, `storage` and `monitor` are the data centre. `modems`, `mobile`, `ppp`, `pppoe` and `serial_line`
 are the ways to the internet, which is `internet`. `ipsec`, `wireguard` and `vpn` are the VPNs, and `vpn_ciphers` their
-mathematics. `styles` knows how each vendor names things, `junos` and `routeros` turn their configurations into ours,
+mathematics. `names` lets a world call things something else. `styles` knows how each vendor names things, `junos` and `routeros` turn their configurations into ours,
 helped by `junos_schema`, `routeros_menus`, `junos_rules`, `routeros_rules`, `translate` and `stateful`. `devices` assembles them, and `terminal/` puts command lines on top. Run the
 tests with `pytest`.
+
+## Versions
+
+[CHANGELOG.md](CHANGELOG.md) says what is new and which names changed. Old names keep working until 2.0.
 
 ## Licence
 

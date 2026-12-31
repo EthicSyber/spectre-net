@@ -357,7 +357,7 @@ def busy_call(net):
     video = f"rtsp://{net['camera2']['eth0'].ip}/live"
     net["phone1"].dial("1003")
     net.run(5)
-    net["pc1"].watch(video, 5)
+    net["pc1"].watch_camera(video, 5)
     net["phone1"].hang_up()
     net.run(1)
     return net["phone1"].calls[-1]

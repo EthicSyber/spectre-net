@@ -16,15 +16,19 @@ from .events import Event, EventBus
 from .faults import Faults
 from .interfaces import Port
 from .link import Link
+from .names import Names
 
 D = TypeVar("D", bound=Device)
 End = "Device | Port | str"
 
 
 class Network:
-    """Everything starts here. The same ``seed`` always gives the same run."""
+    """Everything starts here. The same ``seed`` always gives the same run.
 
-    def __init__(self, seed: int = 0, event_limit: int = 200_000) -> None:
+    ``names`` gives things other names, for a world of your own (see ``Names``).
+    """
+
+    def __init__(self, seed: int = 0, event_limit: int = 200_000, *, names: Names | None = None) -> None:
         self.seed = seed
         self.clock = Clock(seed, event_limit)
         self.events = EventBus()
@@ -32,6 +36,8 @@ class Network:
         self.links: list[Link] = []
         self.faults = Faults(self)
         self.air = Air(self)
+        self.names = Names(**names.to_dict()) if names else Names()
+        self.names._keep = self.devices
         self._next_mac = 1
 
     # --- building ----------------------------------------------------------
@@ -54,6 +60,14 @@ class Network:
         self.devices[device.name] = device
         device.attached()
         return device
+
+    def create(self, kind: str, name: str, *args: Any, **options: Any) -> Device:
+        """Make a device from the name of its kind and add it: ``net.create("switch", "sw1", 24)``.
+
+        ``kind`` may be the name it has in ``net.names``. The rest goes to the device's class.
+        """
+        from .lab import KINDS
+        return self.add(KINDS[self.names.kind(kind)](name, *args, **options))
 
     def remove(self, device: "Device | str") -> None:
         found = self[device if isinstance(device, str) else device.name]

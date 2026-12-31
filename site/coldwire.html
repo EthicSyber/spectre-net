@@ -1,0 +1,44 @@
+<main id="main" class="shift cold" data-state="loading">
+
+<section class="hud" aria-label="The case so far">
+  <h1>Cold wire</h1>
+  <div class="hud-item"><span id="case-name"></span></div>
+  <div class="hud-item"><span>Candles</span><b class="candles" id="candles" role="img" aria-label="Candles"></b></div>
+  <div class="hud-item"><span>Score</span><b id="score">0</b></div>
+  <div class="hud-buttons"><button type="button" class="small" id="sound" aria-pressed="true">Sound</button><button type="button" class="small" id="leave" disabled>All cases</button></div>
+</section>
+
+<section class="shift-grid">
+  <div class="field" id="field">
+    <canvas id="office" role="img" aria-label="Plan of the hotel's network. Click a device or a cable to look at it."></canvas>
+    <p class="shout" id="shout" role="status"></p>
+    <div class="curtain" id="curtain" role="dialog" aria-modal="false" aria-labelledby="card-title">
+      <div class="night-card" id="card">
+        <h2 id="card-title">Something was here last night</h2>
+        <p>A red ghost has broken one thing in the hotel's network, and hidden it well. Question the devices, watch where the frames get lost, and put it right before your candles burn down.</p>
+        <p class="wait" id="wait">Starting...</p>
+        <div class="progress" aria-hidden="true"><i id="bar"></i></div>
+      </div>
+    </div>
+  </div>
+  <div class="wards" aria-label="What you can do here">
+    <div class="pick-row"><p class="here" id="here"></p><label id="target-label" hidden>towards <select id="target"></select></label></div>
+    <div class="ward-row" id="acts"></div>
+  </div>
+  <aside class="side">
+    <section class="witness"><h2>The complaint</h2><blockquote id="complaint">Nobody has called yet.</blockquote></section>
+    <section class="notes"><h2>Notebook</h2><ol id="notes" tabindex="0"></ol></section>
+  </aside>
+</section>
+
+<section class="play-notes">
+  <h2>How to find it</h2>
+  <div class="uses">
+    <div><h3>Halve it</h3><p>Ping something half way. If that works, the trouble is behind it. If not, it is in front. Each question should rule out as much as it can.</p></div>
+    <div><h3>Lights, then addresses, then names</h3><p>First the cable, then whether the address and the gateway fit, then the routes, and the web page last. A ping that works says nothing about a rule against web pages.</p></div>
+    <div><h3>What is real here</h3><p>The answers are those of simulated devices, word for word as real ones print them. A case is closed when everybody's pages open again. Read more under <a href="games.html">In a game</a>.</p></div>
+  </div>
+  <p class="facts">Everything stays in this tab, and no packet reaches a real network. The first visit downloads about 13 MB, mostly Python.</p>
+</section>
+
+</main>

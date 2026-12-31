@@ -37,8 +37,8 @@ HOST_LOG: "dict[str, tuple[str, int, Callable[[dict], str]]]" = {
     "iscsi.refused": ("target", 4, lambda e: f"refused login of {e['client']} to {e['target']}"),
     "storage.failed": ("storage", 2, lambda e: f"drive {e['drive']} failed, array is {e['state']}"),
     "storage.rebuilt": ("storage", 5, lambda e: f"rebuild finished, array is {e['state']}"),
-    "monitor.alert": ("monitor", 3, lambda e: f"{e['name']} is DOWN: {e['reason']}"),
-    "monitor.recovered": ("monitor", 5, lambda e: f"{e['name']} is UP again"),
+    "monitor.alert": ("monitor", 3, lambda e: f"{e['watch']} is DOWN: {e['reason']}"),
+    "monitor.recovered": ("monitor", 5, lambda e: f"{e['watch']} is UP again"),
 }
 
 
@@ -166,22 +166,28 @@ class Duties:
         return self._files
 
     def read_file(self, path: str) -> str:
+        """A file as text. It may be on another machine that is mounted here."""
         return self.read_bytes(path).decode("utf-8", "replace")
 
     def read_bytes(self, path: str) -> bytes:
+        """A file as it is."""
         return self._wait(lambda done: self.files.read(path, done))
 
     def write_file(self, path: str, data: "bytes | str") -> None:
+        """Make a file, or replace it. Its folder must exist."""
         raw = data.encode() if isinstance(data, str) else data
         self._wait(lambda done: self.files.write(path, raw, done))
 
     def remove_file(self, path: str) -> None:
+        """Delete a file, or an empty folder."""
         self._wait(lambda done: self.files.remove(path, done))
 
     def make_folder(self, path: str) -> None:
+        """Make a folder. The one it is in must exist."""
         self._wait(lambda done: self.files.make_folder(path, done))
 
     def list_files(self, path: str = "/") -> list[Entry]:
+        """What is in a folder: entries with a ``name``, a ``size``, and whether it is a ``folder``."""
         return self._wait(lambda done: self.files.list(path, done))
 
     def mount(self, source: str, spot: str, *, keep: bool = True, later: bool = False) -> None:
@@ -197,6 +203,7 @@ class Duties:
             self.files.wanted["/" + spot.strip("/")] = source
 
     def umount(self, spot: str) -> None:
+        """Stop using what is mounted in this folder."""
         wanted = self.files.wanted.pop("/" + spot.strip("/"), None)
         if "/" + spot.strip("/") in self.files.mounts or not wanted:
             self.files.detach(spot)
@@ -256,16 +263,7 @@ class Duties:
     def http_request(self, url: str, method: str = "GET", body: "bytes | str" = b"", *,
                      headers: "dict[str, str] | None" = None, proxy: "str | None" = None) -> HttpMessage:
         """Ask a web server for something and return its whole answer. ``proxy=""`` goes there directly."""
-        parts = split_url(url)
-        if not parts:
-            raise ConfigurationError(f"{url!r} is not an http:// address")
-        host, port, path = parts
-        through = proxy_address(proxy) if proxy else self.proxy if proxy is None and not self._skips_proxy(host) \
-            else None
-        name = host if port == 80 else f"{host}:{port}"
-        message = request(method, f"http://{name}{path}" if through else path, name,
-                          body.encode() if isinstance(body, str) else body, headers)
-        where, port = through or (host.strip("[]"), port)
+        message, where, port, through = self._web_question(url, method, body, headers, proxy)
         try:
             ips = self.resolve_all(where)
         except SpectreError as exc:
@@ -284,10 +282,54 @@ class Duties:
                 raise
         raise ServiceError("nothing to ask")
 
+    def _web_question(self, url: str, method: str = "GET", body: "bytes | str" = b"",
+                      headers: "dict[str, str] | None" = None,
+                      proxy: "str | None" = None) -> "tuple[HttpMessage, str, int, bool]":
+        """What to send, the host and port to send it to, and whether that is a proxy."""
+        parts = split_url(url)
+        if not parts:
+            raise ConfigurationError(f"{url!r} is not an http:// address")
+        host, port, path = parts
+        through = proxy_address(proxy) if proxy else self.proxy if proxy is None and not self._skips_proxy(host) \
+            else None
+        name = host if port == 80 else f"{host}:{port}"
+        message = request(method, f"http://{name}{path}" if through else path, name,
+                          body.encode() if isinstance(body, str) else body, headers)
+        where, port = through or (host.strip("[]"), port)
+        return message, where, port, bool(through)
+
     def http_get(self, url: str, **options: Any) -> tuple[int, str]:
         """Fetch ``http://host[:port]/path`` and return the status and body. IPv6 addresses go in [brackets]."""
         answer = self.http_request(url, **options)
         return answer.status, answer.body.decode("utf-8", "replace")
+
+    def start_http_get(self, url: str, on_done: "Callable[[tuple[int, str] | None, SpectreError | None], Any]",
+                       **options: Any) -> None:
+        """Like ``http_get``, but returns at once. ``on_done(result, error)`` gets the status and body when they are here.
+
+        For game loops and event handlers, where the clock already runs.
+        """
+        message, where, port, through = self._web_question(url, **options)
+
+        def failed(error: SpectreError) -> None:
+            on_done(None, ProxyError(f"The proxy {where} port {port} cannot be reached: {error.message}")
+                    if through and isinstance(error, (NetworkError, TransportError)) else error)
+
+        def found(ips: "list[IP]", error: SpectreError | None) -> None:
+            if error:
+                on_done(None, ProxyError(f"Could not resolve proxy: {where}") if through else error)
+                return
+            ip, *others = ips
+
+            def answered(reply: Any, problem: SpectreError | None) -> None:
+                if not problem:
+                    on_done((reply.status, reply.body.decode("utf-8", "replace")), None)
+                elif others and isinstance(problem, (NetworkError, TransportError)):
+                    found(others, None)
+                else:
+                    failed(problem)
+            Fetch(self, ip, port, message, answered, timeout=300.0)
+        self.resolver.resolve(where, found)
 
 
 def proxy_address(text: str) -> tuple[str, int]:

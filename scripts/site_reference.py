@@ -15,8 +15,9 @@ import spectrenet
 from spectrenet import errors as errors_module
 from spectrenet import tools
 from spectrenet.__main__ import HELP
-from spectrenet.capture import CapturedFrame
+from spectrenet.capture import CapturedFrame, describe
 from spectrenet.devices import CiscoDevice
+from spectrenet.duties import Duties
 from spectrenet.errors import SpectreError
 from spectrenet.faults import Faults
 from spectrenet.link import Link
@@ -28,7 +29,7 @@ PACKAGE = Path(spectrenet.__file__).parent
 
 GROUPS = [
     ("The network", "Everything starts with a `Network`. Devices are added to it, cabled together, and run on its clock.",
-     ["Network", "Faults", "Link"]),
+     ["Network", "Names", "Faults", "Link"]),
     ("Shared by every device", "Ping, DNS, addresses and services work the same way on anything that has an IP stack.",
      ["Device", "CiscoDevice"]),
     ("Computers", "", ["PC", "Laptop", "Smartphone"]),
@@ -98,7 +99,7 @@ NOTES = {
 INSIDE = {"attached", "neighbor_heard", "address_bound", "addresses_changed", "routes_changed", "relay_dhcp", "port_shut",
           "sending", "urgent", "cable_power", "station_ready", "station_gone", "radio_changed", "bridge_frame", "missing",
           "apply", "native_vlan", "like", "push", "to_members", "update_dhcp", "level", "busy_until", "recent_ping_ids",
-          "far_end_ready", "impair", "transmit", "deliver", "lan"}
+          "snmp_agent", "describe", "far_end_ready", "impair", "transmit", "deliver", "lan"}
 SAME = {"terminal", "status", "power_on", "set_ip", "free_port", "power_off"}  # described once, on Device
 
 
@@ -162,7 +163,7 @@ def _class(name: str, thing: type, known: set[str]) -> list[str]:
     parent = next((c.__name__ for c in thing.__mro__[1:] if c.__name__ in known), "")
     if parent:
         out += [f"Also does everything a [{parent}](#{parent.lower()}) does.", ""]
-    for key, value in vars(thing).items():
+    for key, value in ({**vars(Duties), **vars(thing)} if name == "Device" else vars(thing)).items():
         plain = value.__func__ if isinstance(value, (staticmethod, classmethod)) else value
         if key.startswith("_") or key in INSIDE or key in SAME and name not in ("Device", "Faults"):
             continue
@@ -198,14 +199,20 @@ def api() -> str:
             out += [f"## {title}", "", text, ""]
             for name in members:
                 out += _class(name, names[name], known)
+    out += ["## Reading a frame", "", "`from spectrenet.capture import describe`", "", "### describe", "", "```signature",
+            signature("describe", describe), "```", "", prose(describe.__doc__ or ""), ""]
+    out += ["## What you can rely on", "", "Names on this page, on [Events](https://ethicsyber.github.io/spectre-net/events.html) and "
+            "on [Errors](https://ethicsyber.github.io/spectre-net/errors.html) are for you to use. Everything else you find in the code "
+            "belongs to the engine and may change in any version. A name that has to change keeps working for a while and gives a "
+            "`DeprecationWarning`. The [changelog](https://github.com/EthicSyber/spectre-net/blob/main/CHANGELOG.md) lists them.", ""]
     return "\n".join(out)
 
 
 # --- events ----------------------------------------------------------------------------------------
 FAMILIES = [
-    ("Frames and packets", ("frame", "packet", "icmp")), ("Cables, ports and power", ("link", "device", "fault", "power", "port", "oven")),
+    ("Frames and packets", ("frame", "packet", "icmp")), ("Cables, ports and power", ("link", "device", "fault", "power", "port", "microwave")),
     ("Switching", ("mac", "stp", "channel", "security", "snooping", "guard", "storm", "cdp", "neighbor")),
-    ("Addresses and names", ("arp", "dhcp", "dns", "ipv6", "neighbour", "router")),
+    ("Addresses and names", ("arp", "ndp", "dhcp", "dns", "ipv6", "router")),
     ("Routing", ("ospf", "bgp", "gateway", "tunnel")), ("Filtering and address translation", ("acl", "filter", "nat", "firewall", "connection")),
     ("Connections and services", ("tcp", "http", "tftp", "radius", "printer", "camera")),
     ("Phones", ("phone", "voice")), ("Wireless", ("wifi", "capwap")),
@@ -221,11 +228,13 @@ MEANING = {
     "fault.plugged": "A cable was put back.", "fault.changed": "A cable's loss, delay or damage was changed.",
     "power.granted": "A port gave a device its power.", "power.denied": "The power budget was not enough, or the port refused.",
     "power.removed": "A port stopped giving power.", "port.recovering": "A port that was shut for a fault is tried again.",
-    "oven": "A microwave oven started or stopped.", "mac.learned": "A switch learnt where a device is.",
+    "microwave.power": "A microwave oven started or stopped.", "mac.learned": "A switch learnt where a device is.",
     "stp.state": "Spanning tree changed what a port may do.", "stp.root": "A switch now believes in another root bridge.",
     "stp.topology_change": "Spanning tree told the switches to forget old addresses.",
     "stp.bpduguard": "A switch appeared on a port meant for PCs, and the port was shut.",
     "stp.dispute": "A neighbour's spanning tree messages contradict our own.", "stp.native_mismatch": "The two ends disagree about the native VLAN.",
+    "channel.joined": "A cable became part of a bundle.", "channel.left": "A cable left its bundle.",
+    "channel.suspended": "A cable may not join its bundle, for the `reason` given.",
     "channel.misconfig": "A bundle was shut because the other end is not one.", "security.violation": "Port security met a stranger.",
     "snooping.dropped": "DHCP snooping threw a message away.", "guard.rate": "Too many DHCP or ARP messages on one port, which was shut.",
     "storm.detected": "More broadcast traffic than allowed.", "cdp.native_mismatch": "CDP noticed different native VLANs.",
@@ -238,8 +247,8 @@ MEANING = {
     "dhcp.untrusted_relay": "A server ignored a request that a switch had marked.",
     "dns.query": "A DNS server was asked.", "dns.failed": "A DNS server could not answer.", "ipv6.address": "An IPv6 address is ready for use.",
     "ipv6.duplicate": "An IPv6 address was already taken.", "ipv6.conflict": "Somebody else claims our IPv6 address.",
-    "neighbour.learned": "The IPv6 counterpart of `arp.learned`.", "neighbour.failed": "An IPv6 neighbour did not answer.",
-    "neighbour.lost": "A known IPv6 neighbour stopped answering.", "router.found": "An IPv6 router introduced itself.",
+    "ndp.learned": "The IPv6 counterpart of `arp.learned`.", "ndp.failed": "An IPv6 neighbour did not answer.",
+    "ndp.lost": "A known IPv6 neighbour stopped answering.", "router.found": "An IPv6 router introduced itself.",
     "router.lost": "An IPv6 router withdrew.", "ospf.neighbor": "An OSPF neighbour changed state.",
     "ospf.elected": "A shared network chose its designated routers.", "ospf.routes": "OSPF worked its routes out again.",
     "ospf.mismatch": "A neighbour's OSPF settings do not fit ours.", "ospf.duplicate_id": "Two routers use the same OSPF id.",
@@ -249,7 +258,7 @@ MEANING = {
     "acl.denied": "An access list refused a packet.", "acl.logged": "A rule with `log` matched.", "nat.created": "A new address translation.",
     "firewall.denied": "A firewall or home router refused something.", "firewall.log": "A line in the firewall's log.",
     "filter.logged": "A term of a Junos firewall filter with `log` or `syslog` matched.",
-    "firewall.logged": "A RouterOS rule with `log=yes`, or a Junos policy with `log`, matched.",
+    "firewall.rule": "A RouterOS rule with `log=yes`, or a Junos policy with `log`, matched.",
     "connection.opened": "A firewall or home router started following a connection.", "connection.closed": "It stopped following one.",
     "tcp.state": "A TCP connection moved to another state.", "tcp.retransmit": "TCP sent something again.",
     "http.request": "A web server was asked for a page.", "tftp.request": "A TFTP server was asked for a file.",
@@ -299,6 +308,8 @@ def _emits() -> dict[str, set[str]]:
                 found.setdefault(name, set()).update(fields)
     for name in ("fault.unplugged", "fault.plugged", "fault.changed"):
         found.setdefault(name, {"link"})
+    for name in ("channel.joined", "channel.left", "channel.suspended"):
+        found.setdefault(name, {"interface", "channel", "reason"})
     found.setdefault("packet.dropped", set()).add("reason")
     return found
 

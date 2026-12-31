@@ -24,7 +24,7 @@ class Smartphone(PC):
 
     def __init__(self, name: str, ssid: str | None = None, password: str = "", *, user: str = "",
                  ip: str | None = None) -> None:
-        super().__init__(name, ip, interfaces=0, wifi=True)
+        super().__init__(name, ip, ports=0, wifi=True)
         if ssid:
             self.join(ssid, password, user=user)
 
@@ -76,7 +76,7 @@ class Microwave(PlainDevice):
         air = self.network.air
         if self not in air.noises:
             air.noises.append(self)
-        self.emit("oven", on=True)
+        self.emit("microwave.power", on=True)
 
     def stop(self) -> None:
         if self._timer:
@@ -84,7 +84,7 @@ class Microwave(PlainDevice):
             self._timer = None
         if self.network and self in self.network.air.noises:
             self.network.air.noises.remove(self)
-            self.emit("oven", on=False)
+            self.emit("microwave.power", on=False)
         self._until = 0
 
     def power_off(self) -> None:

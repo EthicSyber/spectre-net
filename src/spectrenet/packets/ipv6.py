@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from ipaddress import IPv6Address, IPv6Network
 
 from ..addresses import Mac
@@ -50,6 +51,7 @@ class IPv6:
                 + self.src.packed + self.dst.packed + body)
 
     @classmethod
+    @lru_cache(256)
     def decode(cls, data: bytes, *, quoted: bool = False) -> "IPv6":
         """``quoted`` allows the shortened packets found inside ICMP errors."""
         need("IPv6", data, 40)

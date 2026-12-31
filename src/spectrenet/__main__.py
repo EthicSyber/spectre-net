@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import sys
 
@@ -14,6 +15,7 @@ from .internet import Internet
 from .mobile import CellTower, MobileModem
 from .devices import PC
 from .labs import LABS
+from .names import Names
 from .network import Network
 from .phones import Phone
 from .storage import Storage
@@ -24,7 +26,7 @@ HELP = """Lab commands:
   links                   list the cables and any faults
   use NAME                open a device's terminal ("exit" comes back here)
   look NAME               see a hub's lights, a printer's panel and so on
-  call A B [SECONDS]      phone somebody by name or number, such as "call phone1 1002";
+  call A B [SECONDS]      ring somebody by name or number, such as "call phone1 1002";
                           "dial A B" leaves the call open until "hangup A"
   forward ROUTER PORT NAME [PORT]
                           let the internet reach a PC behind a home router, such as
@@ -44,7 +46,7 @@ HELP = """Lab commands:
   disconnect A B          take a cable away for good
   loss A B RATE           lose this share of frames, such as 0.2
   delay A B SECONDS       slow a cable down
-  power NAME on|off       switch a device on or off
+  power NAME on|off       turn a device on or off
   cut CITY CITY           break a cable of the internet, such as "cut London Paris";
                           "mend CITY CITY" repairs it, and "congest CITY CITY 0.1" fills it up
                           so that a tenth of the packets is lost
@@ -69,6 +71,23 @@ def split_words(line: str) -> list[str]:
     return list(words)
 
 
+def help_text(names: Names) -> str:
+    """The list of commands, with the names they have in this world."""
+    if not names:
+        return HELP
+    commands, out = names.commands, []
+    for row in HELP.splitlines():
+        written = re.match(r"  (?=\S)(.+?)(?:\s{2,}|$)", row)
+        if not written:
+            out.append(row[:26] + names.text(row[26:]) if row.startswith("   ") else names.text(row))
+            continue
+        usage = " / ".join(" ".join([commands.get(word, word), *rest]) for word, *rest in
+                           (part.split(" ") for part in written[1].split(" / ")))
+        rest = names.text(row[written.end():])
+        out.append(f"  {usage:<23} {rest}" if rest else f"  {usage}")
+    return "\n".join(out)
+
+
 class Shell:
     def __init__(self, net: Network) -> None:
         self.net = net
@@ -76,6 +95,7 @@ class Shell:
         self.current: Terminal | None = None
         self.capture: tuple | None = None
         self.done = False
+        self._ready = False  # whether the answer already has the names of this world
 
     @property
     def prompt(self) -> str:
@@ -87,6 +107,16 @@ class Shell:
             if self.current.closed:
                 self.current.closed, self.current = False, None
             return out
+        names = self.net.names
+        out = self._answer(names.typed(line))
+        if not names or self._ready:
+            return out
+        if HELP in out:
+            return help_text(names) + names.text(out.partition(HELP)[2])
+        return names.text(out)
+
+    def _answer(self, line: str) -> str:
+        self._ready = False
         try:
             words = split_words(line)
         except ValueError:
@@ -108,7 +138,10 @@ class Shell:
             self.done = True
             return ""
         if word == "devices":
-            return "\n".join(f"{d.name:<10}{d.kind:<14}{'on' if d.powered else 'off':<5}"
+            self._ready = True
+            kinds = {d.name: net.names.of(d) for d in net.devices.values()}
+            width = max([14, *(len(kind) + 2 for kind in kinds.values())])
+            return "\n".join(f"{d.name:<10}{kinds[d.name]:<{width}}{'on' if d.powered else 'off':<5}"
                              + ", ".join(f"{i.short} {i.address}" for i in d.stack.interfaces)
                              for d in net.devices.values())
         if word == "links":
@@ -321,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         print(exc.message, file=sys.stderr)
         return 1
     shell = Shell(net)
-    print(f'{net!r}\nType "help" for the lab commands, or "use pc1" to sit down at a PC.')
+    print(f"{net!r}\n" + net.names.text('Type "help" for the lab commands, or "use pc1" to sit down at a PC.'))
     while not shell.done:
         try:
             line = input(shell.prompt)

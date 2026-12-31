@@ -212,6 +212,7 @@ class Bridge:
         if came_in is not None and (frame.dst == self.device.base_mac or svi and frame.dst in svi.virtual):
             return
         known = None if frame.dst.is_group else self.lookup(vlan, frame.dst)
+        ways: dict[bool, Ethernet] = {}  # with and without a tag, made once for all ports
         for port in [known] if known else self.ports:
             if port is came_in or not port.is_up or not port.carries(vlan) \
                     or not self.stp.forwarding(port, vlan):
@@ -219,7 +220,9 @@ class Bridge:
             if allowed and not allowed(port) or came_in is not None and came_in.protected and port.protected:
                 continue
             tagged = vlan != (port.native_vlan if port.mode == "trunk" else port.access_vlan)
-            port.send_frame(replace(frame, vlan=vlan if tagged else None))
+            if tagged not in ways:
+                ways[tagged] = replace(frame, vlan=vlan if tagged else None)
+            port.send_frame(ways[tagged])
 
     def _drop(self, port: Port, reason: str) -> None:
         self.device.emit("frame.dropped", interface=port.name, reason=reason, raw=b"")

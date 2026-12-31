@@ -13,6 +13,7 @@ from .interfaces import Interface, Port, check_vlan
 from .packets import Ethernet
 from .packets.capwap import (CONTROL_PORT, DATA_PORT, DISCOVERED, DISCOVERY, ECHO, ECHOED, EVENT, EVENT_OK, JOIN,
                              JOINED, UPDATE, UPDATED, Capwap, carry, unload)
+from .renamed import settings
 from .services.capwap import Courier
 from .services.radius import LoginServer, RadiusClient, Verdict, enter
 from .wifi import XID, Cells, RadioPort, Ssid, Station
@@ -90,8 +91,9 @@ class AccessPoint(CiscoDevice):
     power_class, watts = 4, 15.4
     queue_while_arping = True
 
+    @settings(address="ip")
     def __init__(self, name: str, ports: "list[str] | None" = None, *, managed: bool = False,
-                 controller: str | None = None, adapter: bool = True, address: str | None = "dhcp") -> None:
+                 controller: str | None = None, adapter: bool = True, ip: str | None = "dhcp") -> None:
         super().__init__(name)
         self.managed, self.controller = managed or bool(controller), to_ip(controller) if controller else None
         self.wired: Port = self.add_port((ports or ["GigabitEthernet0"])[0])
@@ -106,8 +108,8 @@ class AccessPoint(CiscoDevice):
         self.aaa: dict[str, list[str]] = {}
         self.tunnel = Tunnel(self) if self.managed else None
         self.adapter = self.powered = adapter
-        if address:
-            self.set_ip("BVI1", address)
+        if ip:
+            self.set_ip("BVI1", ip)
 
     @property
     def options(self) -> dict[str, Any]:

@@ -1,0 +1,439 @@
+AccessPoint.login_server: login_server(address: str, secret: str, name: str | None = None)
+AccessPoint.radio: radio(band: float) -> RadioPort
+AccessPoint.remove_ssid: remove_ssid(name: str)
+AccessPoint.ssid: ssid( name: str, password: str = '', *, security: str | None = None, vlan: int | None = None, bands: Iterable[float] = (2.4, 5), hidden: bool = False, limit: int = 255, )
+AccessPoint: AccessPoint( name: str, ports: list[str] | None = None, *, managed: bool = False, controller: str | None = None, adapter: bool = True, ip: str | None = 'dhcp', )
+Camera: Camera( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, bitrate: int = 500000, adapter: bool = True, )
+Capture.save: save(path: str | Path) -> Path
+Capture.stop: stop() -> Capture
+Capture.to_pcap: to_pcap() -> bytes
+Capture: Capture( network: Network, device: str | None = None, interface: str | None = None, only: Callable[[CapturedFrame], bool] | str | None = None, )
+CapturedFrame.protocol: protocol: str
+CellTower: CellTower(name: str, kind: str = '4g')
+CiscoDevice.configuration: configuration: str
+CiscoDevice.configure: configure(commands: str, saved: bool = False)
+CiscoDevice.create_interface: create_interface(name: str) -> Interface
+CiscoDevice.running_config: running_config: str
+CiscoDevice.shown_name: shown_name(name: str, unit: bool = True) -> str
+Device.add_ip6: add_ip6(interface: str, address: str = 'auto')
+Device.add_route: add_route(network: str, via: str, distance: int = 1)
+Device.attach_disk: attach_disk(server: str | IP, target: str, *, later: bool = False) -> str
+Device.enable_snmp: enable_snmp(community: str = 'public', rights: str = 'ro') -> Agent
+Device.engine_name: engine_name(name: str) -> str
+Device.find_disks: find_disks(server: str | IP) -> list[str]
+Device.find_shares: find_shares(server: str | IP) -> dict[str, list[str]]
+Device.format_disk: format_disk(name: str)
+Device.free_port: free_port() -> Port
+Device.gateway6: gateway6: IPv6Address | None
+Device.gateway: gateway: IPv4Address | None
+Device.http_get: http_get(url: str, **options: Any) -> tuple[int, str]
+Device.http_request: http_request( url: str, method: str = 'GET', body: bytes | str = b'', *, headers: dict[str, str] | None = None, proxy: str | None = None, ) -> HttpMessage
+Device.interface: interface(name: str) -> Interface
+Device.ip6: ip6(interface: str | None = None) -> list[IPv6Address]
+Device.list_files: list_files(path: str = '/') -> list[Entry]
+Device.log_to: log_to(*servers: str)
+Device.make_folder: make_folder(path: str)
+Device.mount: mount(source: str, spot: str, *, keep: bool = True, later: bool = False)
+Device.ping: ping( target: str | IP, count: int = 4, *, version: int | None = None, **options: Any, ) -> PingResult
+Device.ports: ports: list[Port]
+Device.power_off: power_off()
+Device.power_on: power_on()
+Device.query: query(name: str, type: str = 'A', server: str | None = None) -> tuple[DnsRecord, ...]
+Device.read_bytes: read_bytes(path: str) -> bytes
+Device.read_file: read_file(path: str) -> str
+Device.remove_file: remove_file(path: str)
+Device.remove_ip6: remove_ip6(interface: str, address: str | None = None)
+Device.remove_route: remove_route(network: str, via: str | None = None)
+Device.resolve: resolve(name: str | IP, version: int | None = None) -> IP
+Device.resolve_all: resolve_all(name: str, version: int | None = None) -> list[IP]
+Device.reverse: reverse(ip: str | IP) -> str
+Device.serve_dhcp: serve_dhcp( network: str | None = None, router: str | None = None, dns: str | list[str] | None = None, *, name: str = 'LAN', domain: str = '', lease: int = 86400, exclude: Iterable[tuple[str, str]] = (), tftp: str | list[str] | None = None, ) -> DhcpServer
+Device.serve_dns: serve_dns( records: dict[str, str] | None = None, forwarder: str | None = None, ) -> DnsServer
+Device.serve_http: serve_http( pages: dict[str, Any] | None = None, port: int = 80, **options: Any, ) -> HttpServer
+Device.serve_logs: serve_logs() -> LogServer
+Device.serve_radius: serve_radius(users: dict[str, str] | None = None, secret: str = '') -> RadiusServer
+Device.serve_time: serve_time(stratum: int | None = None)
+Device.serve_voice: serve_voice(numbers: dict[str, Any] | None = None) -> CallServer
+Device.set_dns: set_dns(*servers: str)
+Device.set_gateway: set_gateway(gateway: str | None)
+Device.set_ip: set_ip(interface: str, address: str | None)
+Device.set_proxy: set_proxy(server: str | None, skip: list[str] | tuple[str, ...] = ())
+Device.snmp_get: snmp_get(target: str | IP, *names: str, community: str = 'public') -> list[Any]
+Device.snmp_set: snmp_set(target: str | IP, name: str, value: int | str, community: str = 'private')
+Device.snmp_walk: snmp_walk(target: str | IP, *names: str, community: str = 'public') -> dict[str, str]
+Device.start_http_get: start_http_get( url: str, on_done: Callable[[tuple[int, str] | None, SpectreError | None], Any], **options: Any, )
+Device.start_ping: start_ping( target: str | IP, on_done: Callable[[PingResult | None, SpectreError | None], Any], count: int = 4, *, version: int | None = None, **options: Any, )
+Device.start_traceroute: start_traceroute( target: str | IP, on_done: Callable[[TraceResult | None, SpectreError | None], Any], *, version: int | None = None, **options: Any, )
+Device.status: status() -> str
+Device.sync_time: sync_time(*servers: str)
+Device.tcp_connect: tcp_connect(target: str | IP, port: int, timeout: float = 130.0) -> TcpConnection
+Device.terminal: terminal() -> Terminal
+Device.traceroute: traceroute( target: str | IP, *, version: int | None = None, **options: Any, ) -> TraceResult
+Device.umount: umount(spot: str)
+Device.write_file: write_file(path: str, data: bytes | str)
+Device: Device(name: str)
+Event: Event(name: str, time: float, device: str, data: dict[str, Any] = ...)
+Faults.clear: clear()
+Faults.corrupt: corrupt(a: str, b: str, rate: float) -> Link
+Faults.delay: delay(a: str, b: str, seconds: float, jitter: float = 0.0) -> Link
+Faults.duplicate: duplicate(a: str, b: str, rate: float) -> Link
+Faults.duplicate_ip: duplicate_ip(victim: str, impostor: str, interface: str = 'eth0')
+Faults.loss: loss(a: str, b: str, rate: float) -> Link
+Faults.plug: plug(a: str, b: str) -> Link
+Faults.power_off: power_off(device: str) -> Device
+Faults.power_on: power_on(device: str) -> Device
+Faults.unplug: unplug(a: str, b: str) -> Link
+Firewall.access_list: access_list(name: str) -> AccessList
+Firewall.running_config: running_config: str
+Firewall.zone: zone(interface: str, name: str, address: str | None = None, level: int | None = None)
+Firewall.zones: zones: dict[str, Interface]
+Firewall: Firewall(name: str, ports: int | list[str] | dict[str, str | None] = 4)
+HeadEnd.plan: plan(line: str, down: float, up: float, metres: float | None = None)
+HeadEnd.rates: rates(port: Port) -> tuple[float, float]
+HeadEnd: HeadEnd( name: str, kind: str = 'cable', lines: int | list[str] = 4, plans: dict[str, list[float]] | None = None, )
+HomeRouter.expose: expose(address: str | None)
+HomeRouter.forward: forward(port: int, to: str, to_port: int | None = None, protocol: str = 'tcp')
+HomeRouter.login: login(user: str | None, password: str = '')
+HomeRouter.remove_forward: remove_forward(port: int, protocol: str = 'tcp')
+HomeRouter.set_lan: set_lan(address: str)
+HomeRouter.set_wifi: set_wifi(name: str | None, password: str = '', security: str | None = None)
+HomeRouter: HomeRouter( name: str, lan: str = '192.168.1.1/24', wan: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, ports: int | list[str] = 4, answer_ping: bool = False, dmz_host: str | None = None, forwards: Iterable[tuple[str, int, str, int]] = (), wifi: str | None = None, password: str = '', security: str | None = None, user: str | None = None, line_password: str = '', )
+Hub: Hub(name: str, ports: int | list[str] = 8, *, speed: int = 10)
+Internet.address_of: address_of(where: str, version: int = 4) -> IP
+Internet.away: away(ip: IP, iface: Interface) -> float
+Internet.carry: carry(packet: Any, came_in: Interface, stack: Any, on: Any, expired: Any)
+Internet.city_of: city_of(ip: IP) -> str | None
+Internet.congest: congest(a: str, b: str, loss: float = 0.05, delay: float = 0.05) -> Cable
+Internet.cut: cut(a: str, b: str) -> Cable
+Internet.delay: delay(a: str, b: str) -> float
+Internet.mend: mend(a: str, b: str) -> Cable
+Internet.serve_names: serve_names(records: dict[str, str] | None = None) -> DnsServer
+Internet.site: site(where: str, address: str | None = None, *, port: str | None = None) -> Port
+Internet.way: way(a: str, b: str) -> list[str]
+Internet: Internet( name: str, ports: int | list[str] = 0, *, places: dict[str, str] | None = None, cut: Iterable[str] = (), busy: dict[str, list[float]] | None = None, )
+Laptop: Laptop( name: str, ssid: str | None = None, password: str = '', *, user: str = '', os: str = 'linux', ip: str | None = None, ipv6: bool | None = None, )
+Layer3Switch.routed: routed(port: str, address: str | None = None)
+Layer3Switch: Layer3Switch( name: str, ports: int | list[str] = 8, *, poe: float | None = None, os: str = 'ios', )
+Link.other: other(port: Port) -> Port
+Link.plug: plug()
+Link.settings: settings: dict[str, float]
+Link.unplug: unplug()
+LoadBalancer.active: active: bool
+LoadBalancer.pool: pool( name: str, servers: Iterable[str | Server] = (), *, mode: str = 'http', balance: str = 'roundrobin', check: str = '', every: float = 2.0, rise: int = 2, fall: int = 3, cookie: str = '', ) -> Backend
+LoadBalancer.share_address: share_address( ip: str, *, priority: int = 100, group: int = 1, interface: str = 'eth0', ) -> Vrrp
+LoadBalancer.virtual: virtual( name: str, pool: str, port: int = 80, ip: str | None = None, *, paths: dict[str, str] | None = None, hosts: dict[str, str] | None = None, forwarded: bool = True, ) -> Frontend
+LoadBalancer: LoadBalancer( name: str, ip: str | None = None, gateway: str | None = None, dns: str | list[str] | None = None, **options: Any, )
+MediaConverter: MediaConverter( name: str, ports: list[str] | None = None, *, link_fault_pass_through: bool = True, )
+Microwave.running: running: bool
+Microwave.start: start(seconds: float = 120.0)
+Microwave.stop: stop()
+Microwave: Microwave(name: str, ports: list[str] | None = None)
+MobileModem.carry: carry(frame: Ethernet, down: bool)
+MobileModem.hears: hears(tower: CellTower) -> float
+MobileModem.rates: rates() -> tuple[float, float]
+MobileModem: MobileModem(name: str, kind: str = '4g')
+Modem.restart: restart()
+Modem: Modem(name: str, kind: str = 'cable')
+Monitor.unwatch: unwatch(name: str)
+Monitor.watch: watch( target: str, kind: str = 'ping', *, name: str = '', every: float = 30.0, community: str = 'public', ) -> Watch
+Monitor: Monitor( name: str, ip: str | None = None, gateway: str | None = None, dns: str | list[str] | None = None, **options: Any, )
+Names.commands: commands: dict[str, str]
+Names.devices: devices: dict[str, str]
+Names.kind: kind(name: str) -> str
+Names.of: of(thing: Any) -> str
+Names.printed: printed(text: str) -> str
+Names.rename: rename( devices: Mapping[Any, str | None] | None = None, commands: Mapping[str, str | None] | None = None, words: Mapping[str, str | None] | None = None, )
+Names.text: text(text: str) -> str
+Names.to_dict: to_dict() -> dict[str, dict[str, str]]
+Names.typed: typed(line: str) -> str
+Names.words: words: dict[str, str]
+Names: Names( devices: Mapping[Any, str] | None = None, commands: Mapping[str, str] | None = None, words: Mapping[str, str] | None = None, )
+Network.add: add(device: Device, *, mac: Mac | str | None = None) -> Device
+Network.capture: capture(where: Device | Port | str | None = None, only: Any = None) -> Capture
+Network.capture_air: capture_air( channel: int | None = None, at: Device | str | None = None, only: Any = None, ) -> AirCapture
+Network.connect: connect(a: Device | Port | str, b: Device | Port | str, **settings: float) -> Link
+Network.converge: converge(seconds: float = 60.0)
+Network.create: create(kind: str, name: str, *args: Any, **options: Any) -> Device
+Network.disconnect: disconnect(link: Link)
+Network.link: link(a: Device | Port | str, b: Device | Port | str) -> Link
+Network.load: load(path: str | Path) -> Network
+Network.now: now: float
+Network.on: on(pattern: str, handler: Callable[[Event], None]) -> Callable[[], None]
+Network.place: place(device: Device | str, x: float, y: float)
+Network.remove: remove(device: Device | str)
+Network.run: run(seconds: float | None = None, **options: Any)
+Network.save: save(path: str | Path) -> Path
+Network.step: step() -> bool
+Network.to_dict: to_dict() -> dict[str, Any]
+Network.walk: walk(device: Device | str, x: float, y: float, speed: float = 1.4) -> float
+Network.wall: wall(x1: float, y1: float, x2: float, y2: float, material: str = 'brick') -> Wall
+Network: Network(seed: int = 0, event_limit: int = 200000, *, names: Names | None = None)
+PC.add_wifi: add_wifi(name: str = 'wlan0') -> WlanPort
+PC.join: join( ssid: str, password: str = '', *, user: str = '', band: float | None = None, hidden: bool = False, )
+PC.leave: leave()
+PC.print_to: print_to(printer: str, text: str, name: str = 'document')
+PC.scan: scan() -> list[Heard]
+PC.watch_camera: watch_camera(camera: str, seconds: float = 5.0) -> StreamResult
+PC.wifi: wifi: WlanPort | None
+PC: PC( name: str, ip: str | None = None, gateway: str | None = None, dns: str | list[str] | None = None, *, os: str = 'linux', ports: int = 1, ip6: str | None = None, gateway6: str | None = None, ipv6: bool | None = None, wifi: bool = False, )
+Phone.answer: answer()
+Phone.call: call(number: str | Phone, seconds: float = 10.0, *, ring_for: float = 30.0) -> Call
+Phone.dial: dial(number: str | Phone)
+Phone.hang_up: hang_up()
+Phone.state: state: str
+Phone.voice_vlan: voice_vlan: int | None
+Phone: Phone( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, number: str = '', server: str | None = None, adapter: bool = False, answer_after: float | None = 2.0, )
+PingReply.ok: ok: bool
+PingResult.loss: loss: float
+PingResult.received: received: int
+PingResult.rtts: rtts: list[float]
+PingResult.sent: sent: int
+PowerInjector: PowerInjector(name: str, ports: list[str] | None = None)
+Printer.jobs: jobs: list
+Printer.refill: refill(paper: int = 100, toner: int = 1000)
+Printer: Printer( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, paper: int = 100, toner: int = 1000, )
+ProxyServer.block: block(*domains: str)
+ProxyServer: ProxyServer( name: str, ip: str | None = None, gateway: str | None = None, dns: str | list[str] | None = None, *, allow: str | Iterable[str] = (), **options: Any, )
+Router.dial: dial(port: str, user: str, password: str, *, number: int = 1) -> Dialer
+Router.serve_pppoe: serve_pppoe( port: str, users: dict[str, str], first: str, last: str, *, address: str, dns: str | list[str] = (), auth: str = 'chap', ) -> VirtualTemplate
+Router.vpn: vpn(name: str, *, peer: str, key: str, address: str, source: str) -> Tunnel
+Router: Router( name: str, ports: int | list[str] | dict[str, str | None] = 2, *, os: str = 'ios', )
+Smartphone: Smartphone( name: str, ssid: str | None = None, password: str = '', *, user: str = '', ip: str | None = None, )
+Storage.capacity: capacity: int
+Storage.disk: disk( name: str, size: int = 10, clients: str | Iterable[str] = (), *, formatted: bool = False, ) -> str
+Storage.fail: fail(number: int)
+Storage.rebuild_time: rebuild_time: float
+Storage.remove: remove(name: str)
+Storage.replace: replace(number: int)
+Storage.share: share( name: str, clients: str | Iterable[str] = (), *, read_only: bool = False, files: dict[str, str | bytes] | None = None, ) -> Share
+Storage.used: used: int
+Storage: Storage( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, drives: int = 4, size: int = 1000, raid: int = 5, spares: int = 0, media: str = 'ssd', )
+Switch.access: access(port: str, vlan: int, *, portfast: bool | None = None)
+Switch.channel: channel(ports: Iterable[str], number: int = 1, mode: str = 'active') -> PortChannel
+Switch.port_security: port_security( port: str, maximum: int = 1, violation: str = 'shutdown', *, sticky: bool = False, allow: Iterable[Mac | str] = (), ) -> PortSecurity
+Switch.portfast: portfast(port: str, on: bool = True, *, trunk: bool = False)
+Switch.power_inline: power_inline(port: str, mode: str = 'auto', maximum: float = 30.0)
+Switch.spanning_tree: spanning_tree(mode: str)
+Switch.trunk: trunk(port: str, allowed: Iterable[int] | None = None, native: int = 1)
+Switch.voice: voice(port: str, vlan: int | None)
+Switch: Switch( name: str, ports: int | list[str] = 8, *, poe: float | None = None, os: str = 'ios', )
+Terminal.execute: execute(line: str) -> str
+Terminal.prompt: prompt: str
+Terminal.run: run(script: str) -> str
+TraceResult.path: path: list[IP | None]
+UnmanagedSwitch: UnmanagedSwitch(name: str, ports: int | list[str] = 5, *, poe: float | None = None)
+VpnGateway.client: client( computer: PC, *, routes: list[str] | None = None, endpoint: str | None = None, dns: str | list[str] | None = None, keepalive: int = 25, ) -> IP
+VpnGateway: VpnGateway( name: str, ip: str | None = None, gateway: str | None = None, dns: str | list[str] | None = None, *, vpn: str | None = '10.8.0.1/24', port: int = 51820, share_internet: bool = True, os: str = 'linux', ports: int = 1, )
+WirelessController.clients: clients: list[Client]
+WirelessController.dismiss: dismiss(mac: Mac)
+WirelessController.login_server: login_server(address: str, secret: str, name: str | None = None)
+WirelessController.set_radio: set_radio( ap: str, band: float, *, channel: int | None = None, width: int | None = None, power: float = 17.0, )
+WirelessController.wlan: wlan( name: str, password: str = '', *, security: str | None = None, vlan: int = 1, id: int | None = None, bands: tuple[float, ...] = (2.4, 5), hidden: bool = False, isolated: bool = False, tag: str = 'default-policy-tag', ) -> Wlan
+WirelessController: WirelessController(name: str, ports: int | list[str] = 2, **options: Any)
+describe: describe(raw: bytes) -> tuple[str, str]
+error AddressError: config.address
+error AddressOverlapError: config.address.overlap
+error AmbiguousCommandError: terminal.ambiguous
+error ChecksumError: packet.decode.checksum
+error ConfigurationError: config
+error DeviceError: config.device
+error DeviceNotAttachedError: config.device.unattached
+error DhcpError: service.dhcp
+error DhcpTimeoutError: service.dhcp.timeout
+error DnsError: service.dns
+error DnsNotConfiguredError: service.dns.unconfigured
+error DnsServerError: service.dns.server
+error DnsTimeoutError: service.dns.timeout
+error DuplicateDeviceError: config.device.duplicate
+error EventLimitError: sim.limit
+error FileError: service.file
+error IncompleteCommandError: terminal.incomplete
+error InterfaceDownError: net.interface_down
+error InterfaceError: config.interface
+error InterfaceInUseError: config.interface.in_use
+error InvalidIPError: config.address.ip
+error InvalidInputError: terminal.invalid
+error InvalidMacError: config.address.mac
+error LinkError: config.link
+error MalformedPacketError: packet.decode.malformed
+error MessageTooLongError: net.too_long
+error NameNotFoundError: service.dns.not_found
+error NetworkError: net
+error NetworkNotHeardError: service.wifi.not_heard
+error NoFileError: service.file.missing
+error NoFreeInterfaceError: config.interface.none_free
+error NoRouteError: net.no_route
+error NoSourceAddressError: net.no_source
+error PacketDecodeError: packet.decode
+error PacketEncodeError: packet.encode
+error PacketError: packet
+error PortInUseError: net.port_in_use
+error ProxyError: service.proxy
+error ReentrantRunError: sim.reentrant
+error RouteError: config.route
+error SchedulingError: sim.schedule
+error ServiceError: service
+error SignInError: service.wifi.sign_in
+error SimulationError: sim
+error SnmpError: service.snmp
+error SpectreError: spectrenet
+error StorageError: service.file.io
+error TcpRefusedError: tcp.refused
+error TcpResetError: tcp.reset
+error TcpStateError: tcp.state
+error TcpTimeoutError: tcp.timeout
+error TcpUnreachableError: tcp.unreachable
+error TerminalError: terminal
+error TransportError: tcp
+error TruncatedPacketError: packet.decode.truncated
+error UnknownCommandError: terminal.unknown
+error UnknownDeviceError: config.device.unknown
+error UnknownInterfaceError: config.interface.unknown
+error VlanError: config.vlan
+error VoiceError: service.voice
+error WirelessError: service.wifi
+event acl.denied: access_list interface
+event acl.logged: access_list extended permitted
+event arp.conflict: interface ip mac
+event arp.failed: interface ip
+event arp.learned: interface ip mac
+event arp.refused: by_list interface ip mac request target_ip target_mac vlan
+event balancer.server: backend left reason server state
+event bgp.neighbor: neighbor reason up
+event bgp.notification: code neighbor sent subcode text
+event bgp.state: neighbor new old
+event camera.playing: client
+event camera.stopped: client packets
+event capwap.joined: controller ip
+event capwap.lost: reason
+event capwap.member: ap ip reason state
+event cdp.native_mismatch: interface local neighbor remote remote_port
+event channel.joined: channel interface reason
+event channel.left: channel interface reason
+event channel.misconfig: interface
+event channel.suspended: channel interface reason
+event connection.closed: bytes client client_out in_interface number out_interface proto reason seconds server server_out
+event connection.opened: client client_out in_interface number out_interface proto server server_out
+event device.power: on
+event dhcp.bound: interface ip server
+event dhcp.exhausted: mac pool
+event dhcp.expired: interface
+event dhcp.failed: interface
+event dhcp.leased: ip mac pool
+event dhcp.refused: interface
+event dhcp.relayed: dst interface kind mac
+event dhcp.released: ip mac
+event dhcp.untrusted_relay: kind mac
+event dns.failed: client reason
+event dns.query: answers client query type
+event fault.changed: link
+event fault.plugged: link
+event fault.unplugged: link
+event filter.logged: action dst filter interface proto src term
+event firewall.denied: dst interface proto reason src zone
+event firewall.log: text
+event firewall.rule: chain dst in_interface length out_interface prefix proto src
+event frame.collision: interface raw tries
+event frame.dropped: interface raw reason
+event frame.received: interface raw
+event frame.sent: interface raw
+event gateway.mismatch: group interface ip ours protocol theirs
+event gateway.state: group interface new old protocol
+event guard.rate: count interface limit what
+event http.request: client path status
+event icmp.echo: dst seq src
+event internet.cut: cable
+event internet.mended: cable
+event ipv6.address: interface ip
+event ipv6.conflict: interface ip mac
+event ipv6.duplicate: interface ip mac
+event iscsi.refused: client target
+event link.down: admin_up interface
+event link.up: admin_up interface
+event mac.learned: interface mac vlan
+event microwave.power: on
+event mobile.connected: tower
+event mobile.lost: tower
+event mobile.moved: old tower
+event modem.offline: reason
+event modem.online: down up
+event monitor.alert: reason watch
+event monitor.recovered: watch
+event monitor.trap: source what
+event nat.created: local proto remote shown
+event ndp.failed: interface ip
+event ndp.learned: interface ip mac
+event ndp.lost: interface ip
+event neighbor.found: interface neighbor port protocol
+event neighbor.lost: interface port protocol
+event nfs.mounted: client share
+event nfs.refused: client share
+event ntp.lost: server
+event ntp.stepped: offset server
+event ntp.synchronized: server stratum
+event ospf.duplicate_id: id interface ip
+event ospf.elected: bdr dr interface state
+event ospf.mismatch: interface ip reason
+event ospf.neighbor: id interface ip new old process reason
+event ospf.routes: count
+event packet.dropped: reason
+event packet.forwarded: dst in_interface out_interface src ttl
+event phone.calling: number
+event phone.over: answered number reason
+event phone.ready: number server
+event phone.ringing: number
+event phone.talking: number
+event phone.voice_vlan: vlan
+event port.recovering: interface reason
+event power.denied: interface reason to watts
+event power.granted: interface to watts
+event power.removed: interface to
+event ppp.down: interface reason
+event ppp.refused: user
+event ppp.up: address interface provider user
+event printer.job: client document number pages
+event printer.printed: document number pages
+event printer.stopped: number reason
+event proxy.denied: client url
+event proxy.request: client result status url
+event radius.ignored: client reason
+event radius.verdict: accepted client user
+event router.found: interface ip
+event router.lost: interface ip
+event security.violation: action interface mac
+event snmp.refused: community source
+event snooping.dropped: client interface kind mac reason
+event storage.failed: drive state
+event storage.rebuilt: state
+event storm.detected: action interface traffic
+event stp.bpduguard: interface
+event stp.dispute: interface vlan
+event stp.native_mismatch: interface local remote
+event stp.root: root vlan
+event stp.state: interface role state vlan
+event stp.topology_change: vlan
+event syslog.received: facility severity source text
+event tcp.retransmit: attempt remote seq
+event tcp.state: local new old remote
+event tftp.request: client file found
+event tunnel.recursion: interface
+event voice.call: called caller
+event voice.registered: ip number
+event voice.unregistered: ip number
+event vpn.down: identity interface peer port reason
+event vpn.failed: interface peer reason
+event vpn.moved: identity interface peer port
+event vpn.refused: peer reason
+event vpn.rekeyed: interface peer
+event vpn.up: identity interface peer port
+event wifi.bad_key: interface mac ssid
+event wifi.channel: channel interface width
+event wifi.connected: bssid interface signal ssid
+event wifi.denied: interface mac reason ssid
+event wifi.disconnected: interface reason ssid
+event wifi.failed: interface reason ssid
+event wifi.joined: interface mac ssid user vlan
+event wifi.joining: bssid channel interface ssid
+event wifi.left: interface mac reason ssid
+event wifi.roamed: bssid interface old signal ssid
+event wifi.scan: found interface

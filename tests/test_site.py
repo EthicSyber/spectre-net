@@ -73,7 +73,7 @@ def test_the_builder_leaves_other_folders_alone(tmp_path: Path) -> None:
     assert (tmp_path / "mine.txt").read_text() == "keep me"
 
 
-@pytest.mark.parametrize("what", ["challenges", "tours", "python", "shift"])
+@pytest.mark.parametrize("what", ["challenges", "tours", "python", "shift", "coldwire", "stormy"])
 def test_the_lab_terminal(what: str, tmp_path: Path) -> None:
     _python(str(Path(__file__).resolve()), what, str(tmp_path), cwd=tmp_path)
 
@@ -100,37 +100,43 @@ def _play(play, steps: list) -> dict:  # type: ignore[no-untyped-def]
     return answer
 
 
+def _asker(game):  # type: ignore[no-untyped-def]
+    """Calls a game's Python half the way its page does."""
+    return lambda what, *args: json.loads(getattr(game, what)(*args))
+
+
 def _shift() -> None:
     """The game: every ghost gets through an open office, and its ward stops it without stopping anybody's work."""
     import shift  # type: ignore[import-not-found]
 
-    def ask(what: str, *args: str) -> dict:  # type: ignore[type-arg]
-        return json.loads(getattr(shift, what)(*args))
+    ask = _asker(shift)
 
-    def stuck() -> list:  # type: ignore[type-arg]
-        return [name for name in shift.JOBS if ask("job", name)["wrong"]]
+    def stuck(office: str) -> list:  # type: ignore[type-arg]
+        jobs = {job for night in shift.NIGHTS if night.office == office for job in night.jobs}
+        return [name for name in shift.JOBS if name in jobs and ask("job", name)["wrong"]]
 
     assert set(shift.CLUES) == set(shift.HAUNTINGS) and ask("about")["nights"]
     for ghost, (_, name) in shift.CLUES.items():
         ward = shift.WARDS[name]
         for socket in ("sw1", "sw2"):
-            where = socket if socket in ward.where else "r1"
-            ask("open_shift", socket)
+            where = socket if ghost not in shift.AT else shift.AT[ghost] if shift.AT[ghost] in ward.where else ward.where[0]
+            ask("open_shift", socket, ward.office)
+            assert stuck(ward.office) == []
             answer = ask("attack", ghost)
             assert answer["worked"] and any(f[6] for f in answer["frames"]), (ghost, socket)
             answer = ask("cast", where, name)
             assert answer["on"] and answer["typed"] and answer["wards"][where] == [name]
-            assert stuck() == []
+            assert stuck(ward.office) == []
             assert not ask("attack", ghost)["worked"], (ghost, socket)
-            assert stuck() == []
+            assert stuck(ward.office) == []
             assert not ask("cast", where, name)["on"]
             assert ask("attack", ghost)["worked"], f"{name} was not taken down"
     ask("open_shift")
     ask("cast", "r1", "slam")
-    assert stuck() == ["shop", "out"]
-    assert ask("cast", "r1", "door")["wards"]["r1"] == ["door"] and stuck() == []  # one replaces the other
+    assert stuck("haunted") == ["shop", "out"]
+    assert ask("cast", "r1", "door")["wards"]["r1"] == ["door"] and stuck("haunted") == []  # one replaces the other
     ask("cast", "sw2", "sick")
-    assert stuck() == ["staff2"]
+    assert stuck("haunted") == ["staff2"]
     met: set = set()
     open_wards: set = set()
     for night in shift.NIGHTS:
@@ -138,9 +144,71 @@ def _shift() -> None:
         open_wards |= set(night.wards)
         for when, ghost, socket in night.visits:
             ward = shift.WARDS[shift.CLUES[ghost][1]]
-            assert ghost in met and ward.name in open_wards and ward.cost <= night.sparks
-            assert (socket in shift.SOCKETS) == ("sw1" in ward.where)
+            assert ghost in met and ward.name in open_wards and ward.cost <= night.sparks and ward.office == night.office
+            assert ghost in shift.AT or socket in shift.SOCKETS
         assert list(night.visits) == sorted(night.visits)
+
+
+def _coldwire() -> None:
+    """The game: somebody complains about every fault, and only the right repair makes everybody happy."""
+    import coldwire  # type: ignore[import-not-found]
+
+    ask = _asker(coldwire)
+    healthy = coldwire.hotel()
+    healthy.converge()
+    assert coldwire.complaints(healthy) == []
+    about = ask("about")
+    assert len(about["cases"]) == len(coldwire.CASES)
+    cases = coldwire.CASES
+    coldwire.CASES = tuple(coldwire.Case(name, name, 9) for name in coldwire.FAULTS)  # each of them once
+    try:
+        for i, fault in enumerate(coldwire.FAULTS.values()):
+            case = ask("open_case", i)
+            assert case["who"] in coldwire.HOMES and case["what"], fault.name
+            wrong = ("web", "server") if fault.device != "server" else ("routes", "r1")
+            assert not ask("repair", wrong[1], wrong[0])["solved"], fault.name
+            assert ask("give_up")["where"] == fault.device
+            answer = ask("repair", fault.device, fault.repair)
+            assert answer["solved"] and answer["truth"] == fault.truth, fault.name
+    finally:
+        coldwire.CASES = cases
+    assert all(case.fault in coldwire.FAULTS for case in cases)
+    ask("open_case", 0)
+    for device, looks in about["looks"].items():
+        for _, command, kind in looks:
+            line = command.format(coldwire.SERVER if kind == "place" else coldwire.STAFF)
+            answer = ask("look", device, line)
+            assert answer["line"].endswith(line) and not any(w in answer["out"] for w in WRONG), answer
+    assert ask("open_case", len(cases), 5) == ask("open_case", len(cases), 5)  # one seed, one mystery
+
+
+def _stormy() -> None:
+    """The game: light needs a cable, a ring survives a cut, and a storm only cuts what it passes over."""
+    import stormy  # type: ignore[import-not-found]
+
+    ask = _asker(stormy)
+    prices = ask("about")["prices"]
+    ask("open_sea", 3)
+    assert ask("lights")["lit"] == [] and ask("strike")["hit"] == ""
+    for a, b in (("light", "mill"), ("light", "farm"), ("farm", "mill"), ("light", "harbour")):
+        assert not ask("lay", a, b)["refused"] and prices["|".join(sorted((a, b)))] >= 2
+    answer = ask("lights")
+    assert answer["dark"] == [] and [c["key"] for c in answer["cables"] if c["resting"]] == ["farm|mill"]
+    stormy.SEA["path"] = [[0, 24], [40, 24]]  # over the mill, and nothing else
+    risk = ask("season")["risk"]
+    assert sorted(risk) == ["farm|mill", "light|mill"]
+    hit = ask("strike")["hit"]
+    assert hit in risk and ask("lights")["dark"] == []  # the third side of the ring takes over
+    assert ask("strike")["hit"] in risk and ask("lights")["dark"] == ["mill"]
+    ask("lay", *hit.split("|"))
+    assert ask("lights")["dark"] == []
+    ask("take", *hit.split("|"))
+    assert ask("lights")["dark"] == ["mill"]
+    assert ask("next_storm")["joined"] == ["church"] and ask("lights")["dark"] == ["mill", "church"]
+    while len(stormy.SEA["here"]) < len(stormy.VILLAGES):
+        ask("next_storm")
+    refused = [ask("lay", "light", name)["refused"] for name in stormy.VILLAGES if name not in ("light", "harbour", "farm")]
+    assert refused.count("") == stormy.SOCKETS - 3 + ("light|mill" == hit) and "light has no socket left." in refused
 
 
 def _main(what: str, folder: str) -> None:
@@ -171,8 +239,8 @@ def _main(what: str, folder: str) -> None:
                 names = {n["id"] for n in answer["net"]["nodes"]}
                 assert names == set(play.NET["net"].devices)
                 assert all({f[1], f[2]} <= names for f in answer["frames"])
-    elif what == "shift":
-        _shift()
+    elif what in ("shift", "coldwire", "stormy"):
+        {"shift": _shift, "coldwire": _coldwire, "stormy": _stormy}[what]()
     else:
         play.open_lab("office")
         answer = json.loads(play.run_python("net = Network()\nnet.add(PC('a', '10.0.0.1/24'))\nnet.add(PC('b', '10.0.0.2/24'))\n"

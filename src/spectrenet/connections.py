@@ -77,7 +77,7 @@ class Connections:
         self.peak = max(self.peak, len(self._forward))
         self.device.emit("connection.opened", number=conn.number, proto=conn.proto, client=conn.client,
                          server=conn.server, client_out=conn.client_out, server_out=conn.server_out,
-                         came_in=came_in, goes_out=goes_out)
+                         in_interface=came_in, out_interface=goes_out)
         return conn
 
     def forget(self, conn: Connection, why: str) -> None:
@@ -94,7 +94,7 @@ class Connections:
         conn.note = why
         self.device.emit("connection.closed", number=conn.number, proto=conn.proto, client=conn.client,
                          server=conn.server, client_out=conn.client_out, server_out=conn.server_out,
-                         came_in=conn.came_in, goes_out=conn.goes_out, bytes=conn.bytes,
+                         in_interface=conn.came_in, out_interface=conn.goes_out, bytes=conn.bytes,
                          seconds=self.device.clock.now - conn.started, reason=why)
 
     def clear(self, why: str = "cleared") -> None:

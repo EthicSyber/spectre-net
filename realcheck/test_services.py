@@ -181,7 +181,7 @@ def test_our_wifi_asks_freeradius(live):
     from spectrenet import AccessPoint, Laptop, Switch
     sw = live.add(Switch("sw1", 4))
     sw.configure("interface range g0/1 - 4\n spanning-tree portfast")
-    ap = live.add(AccessPoint("ap1", address="10.0.0.5/24"))
+    ap = live.add(AccessPoint("ap1", ip="10.0.0.5/24"))
     live.connect(ap, sw)
     real = live.host("freeradius")
     live.wire("sw1:g0/4", real, address="10.0.0.2/24")

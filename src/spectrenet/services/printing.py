@@ -61,7 +61,7 @@ class PrintServer:
         pages = sum(max(1, -(-len(part.encode()) // BYTES_PER_PAGE)) for part in text.split("\f"))
         job = PrintJob(len(self.jobs) + 1, found.group(1) if found else "document", conn.remote[0], text, pages)
         self.jobs.append(job)
-        self.device.emit("printer.job", number=job.number, name=job.name, client=job.client, pages=pages)
+        self.device.emit("printer.job", number=job.number, document=job.name, client=job.client, pages=pages)
         self.resume()
 
     def resume(self) -> None:
@@ -78,7 +78,7 @@ class PrintServer:
         self.paper, self.toner, job.printed = self.paper - 1, self.toner - 1, job.printed + 1
         if job.printed == job.pages:
             job.state = "done"
-            self.device.emit("printer.printed", number=job.number, name=job.name, pages=job.pages)
+            self.device.emit("printer.printed", number=job.number, document=job.name, pages=job.pages)
         self.resume()
 
     def power_lost(self) -> None:

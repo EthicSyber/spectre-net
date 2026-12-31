@@ -10,6 +10,7 @@ from .balancer import Backend, Balancer, Frontend, Server
 from .devices import PC
 from .errors import ConfigurationError
 from .gateways import Gateways, Vrrp
+from .renamed import warn
 from .services import proxy as squid
 from .services.proxy import WebProxy, domain
 
@@ -100,7 +101,7 @@ class LoadBalancer(_Service):
         if text is not None:
             self.files.own.put(self.path, text.encode())
 
-    def share(self, ip: str, *, priority: int = 100, group: int = 1, interface: str = "eth0") -> Vrrp:
+    def share_address(self, ip: str, *, priority: int = 100, group: int = 1, interface: str = "eth0") -> Vrrp:
         """Share an address with another load balancer (VRRP, as keepalived does). The highest priority has it."""
         if not 1 <= priority <= 254:
             raise ConfigurationError("The priority goes from 1 to 254")
@@ -108,6 +109,10 @@ class LoadBalancer(_Service):
         shared.priority = priority
         self.gateways.set_ip(shared, to_ip(ip))
         return shared
+
+    def share(self, ip: str, **options: Any) -> Vrrp:
+        warn("LoadBalancer.share", "share_address")
+        return self.share_address(ip, **options)
 
     @property
     def active(self) -> bool:

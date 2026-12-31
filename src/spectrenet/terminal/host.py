@@ -21,6 +21,7 @@ from ..packets.dns import TYPES, DnsRecord
 from ..services.dns import reverse_name
 from ..stack import ArpEntry
 from ..tools import PingReply
+from ..names import Names
 from . import wifi, wireguard
 from .base import Terminal, table
 from .server import ServerCommands
@@ -172,10 +173,10 @@ class HostTerminal(Terminal):
         short = "~" + where[10:] if (where + "/").startswith("/home/user/") else where
         return f"user@{self.device.hostname}:{short}$ "
 
-    def execute(self, line: str) -> str:
+    def _execute(self, line: str) -> str:
         if not line.strip():
             return ""
-        self.history.append(line)
+        self.history.append(self._typed)
         if not self.device.powered:
             return "The computer is switched off."
         steps, target, more = _plumbing(line)
@@ -192,6 +193,19 @@ class HostTerminal(Terminal):
                 return f"bash: {exc.message}" if not self.windows else exc.message
             return ""
         return out
+
+    def _read(self, names: Names, line: str) -> "tuple[str, tuple[str, str, int] | None]":
+        """Every program in a pipe may have another name here."""
+        parts, first = [""], None
+        for piece in re.findall(r"""\\.|"[^"]*"|'[^']*'|[|]|.""", line):
+            if piece == "|":
+                parts.append("")
+            else:
+                parts[-1] += piece
+        for n, part in enumerate(parts):
+            parts[n], used = names._read(part)
+            first = first or used
+        return "|".join(parts), first
 
     def _command(self, line: str) -> tuple[str, bool]:
         """Run one command. Also says whether that went well."""
@@ -1241,7 +1255,7 @@ class HostTerminal(Terminal):
         self._lookup(found.group(1))
         seconds = _whole(opts.get("t", "5"), 1, 3600)
         try:
-            result = self.device.watch(rest[0], seconds)
+            result = self.device.watch_camera(rest[0], seconds)
         except (TransportError, NetworkError) as exc:
             raise TerminalError(f"{rest[0]}: {exc.message}") from None
         return f"Input #0, rtsp, from '{rest[0]}':\n  Stream #0:0: Video: h264 (simulated)\n{result}"
@@ -1292,7 +1306,11 @@ class HostTerminal(Terminal):
         return "\n".join(f"{n:>5}  {line}" for n, line in enumerate(self.history, 1))
 
     def _help(self, _: list[str]) -> str:
-        return table([(name, text) for name, (_, text) in self.commands.items()], (12, 60))
+        renamed = self.names.commands
+        rows = [(renamed.get(name, name), text) for name, (_, text) in self.commands.items()]
+        rows += [(new, self.commands[old.split()[0]][1]) for old, new in renamed.items()
+                 if " " in old and old.split()[0] in self.commands]
+        return table(rows, (max(12, *(len(name) + 2 for name, _ in rows)), 60))
 
     def _exit(self, _: list[str]) -> str:
         self.closed = True

@@ -12,6 +12,7 @@ from .devices import Router
 from .errors import ConfigurationError, NoRouteError
 from .interfaces import Interface, Port
 from .packets import Icmp, Icmp6, IPv4, IPv6
+from .renamed import settings
 from .stack import IPStack
 from .stack6 import IPv6Stack
 
@@ -136,14 +137,15 @@ class Internet(Router):
     queue_while_arping = True
     stack_type = _Cloud
 
-    def __init__(self, name: str, interfaces: "int | list[str]" = 0, *, places: "dict[str, str] | None" = None,
+    @settings(interfaces="ports")
+    def __init__(self, name: str, ports: "int | list[str]" = 0, *, places: "dict[str, str] | None" = None,
                  cut: "Iterable[str]" = (), busy: "dict[str, list[float]] | None" = None) -> None:
         self.places: dict[str, str] = {}  # port, and the city where it is
         self.cables = {tuple(text.split("-")): Cable(*text.split("-")) for text in CABLES}
         self._numbers = {c: n for n, c in enumerate(CITIES, 1)}
         self._ways: "dict[tuple[str, str], list[str]]" = {}
         self._last: "dict[tuple[str, str], float]" = {}
-        super().__init__(name, interfaces)
+        super().__init__(name, ports)
         self.stack.v6.forwarding = True
         for port, where in (places or {}).items():
             self.places[self.interface(port).name] = city(where)

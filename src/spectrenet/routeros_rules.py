@@ -145,9 +145,9 @@ class Rules:
 
     def _log(self, rule: Rule, chain: str, packet: IPv4, came_in: "Interface | None", out: "Interface | None") -> None:
         flow, shown = flow_of(packet), self.front.shown_name
-        self.front.device.emit("firewall.logged", chain=chain, prefix=rule.entry["log-prefix"],
-                               came_in=shown(came_in.name) if came_in else "(unknown 0)",
-                               goes_out=shown(out.name) if out else "(unknown 0)", proto=packet.proto, src=flow.src,
+        self.front.device.emit("firewall.rule", chain=chain, prefix=rule.entry["log-prefix"],
+                               in_interface=shown(came_in.name) if came_in else "(unknown 0)",
+                               out_interface=shown(out.name) if out else "(unknown 0)", proto=packet.proto, src=flow.src,
                                dst=flow.dst, length=packet.size)
 
     def judge(self, chain: str, packet: IPv4, came_in: "Interface", out: "Interface | None", state: str, moved: bool) -> str:

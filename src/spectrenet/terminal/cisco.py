@@ -115,10 +115,10 @@ class CiscoTerminal(Terminal):
         return f"{name} debugging is {'on' if on else 'off'}" if what else "All possible debugging has been turned off"
 
     # --- running lines -----------------------------------------------------
-    def execute(self, line: str) -> str:
-        """Run one line. Console log messages that arrived since the last one come first."""
+    def _execute(self, line: str) -> str:
+        """Console log messages that arrived since the last one come first."""
         prompt = self.prompt
-        self.history.append(line)
+        self.history.append(self._typed)
         try:
             out = self._run(line)
         except SpectreError as exc:

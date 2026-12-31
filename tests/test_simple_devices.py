@@ -205,7 +205,7 @@ def test_printing_pages_and_running_out_of_paper():
     net["pc"].print_to("10.0.0.5", "x" * 7000, name="report")
     assert [j.pages for j in net["prn"].jobs] == [2, 3] and net["prn"].printing.state == "printing"
     net.run(30)
-    assert [e.name for e in printed] == ["printer.printed"] and printed[0].data["name"] == "letter"
+    assert [e.name for e in printed] == ["printer.printed"] and printed[0].document == "letter"
     assert stopped and "out of paper" in net["pc"].http_get("http://10.0.0.5/")[1]
     net["prn"].refill()
     net.run(30)
@@ -231,15 +231,15 @@ def test_printing_from_both_command_lines():
 
 def test_camera_streams_and_shows_loss():
     net = office_with(Camera("cam", "10.0.0.6/24"))
-    good = net["pc"].watch("rtsp://10.0.0.6/live", 10)
+    good = net["pc"].watch_camera("rtsp://10.0.0.6/live", 10)
     assert good.lost == 0 and 480_000 < good.bits_per_second < 520_000
     assert not net["cam"].video.viewers
     net.faults.loss("cam", "mini", 0.2)
-    poor = net["pc"].watch("10.0.0.6", 10)
+    poor = net["pc"].watch_camera("10.0.0.6", 10)
     assert 0.1 < poor.loss < 0.3
     net.faults.clear()
     assert "0% lost" in net["pc"].terminal().execute("ffplay -t 3 rtsp://10.0.0.6/live")
-    assert net["pc"].watch("10.0.0.6", 100).loss == 0  # longer than the camera's timeout
+    assert net["pc"].watch_camera("10.0.0.6", 100).loss == 0  # longer than the camera's timeout
     assert not net["pc"].stack.udp_sockets
 
 
@@ -263,7 +263,7 @@ def test_too_many_cameras_for_a_hub():
     for n in (5, 6):
         net.add(Camera(f"cam{n}", f"10.0.0.{n}/24", bitrate=6_000_000))
         net.connect(f"cam{n}", "hub")
-    assert net["pc"].watch("10.0.0.5", 2).loss == 0
+    assert net["pc"].watch_camera("10.0.0.5", 2).loss == 0
     conn = net["pc"].tcp_connect("10.0.0.6", 554)
     conn.send(b"SETUP x RTSP/1.0\r\nCSeq: 1\r\nTransport: RTP/AVP;unicast;client_port=6000\r\n\r\n"
               b"PLAY x RTSP/1.0\r\nCSeq: 2\r\n\r\n")
@@ -271,7 +271,7 @@ def test_too_many_cameras_for_a_hub():
     net["pc"].stack.udp_open(6000, lambda data, *_: other.append(len(data) * 8))
     net.on("frame.dropped", lambda e: full.append(e) if "queue is full" in e.reason else None)
     start = net.now
-    crowded = net["pc"].watch("10.0.0.5", 4)
+    crowded = net["pc"].watch_camera("10.0.0.5", 4)
     assert crowded.bits_per_second * 4 + sum(other) < 10_000_000 * (net.now - start)
     assert full and net["hub"].collisions > 100
 
@@ -382,7 +382,7 @@ def test_shop_lab(tmp_path):
         tried.converge()
         for name in ("till1", "till2", "pc1", "pc2"):
             assert tried[name].ping("printer.shop.lab").loss == 0
-        assert tried["pc2"].watch("camera.shop.lab", 3).loss == 0
+        assert tried["pc2"].watch_camera("camera.shop.lab", 3).loss == 0
         lines = [x.split() for x in cli(tried["sw1"], "show cdp neighbors", "show lldp neighbors").splitlines()]
         assert any(x[:1] == ["sw2"] for x in lines) and any(x[:1] == ["r1"] for x in lines)
     assert [describe(f.raw)[0] for f in net.capture().frames] == []

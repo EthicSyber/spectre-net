@@ -31,7 +31,7 @@ class TftpServer:
             return
         name = parts[0].decode("latin-1")
         found = self.find(name)
-        self.device.emit("tftp.request", name=name, client=src, found=found is not None)
+        self.device.emit("tftp.request", file=name, client=src, found=found is not None)
         _Sender(self.device, src, sport, found)
 
 

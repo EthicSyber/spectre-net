@@ -301,7 +301,7 @@
     if (this.o.labels) this.nodes.forEach(function (n) {
       var p = self.at(n, t), y = p[1] + size * 0.5 + 13;
       c.textAlign = "center"; c.font = "600 13px " + FONT; c.lineWidth = 5; c.strokeStyle = "#04050d"; c.lineJoin = "round";
-      var name = n.on ? n.id : n.id + " (off)";
+      var name = n.label !== undefined ? n.label : n.on ? n.id : n.id + " (off)"; if (!name) return;
       c.strokeText(name, p[0], y); c.fillStyle = n.id === self.here ? "#fff" : n.on ? "#cfdcf5" : "#7f8aa8"; c.fillText(name, p[0], y);
       if (n.id === self.here) { c.fillStyle = CYAN; c.fillRect(p[0] - 12, y + 5, 24, 2); }
       if (n.ip && self.W > 620 && n.id !== self.here) { c.font = "11px " + FONT; c.strokeText(n.ip.split("/")[0], p[0], y + 14); c.fillStyle = "#8494b8"; c.fillText(n.ip.split("/")[0], p[0], y + 14); }

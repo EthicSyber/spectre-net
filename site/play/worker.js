@@ -1,21 +1,22 @@
 // The lab terminal's worker: loads Python (WebAssembly) and spectre-net, then runs what the page sends.
-// The night shift (shift.js) uses it as well, under the name "shift", and talks to shift.py instead of play.py.
+// The games use it as well: kit.js starts it under the name of a game, and then talks to that game's own file.
 // Everything stays in the browser. The runtime, the package and the labs all come from this site.
 import { loadPyodide } from "./runtime/pyodide.mjs";
 
 let P = null, py = null;
-const game = self.name === "shift";
+const GAMES = { shift: ["warehouse", "shift"], coldwire: ["coldwire"], stormy: ["stormy"] };
+const game = GAMES[self.name] ? self.name : "", parts = GAMES[game] || [];
 const send = (msg) => postMessage(msg);
 
 const ready = (async () => {
   send({ type: "status", text: "Loading Python...", part: 0.12 });
   py = await loadPyodide({ indexURL: new URL("./runtime/", import.meta.url).href });
-  send({ type: "status", text: game ? "Switching the office on..." : "Switching the lab on...", part: 0.75 });
-  const [pack, play, ghosts, shift] = await Promise.all([
+  send({ type: "status", text: game ? "Switching the network on..." : "Switching the lab on...", part: 0.75 });
+  const [pack, play, ghosts, ...own] = await Promise.all([
     fetch(new URL("./spectrenet.json", import.meta.url)).then((r) => r.json()),
     fetch(new URL("./play.py", import.meta.url)).then((r) => r.text()),
     fetch(new URL("./ghosts.py", import.meta.url)).then((r) => r.text()),
-    game ? fetch(new URL("./shift.py", import.meta.url)).then((r) => r.text()) : "",
+    ...parts.map((name) => fetch(new URL(`./${name}.py`, import.meta.url)).then((r) => r.text())),
   ]);
   const root = "/lib/spectre-lab";
   for (const [name, text] of Object.entries(pack)) {
@@ -24,9 +25,9 @@ const ready = (async () => {
   }
   py.FS.writeFile(`${root}/play.py`, play);
   py.FS.writeFile(`${root}/ghosts.py`, ghosts);
-  py.FS.writeFile(`${root}/shift.py`, shift);
+  parts.forEach((name, i) => py.FS.writeFile(`${root}/${name}.py`, own[i]));
   py.runPython(`import sys; sys.path.insert(0, "${root}")`);
-  P = py.pyimport(game ? "shift" : "play");
+  P = py.pyimport(game || "play");
   if (!game) P.home("/home/lab");
   send({ type: "ready", info: JSON.parse(game ? P.about() : P.info()) });
 })().catch((err) => send({ type: "failed", text: String((err && err.message) || err) }));

@@ -730,8 +730,8 @@ def datacentre() -> Network:
     infra = net.add(PC("infra", "10.0.10.5/24", "10.0.10.1", "10.0.10.5"))
     lb1 = net.add(LoadBalancer("lb1", "10.0.10.11/24", "10.0.10.1", "10.0.10.5"))
     lb2 = net.add(LoadBalancer("lb2", "10.0.10.12/24", "10.0.10.1", "10.0.10.5"))
-    webs = [net.add(PC(f"web{n}", f"10.0.10.2{n}/24", "10.0.10.1", "10.0.10.5", interfaces=2)) for n in (1, 2, 3)]
-    db = net.add(PC("db", "10.0.10.31/24", "10.0.10.1", "10.0.10.5", interfaces=2))
+    webs = [net.add(PC(f"web{n}", f"10.0.10.2{n}/24", "10.0.10.1", "10.0.10.5", ports=2)) for n in (1, 2, 3)]
+    db = net.add(PC("db", "10.0.10.31/24", "10.0.10.1", "10.0.10.5", ports=2))
     proxy = net.add(ProxyServer("proxy", "10.0.10.40/24", "10.0.10.1", "10.0.10.5", allow="10.0.0.0/8"))
     mon = net.add(Monitor("mon", "10.0.10.50/24", "10.0.10.1", "10.0.10.5"))
     nas = net.add(Storage("nas", "10.0.30.5/24", drives=4, spares=1))
@@ -789,7 +789,7 @@ def datacentre() -> Network:
     for priority, balancer in ((110, lb1), (100, lb2)):
         balancer.pool("shop", [f"10.0.10.2{n}" for n in (1, 2, 3)], check="/", balance="leastconn")
         balancer.virtual("shop", "shop")
-        balancer.share("10.0.10.100", priority=priority)
+        balancer.share_address("10.0.10.100", priority=priority)
     proxy.block("games.example")
     www.serve_http({"/": "<h1>Hello from the internet</h1>\n"}, max_age=300)
     for pc in (pc1, pc2):

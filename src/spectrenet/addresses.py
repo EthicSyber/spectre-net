@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
 from typing import Union
 
@@ -78,6 +79,7 @@ def group_mac(ip: IP) -> Mac:
     return Mac(0x01005E000000 | int(ip) & 0x7FFFFF)
 
 
+@lru_cache(4096)
 def solicited_node(ip: IPv6Address) -> IPv6Address:
     """The group in which the holder of an address listens for "who has this address?"."""
     return IPv6Address(int(IPv6Address("ff02::1:ff00:0")) | int(ip) & 0xFFFFFF)

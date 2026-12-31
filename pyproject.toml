@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spectre-net"
-version = "0.10.1"
+version = "0.12.0"
 description = "Simulate realistic networks and devices in pure Python, for any project."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -25,6 +25,9 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Typing :: Typed",
     "Topic :: Games/Entertainment :: Simulation",
     "Topic :: Software Development :: Libraries",
     "Topic :: System :: Networking",
@@ -37,6 +40,7 @@ dev = ["pytest>=7"]
 [project.urls]
 Homepage = "https://github.com/EthicSyber/spectre-net"
 Documentation = "https://ethicsyber.github.io/spectre-net/"
+Changelog = "https://github.com/EthicSyber/spectre-net/blob/main/CHANGELOG.md"
 Issues = "https://github.com/EthicSyber/spectre-net/issues"
 
 [project.scripts]
@@ -44,6 +48,9 @@ spectre-net = "spectrenet.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+spectrenet = ["py.typed"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

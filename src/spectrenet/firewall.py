@@ -21,6 +21,7 @@ from .flows import ACK, PROTOCOLS, SYN, Endpoint, Flow, Gate, flow_of, is_error,
 from .interfaces import Interface, Port
 from .packets import ICMP, TCP, IPv4
 from .packets.syslog import LOCAL4
+from .renamed import settings
 from .services import DhcpPool
 
 if TYPE_CHECKING:
@@ -323,8 +324,9 @@ class Firewall(Router):
 
     kind = "firewall"
 
-    def __init__(self, name: str, interfaces: "int | list[str] | dict[str, str | None]" = 4) -> None:
-        super().__init__(name, interfaces)
+    @settings(interfaces="ports")
+    def __init__(self, name: str, ports: "int | list[str] | dict[str, str | None]" = 4) -> None:
+        super().__init__(name, ports)
         self.discovery = None  # a firewall does not introduce itself to the neighbours
         self.stack.gate = self.gate = FirewallGate(self)
         self.stack.decrement_ttl = False  # and it does not show up in a traceroute
@@ -449,9 +451,9 @@ class Firewall(Router):
     def _ends(self, event: "Event") -> tuple[str, str, str]:
         """The two sides the way the log writes them: the less trusted one first, unless it is the client."""
         zones = self.zones
-        levels = [zones[z].level if z in zones else 0 for z in (event.came_in, event.goes_out)]
-        client = f"{event.came_in}:{_address(event.client)} ({_address(event.client_out)})"
-        server = f"{event.goes_out}:{_address(event.server_out)} ({_address(event.server)})"
+        levels = [zones[z].level if z in zones else 0 for z in (event.in_interface, event.out_interface)]
+        client = f"{event.in_interface}:{_address(event.client)} ({_address(event.client_out)})"
+        server = f"{event.out_interface}:{_address(event.server_out)} ({_address(event.server)})"
         if levels[0] >= levels[1]:
             return "outbound", server, client
         return "inbound", client, server
@@ -477,7 +479,7 @@ class Firewall(Router):
             self.log(f"%ASA-6-302021: Teardown ICMP connection for faddr {_address(event.server)} gaddr "
                      f"{_address(event.client_out)} laddr {_address(event.client)}")
             return
-        inside_client = first.startswith(event.goes_out + ":")
+        inside_client = first.startswith(event.out_interface + ":")
         why = {"finished": "TCP FINs", "timed out": "Idle Timeout" if event.bytes and event.proto == TCP else "",
                "reset by client": "TCP Reset-I" if inside_client else "TCP Reset-O",
                "reset by server": "TCP Reset-O" if inside_client else "TCP Reset-I"}.get(event.reason, event.reason)

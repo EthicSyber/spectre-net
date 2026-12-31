@@ -49,8 +49,8 @@ class JunosTerminal(Terminal):
         return f"[edit{''.join(' ' + w for w in self.path)}]\nroot@{self.device.hostname}# "
 
     # --- running lines -----------------------------------------------------------------
-    def execute(self, line: str) -> str:
-        self.history.append(line)
+    def _execute(self, line: str) -> str:
+        self.history.append(self._typed)
         news, self._news = self._news, []
         try:
             out = self._run(line)

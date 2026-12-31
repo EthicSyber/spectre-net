@@ -8,6 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .renamed import EVENTS, FIELDS, PATTERNS, OldFields, warn
+
 
 @dataclass(frozen=True)
 class Event:
@@ -32,12 +34,21 @@ class Event:
 Handler = Callable[[Event], None]
 
 
+def _with_old_name(handler: Handler) -> Handler:
+    """For a handler from before 0.12, which may look at the event's name."""
+    old = {new: old for old, new in EVENTS.items()}
+    return lambda event: handler(Event(old.get(event.name, event.name), event.time, event.device, event.data))
+
+
 class EventBus:
     def __init__(self) -> None:
         self._handlers: dict[str, list[Handler]] = {}
 
     def on(self, pattern: str, handler: Handler) -> Callable[[], None]:
         """Subscribe. Returns a function that unsubscribes."""
+        if pattern in PATTERNS:
+            warn(f"The event {pattern!r}", repr(PATTERNS[pattern]))
+            pattern, handler = PATTERNS[pattern], _with_old_name(handler)
         self._handlers.setdefault(pattern, []).append(handler)
 
         def off() -> None:
@@ -52,6 +63,6 @@ class EventBus:
         for pattern in (name, name.split(".")[0] + ".*", "*"):
             found.extend(self._handlers.get(pattern, ()))
         if found:
-            event = Event(name, time, device, data)
+            event = Event(name, time, device, OldFields(data, FIELDS[name]) if name in FIELDS else data)
             for handler in found:
                 handler(event)

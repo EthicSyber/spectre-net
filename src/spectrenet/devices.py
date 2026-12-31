@@ -5,6 +5,7 @@ import re
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
+from . import renamed
 from .access_lists import AccessList
 from .addresses import IP, UNSPECIFIED6, Mac, endpoint, to_any, to_any_network, to_ip
 from .bridge import Bridge
@@ -73,6 +74,13 @@ class Device(Duties):
     queue_while_arping = True
     arp_timeout = 300.0
     stack_type: type[IPStack] = IPStack
+    saved_fields: tuple[str, ...] = ()  # attributes of a type of your own that ``Network.save`` keeps
+    own_types: "dict[str, type[Device]]" = {}  # types made outside this package, by module and name
+
+    def __init_subclass__(cls, **options: Any) -> None:
+        super().__init_subclass__(**options)
+        if not cls.__module__.startswith("spectrenet."):
+            Device.own_types[f"{cls.__module__}.{cls.__name__}"] = cls
 
     def __init__(self, name: str) -> None:
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,62}", name or ""):
@@ -521,6 +529,42 @@ class Device(Duties):
         self._finish(lambda: trace.done)
         return trace.result
 
+    # --- the same without running the clock, for games and event handlers ----
+    def _start(self, target: "str | IP", version: int | None, on_done: Callable, begin: Callable[[IP], Any]) -> None:
+        """Look a name up and begin. Whatever goes wrong is told to ``on_done(None, error)``."""
+        def ready(ip: IP, tries: int = 30) -> None:
+            if ip.version == 6 and self.stack.v6.settling and tries:
+                self.clock.after(0.1, ready, ip, tries - 1)
+                return
+            try:
+                if not self.stack.is_local(ip):
+                    self.stack.source_for(ip)
+                begin(ip)
+            except NetworkError as exc:
+                on_done(None, exc)
+
+        def found(ips: list[IP], error: SpectreError | None) -> None:
+            if error:
+                on_done(None, error)
+            else:
+                ready(ips[0])
+        self.resolver.resolve(str(target), found, version)
+
+    def start_ping(self, target: "str | IP", on_done: "Callable[[PingResult | None, SpectreError | None], Any]",
+                   count: int = 4, *, version: int | None = None, **options: Any) -> None:
+        """Like ``ping``, but returns at once. ``on_done(result, error)`` is called when it is over.
+
+        For game loops and event handlers, where the clock already runs. ``error`` is None unless it could not start.
+        """
+        self._start(target, version, on_done, lambda ip: Ping(
+            self, ip, count=count, on_done=lambda result: on_done(result, None), **options))
+
+    def start_traceroute(self, target: "str | IP", on_done: "Callable[[TraceResult | None, SpectreError | None], Any]",
+                         *, version: int | None = None, **options: Any) -> None:
+        """Like ``traceroute``, but returns at once. ``on_done(result, error)`` is called when it is over."""
+        self._start(target, version, on_done, lambda ip: Traceroute(
+            self, ip, on_done=lambda result: on_done(result, None), **options))
+
     def tcp_connect(self, target: "str | IP", port: int, timeout: float = 130.0) -> TcpConnection:
         """Connect and wait for the handshake. Raises a TransportError if it fails.
 
@@ -562,8 +606,9 @@ class PC(Device):
     kind = "pc"
     ipv6 = True
 
+    @renamed.settings(interfaces="ports")
     def __init__(self, name: str, ip: str | None = None, gateway: str | None = None,
-                 dns: "str | list[str] | None" = None, *, os: str = "linux", interfaces: int = 1,
+                 dns: "str | list[str] | None" = None, *, os: str = "linux", ports: int = 1,
                  ip6: str | None = None, gateway6: str | None = None, ipv6: bool | None = None,
                  wifi: bool = False) -> None:
         if os not in ("linux", "windows"):
@@ -573,11 +618,11 @@ class PC(Device):
         if ipv6 is not None:
             self.ipv6 = ipv6
         super().__init__(name)
-        for number in range(interfaces):
+        for number in range(ports):
             self.add_port(f"eth{number}")
         if wifi:
             self.add_wifi()
-        first = "eth0" if interfaces else "wlan0"
+        first = "eth0" if ports else "wlan0"
         if ip:
             self.set_ip(first, ip)
         if ip6:
@@ -651,9 +696,13 @@ class PC(Device):
         """Send text to a network printer. A form feed ("\\f") starts a new page."""
         print_document(self, printer, text, name)
 
-    def watch(self, camera: str, seconds: float = 5.0) -> StreamResult:
+    def watch_camera(self, camera: str, seconds: float = 5.0) -> StreamResult:
         """Play a camera's live video for a while and report how well it arrived."""
         return watch(self, camera, seconds)
+
+    def watch(self, camera: str, seconds: float = 5.0) -> StreamResult:
+        renamed.warn("PC.watch", "watch_camera")
+        return self.watch_camera(camera, seconds)
 
     def terminal(self) -> "Terminal":
         from .terminal import HostTerminal
@@ -853,15 +902,16 @@ class Router(CiscoDevice):
     introduction = ("SIM-RTR", ("router",))
     forwarding = True
 
-    def __init__(self, name: str, interfaces: "int | list[str] | dict[str, str | None]" = 2, *,
+    @renamed.settings(interfaces="ports")
+    def __init__(self, name: str, ports: "int | list[str] | dict[str, str | None]" = 2, *,
                  os: str = "ios") -> None:
         super().__init__(name, os)
-        if isinstance(interfaces, int):
-            interfaces = port_names(os, interfaces)
-        for port_name in interfaces:
+        if isinstance(ports, int):
+            ports = port_names(os, ports)
+        for port_name in ports:
             self.add_port(port_name).admin_up = self.style.ports_up
-        if isinstance(interfaces, dict):
-            for port_name, address in interfaces.items():
+        if isinstance(ports, dict):
+            for port_name, address in ports.items():
                 if address:
                     self.set_ip(port_name, address)
                     self.interface(port_name).set_admin(True)

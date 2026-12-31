@@ -25,7 +25,8 @@ DOORS = {22: "remote login", 80: "the website", 3306: "the database", 8080: "the
 EVERYONE, NOBODY = IPv4Address("255.255.255.255"), IPv4Address("0.0.0.0")
 
 # Whose frames are drawn as red ghosts, in this lab and in two of the package's own
-FOES = {"haunted": ("wraith", "phantom"), "phones": ("visitor",), "campus": ("laptop",)}
+FOES = {"haunted": ("wraith", "phantom"), "phones": ("visitor",), "campus": ("laptop",),
+        "warehouse": ("banshee",)}
 
 
 def haunted(seed: int = 0) -> Network:
@@ -442,6 +443,9 @@ def is_foe(net: Network, lab: str, sender: str, raw: bytes) -> bool:
     cards = [i.mac for f in foes for i in f.interfaces.values()]
     if frame.src in cards or frame.src.packed[:2] == b"\x02\x66":
         return True
+    if lab == "warehouse":  # what is on pc2 goes for the shared files of pc1, and banshee takes the gateway's own card
+        worm = frame.ethertype == ETH_IPV4 and b"\x01\xbd" in raw[34:38] and bytes((10, 0, 10, 12)) in raw[26:34]
+        return worm or cards and net["banshee"]["g0/0"].virtual.get(frame.dst) is not None
     if lab != "haunted" or frame.ethertype != ETH_IPV4:
         return False
     if UNLOCK in raw and sender in ("r1", "internet"):

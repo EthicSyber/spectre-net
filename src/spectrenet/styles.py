@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from .errors import ConfigurationError
@@ -62,6 +63,7 @@ def port_names(os: str, count: int, switch: bool = False) -> list[str]:
     return [style.port.format(n) for n in range(first, first + count)]
 
 
+@lru_cache(4096)
 def speed(os: str, name: str) -> int | None:
     """Bits per second, for ports whose name says more than their kind does."""
     if os == "eos" and name.startswith("Ethernet"):

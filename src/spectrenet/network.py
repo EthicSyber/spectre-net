@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 from .addresses import Mac
+from .air import Air, Wall
+from .air_capture import AirCapture
 from .capture import Capture
 from .clock import Clock
 from .devices import Device
@@ -29,6 +31,7 @@ class Network:
         self.devices: dict[str, Device] = {}
         self.links: list[Link] = []
         self.faults = Faults(self)
+        self.air = Air(self)
         self._next_mac = 1
 
     # --- building ----------------------------------------------------------
@@ -58,6 +61,7 @@ class Network:
             if port.link:
                 self.disconnect(port.link)
         found.power_off()
+        self.air.remove(found)
         del self.devices[found.name]
         found.network = None
 
@@ -76,6 +80,9 @@ class Network:
             device = self[name]
             end = device.interface(interface) if colon else device
         port = end.free_port() if isinstance(end, Device) else end
+        if isinstance(port, Port) and port.wireless:
+            raise InterfaceError(f"{port} is a radio, so it cannot take a cable",
+                                 hint="Devices join a wireless network by name: laptop.join(\"Office\", \"password\").")
         if not isinstance(port, Port) or not port.physical:
             raise InterfaceError(f"{port} is not a physical port, so it cannot take a cable")
         if port.device.network is not self:
@@ -133,6 +140,19 @@ class Network:
                             hint='Name the port, such as "sw1:g0/1".')
         return found[0]
 
+    # --- where things are, which matters for wireless ----------------------
+    def place(self, device: "Device | str", x: float, y: float) -> None:
+        """Put a device somewhere, in metres. Everything starts at (0, 0)."""
+        self.air.place(self[device] if isinstance(device, str) else device, x, y)
+
+    def walk(self, device: "Device | str", x: float, y: float, speed: float = 1.4) -> float:
+        """Carry a device to another place while the clock runs. Returns how many seconds that takes."""
+        return self.air.walk(self[device] if isinstance(device, str) else device, x, y, speed)
+
+    def wall(self, x1: float, y1: float, x2: float, y2: float, material: str = "brick") -> Wall:
+        """Build a wall that weakens radio signals: plasterboard, wood, glass, brick, concrete or metal."""
+        return self.air.wall(x1, y1, x2, y2, material)
+
     # --- running -----------------------------------------------------------
     @property
     def now(self) -> float:
@@ -161,9 +181,16 @@ class Network:
             where = self[name].interface(interface) if colon else self[name]
         if isinstance(where, Device):
             return Capture(self, where.name, only=only)
-        if not isinstance(where, Port) or not where.physical:
+        if not isinstance(where, Port) or not (where.physical or where.wireless):
             raise InterfaceError(f"{where} is virtual; capture on a physical port instead")
         return Capture(self, where.device.name, where.name, only)
+
+    def capture_air(self, channel: int | None = None, at: "Device | str | None" = None, only: Any = None) -> AirCapture:
+        """Record what is sent by radio, as a Wi-Fi card in monitor mode would.
+
+        ``at`` keeps only what one device could hear, and ``channel`` only one channel.
+        """
+        return AirCapture(self, channel, self[at] if isinstance(at, str) else at, only)
 
     # --- saving ------------------------------------------------------------
     def to_dict(self) -> dict[str, Any]:

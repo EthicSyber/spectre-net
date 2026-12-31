@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from .appliances import Camera, Printer
-from .devices import PC, Layer3Switch, Router, Switch
+from .access_point import AccessPoint
+from .controller import WirelessController
+from .devices import PC, Laptop, Layer3Switch, Router, Switch
 from .firewall import Firewall
+from .gadgets import Microwave, Smartphone
 from .home import HomeRouter
 from .network import Network
 from .phones import Phone
@@ -584,4 +587,127 @@ def branches(seed: int = 0) -> Network:
     return net
 
 
-LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones, "branches": branches}
+def wireless(seed: int = 0) -> Network:
+    """An office floor of 48 by 20 metres with three access points under one controller. Take the laptop for a walk.
+
+    ::
+
+              ap1  (8, 10)    |    ap2  (24, 10)    |    ap3  (40, 10)
+        laptop, phone1        |   oven (kitchen)    |    pc1
+                              |                     |
+        core ---- wlc1        brick, x = 16         concrete, x = 32
+          |---- ap1, ap2, ap3 (power from the switch)
+          |---- server (company logins, web)        |---- www (the internet)
+
+    "Staff" is for employees, who sign in with their own name (ada or grace); it leads to VLAN 10.
+    "Guest" has one password for everyone, "welcome-in". It leads to VLAN 20, from where an access
+    list only lets people out to the internet.
+    """
+    net = Network(seed)
+    core = net.add(Layer3Switch("core", 9, poe=125))
+    wlc = net.add(WirelessController("wlc1", 2))
+    server = net.add(PC("server", ip="10.0.10.5/24", gateway="10.0.10.1", dns="10.0.10.5"))
+    www = net.add(PC("www", ip="198.51.100.10/24", gateway="198.51.100.1"))
+    aps = [net.add(AccessPoint(f"ap{n}", managed=True, adapter=False)) for n in (1, 2, 3)]
+    laptop = net.add(Laptop("laptop", "Staff", "difference-engine", user="ada"))
+    phone = net.add(Smartphone("phone1", "Guest", "welcome-in"))
+    pc1 = net.add(Laptop("pc1", "Staff", "cobol-forever", user="grace", os="windows"))
+    oven = net.add(Microwave("oven"))
+    core.configure("""
+        ip routing
+        vlan 10
+         name STAFF
+        vlan 20
+         name GUEST
+        interface range g0/1 - 4
+         spanning-tree portfast
+        interface g0/1
+         switchport mode trunk
+        interface g0/5
+         switchport access vlan 10
+         spanning-tree portfast
+        interface g0/9
+         no switchport
+         ip address 198.51.100.1 255.255.255.0
+        interface vlan 1
+         ip address 10.0.1.1 255.255.255.0
+         no shutdown
+        interface vlan 10
+         ip address 10.0.10.1 255.255.255.0
+        interface vlan 20
+         ip address 10.0.20.1 255.255.255.0
+         ip access-group GUESTS in
+        ip dhcp excluded-address 10.0.1.1 10.0.1.20
+        ip dhcp excluded-address 10.0.10.1 10.0.10.20
+        ip dhcp excluded-address 10.0.20.1 10.0.20.20
+        ip dhcp pool APS
+         network 10.0.1.0 255.255.255.0
+         default-router 10.0.1.1
+        ip dhcp pool STAFF
+         network 10.0.10.0 255.255.255.0
+         default-router 10.0.10.1
+         dns-server 10.0.10.5
+         domain-name office.lab
+        ip dhcp pool GUEST
+         network 10.0.20.0 255.255.255.0
+         default-router 10.0.20.1
+        ip access-list extended GUESTS
+         permit udp any any eq bootps
+         deny ip any 10.0.0.0 0.255.255.255
+         permit ip any any""")
+    wlc.configure("""
+        vlan 10
+         name STAFF
+        vlan 20
+         name GUEST
+        interface g0/1
+         switchport mode trunk
+        interface vlan 1
+         ip address 10.0.1.2 255.255.255.0
+         no shutdown
+        ip default-gateway 10.0.1.1
+        radius server LOGINS
+         address ipv4 10.0.10.5 auth-port 1812 acct-port 1813
+         key between-us
+        aaa new-model
+        aaa group server radius OFFICE
+         server name LOGINS
+        aaa authentication dot1x STAFF group OFFICE
+        wlan staff 1 Staff
+         security dot1x authentication-list STAFF
+         no shutdown
+        wlan guest 2 Guest
+         no security wpa akm dot1x
+         security wpa akm psk
+         security wpa psk set-key ascii 0 welcome-in
+         peer-blocking drop
+         no shutdown
+        wireless profile policy staff
+         vlan 10
+         no shutdown
+        wireless profile policy guest
+         vlan 20
+         no shutdown
+        wireless tag policy default-policy-tag
+         wlan staff policy staff
+         wlan guest policy guest""")
+    server.serve_radius({"ada": "difference-engine", "grace": "cobol-forever"}, "between-us")
+    server.serve_dns({"server.office.lab": "10.0.10.5", "core.office.lab": "10.0.10.1",
+                      "www.example.com": "198.51.100.10"})
+    server.serve_http({"/": "<h1>Staff notice board</h1>"})
+    www.serve_http({"/": "<h1>Hello from the internet</h1>"})
+    net.connect(core["g0/1"], wlc["g0/1"])
+    for number, ap in enumerate(aps, 2):
+        net.connect(core[f"g0/{number}"], ap)
+        net.place(ap, 16 * number - 24, 10)
+    net.connect(core["g0/5"], server)
+    net.connect(core["g0/9"], www)
+    net.wall(16, 0, 16, 20, "brick")
+    net.wall(32, 0, 32, 20, "concrete")
+    for device, x, y in ((laptop, 4, 6), (phone, 10, 14), (pc1, 44, 6), (oven, 26, 5)):
+        net.place(device, x, y)
+    return net
+
+
+LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones, "branches": branches,
+        "wireless": wireless}

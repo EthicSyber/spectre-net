@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spectre-net"
-version = "0.6.0"
+version = "0.7.0"
 description = "Simulate realistic networks and devices in pure Python, for any project."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,7 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "EthicSyber" }]
 keywords = ["network", "networking", "simulator", "simulation", "switch", "router", "firewall", "vlan", "spanning-tree",
-            "nat", "dns", "dhcp", "voip", "poe", "tcp-ip", "pcap", "cisco", "education", "game-development"]
+            "nat", "wifi", "dns", "dhcp", "voip", "poe", "tcp-ip", "pcap", "cisco", "education", "game-development"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",

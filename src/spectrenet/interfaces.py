@@ -25,13 +25,15 @@ KINDS = {  # full name: (short name, bits per second, spanning tree cost)
     "GigabitEthernet": ("Gi", 1_000_000_000, 4),
     "FastEthernet": ("Fa", 100_000_000, 19),
     "Ethernet": ("Et", 10_000_000, 100),
+    "Dot11Radio": ("Do", 286_800_000, 4),
+    "BVI": ("BV", 1_000_000_000, 4),
     "Port-channel": ("Po", 1_000_000_000, 4),
     "Vlan": ("Vl", 1_000_000_000, 4),
     "Loopback": ("Lo", 8_000_000_000, 4),
     "Tunnel": ("Tu", 100_000, 4),
     "Null": ("Nu", 8_000_000_000, 4),
 }
-_NAME = re.compile(r"([A-Za-z-]+)\s*(\d+(?:/\d+)*(?:\.\d+)?)")
+_NAME = re.compile(r"([A-Za-z-]+|[Dd]ot11[A-Za-z]*)\s*(\d+(?:/\d+)*(?:\.\d+)?)")
 
 
 def full_name(name: str) -> str:
@@ -74,6 +76,7 @@ class Interface:
     """Anything that can hold an IP address."""
 
     point_to_point = False  # True when there is only one possible receiver, so nobody asks for MAC addresses
+    wireless = False  # a radio, or a way to one
     has_neighbours = True  # False when nobody else could have the same address
 
     def __init__(self, device: "Device", name: str) -> None:

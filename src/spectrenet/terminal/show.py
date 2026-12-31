@@ -37,7 +37,7 @@ def _uptime(d: "CiscoDevice") -> str:
 
 def version(d: "CiscoDevice") -> str:
     model = {"router": "router", "switch": "layer 2 switch", "layer3switch": "layer 3 switch",
-             "firewall": "firewall"}[d.kind]
+             "firewall": "firewall", "ap": "access point", "wlc": "wireless controller"}[d.kind]
     style = "ASA-style command line" if d.kind == "firewall" else "IOS-style command line, Version 15.2"
     return (f"spectre-net simulated {model}, {style}\n"
             f"This is a simulation. It contains no Cisco software.\n\n"
@@ -88,7 +88,7 @@ def ip_interface(d: "CiscoDevice", name: str | None = None) -> str:
                 ]
             else:
                 out.append(f"  Helper address is {i.helpers[0] if i.helpers else 'not set'}")
-            if d.kind != "switch":
+            if d.like != "switch":
                 out += [f"  Outgoing access list is {i.access_out or 'not set'}",
                         f"  Inbound  access list is {i.access_in or 'not set'}"]
         else:
@@ -99,6 +99,8 @@ def ip_interface(d: "CiscoDevice", name: str | None = None) -> str:
 def _hardware(i: Interface) -> str:
     if isinstance(i, (Loopback, Null, Tunnel)):
         return "Unknown" if isinstance(i, Null) else type(i).__name__
+    if i.name.startswith("Dot11Radio"):
+        return "802.11 Radio"
     return "EtherSVI" if isinstance(i, Svi) else "EtherChannel" if isinstance(i, PortChannel) else "Gigabit Ethernet"
 
 

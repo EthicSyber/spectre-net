@@ -313,7 +313,8 @@ class SpanningTree:
         for vlan in sorted(wanted):
             if vlan not in self.instances:
                 self.instances[vlan] = kind(self, vlan)
-            self.instances[vlan].sync([p for p in bridge.ports if p.is_up and p.carries(vlan)])
+            self.instances[vlan].sync([p for p in bridge.ports if p.is_up and p.carries(vlan)
+                                       and not p.wireless])
 
     def reset(self) -> None:
         for instance in self.instances.values():
@@ -321,7 +322,7 @@ class SpanningTree:
         self.instances.clear()
 
     def state(self, port: Port, vlan: int) -> str:
-        if vlan in self.disabled:
+        if vlan in self.disabled or port.wireless:  # nothing beyond the radio can make a loop
             return "forwarding"
         instance = self.instances.get(vlan)
         entry = instance.ports.get(port) if instance else None

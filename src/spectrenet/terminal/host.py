@@ -19,6 +19,7 @@ from ..packets.dns import TYPES
 from ..services.dns import reverse_name
 from ..stack import ArpEntry
 from ..tools import PingReply, TraceResult
+from . import wifi
 from .base import Terminal, table
 
 if TYPE_CHECKING:
@@ -75,7 +76,10 @@ class HostTerminal(Terminal):
             "ipconfig": (self._ipconfig, "show interfaces, Windows style (/all /renew /release /flushdns)"),
             "dhclient": (self._dhclient, "get an address by DHCP (-r to release)"),
             "arp": (self._arp, "show the IP to MAC table (-a), or delete an entry (-d)"),
-            "netsh": (self._netsh, "netsh interface ipv6 show neighbors"),
+            "netsh": (self._netsh, "netsh interface ipv6 show neighbors, or netsh wlan for Wi-Fi"),
+            "nmcli": (lambda args: wifi.nmcli(self.device, args), "Wi-Fi: nmcli dev wifi [connect NAME ...]"),
+            "iw": (lambda args: wifi.iw(self.device, args), "the wireless card in detail (iw dev wlan0 link)"),
+            "iwconfig": (lambda args: wifi.iwconfig(self.device, args), "the same, briefly"),
             "route": (self._route, "show the routing table"),
             "netstat": (self._netstat, "show connections and listening ports (-r for routes)"),
             "ss": (self._netstat, "the same as netstat"),
@@ -114,7 +118,9 @@ class HostTerminal(Terminal):
         if not self.device.powered:
             return "The computer is switched off."
         try:
-            words = line.split() if self.windows else shlex.split(line)
+            quoted = line.split()[0].lower().startswith("netsh")
+            words = (wifi.words(line) if quoted else line.split()) if self.windows \
+                else shlex.split(line)
         except ValueError as exc:
             return f"bash: syntax error: {exc}"
         name = words[0].lower() if self.windows else words[0]
@@ -513,9 +519,11 @@ class HostTerminal(Terminal):
 
     def _netsh(self, args: list[str]) -> str:
         words = [a.lower() for a in args]
+        if words[:1] == ["wlan"]:
+            return wifi.netsh(self.device, args[1:])
         if len(words) != 4 or not all(full.startswith(w) and len(w) > 2 for w, full in zip(
                 words, ("interface", "ipv6", "show", "neighbors"))):
-            raise UsageError("use: netsh interface ipv6 show neighbors")
+            raise UsageError("use: netsh interface ipv6 show neighbors, or netsh wlan show interfaces")
         out = []
         for number, i in enumerate(self.device.interfaces.values(), 1):
             rows = [("Internet Address", "Physical Address", "Type"), ("-" * 44, "-" * 17, "-" * 11)]
@@ -618,7 +626,8 @@ class HostTerminal(Terminal):
             out += [field("Host Name", d.hostname), field("Primary Dns Suffix", d.resolver.domain),
                     field("IP Routing Enabled", "No"), ""]
         for i in d.interfaces.values():
-            out += ["", f"Ethernet adapter {self._adapter(i)}:", ""]
+            kind = "Wireless LAN" if i.wireless else "Ethernet"
+            out += ["", f"{kind} adapter {self._adapter(i)}:", ""]
             if not i.is_up:
                 out.append(field("Media State", "Media disconnected"))
             out.append(field("Connection-specific DNS Suffix", d.resolver.domain))
@@ -646,6 +655,8 @@ class HostTerminal(Terminal):
         return "\n".join(out)
 
     def _adapter(self, iface: Interface) -> str:
+        if iface.wireless:
+            return "Wi-Fi"
         index = iface.index if isinstance(iface, Port) else 0
         return "Ethernet" if index == 0 else f"Ethernet {index + 1}"
 

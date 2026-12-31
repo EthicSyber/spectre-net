@@ -9,7 +9,7 @@ below it and nothing else::
     ├── SimulationError      the simulated clock was misused or ran away
     ├── NetworkError         a packet could not be sent
     ├── TransportError       a TCP connection failed
-    ├── ServiceError         DNS, DHCP or a phone call failed
+    ├── ServiceError         DNS, DHCP, Wi-Fi or a phone call failed
     └── TerminalError        a typed command was not understood
 
 Every error carries a stable ``code``, a ``details`` dict and an optional
@@ -280,6 +280,21 @@ class DhcpError(ServiceError):
 class DhcpTimeoutError(DhcpError):
     """No DHCP server answered."""
     code = "service.dhcp.timeout"
+
+
+class WirelessError(ServiceError):
+    """A wireless connection could not be made."""
+    code = "service.wifi"
+
+
+class NetworkNotHeardError(WirelessError):
+    """No network with that name is in range."""
+    code = "service.wifi.not_heard"
+
+
+class SignInError(WirelessError):
+    """The network refused the password or login."""
+    code = "service.wifi.sign_in"
 
 
 class VoiceError(ServiceError):

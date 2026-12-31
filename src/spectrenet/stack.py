@@ -78,7 +78,8 @@ class IPStack(RoutingTable):
         new = None if address is None else to_host_interface(address)
         if new:
             for other in self.interfaces:
-                if other is not iface and other.address.network.overlaps(new.network):
+                if other is not iface and other.address.network.overlaps(new.network) \
+                        and (self.forwarding or not (iface.wireless or other.wireless)):  # laptops do both at once
                     raise AddressOverlapError(f"{new.network} overlaps with {other.name}",
                                               network=new.network, interface=other.name)
         self._forget(iface)

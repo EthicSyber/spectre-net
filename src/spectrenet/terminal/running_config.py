@@ -29,12 +29,12 @@ def vlan_ranges(vlans: Iterable[int]) -> str:
 
 
 def running_config(device: "CiscoDevice") -> str:
-    from . import ipv6, routing
+    from . import ipv6, routing, wireless
     lines = ["!", "version 15.2", "!", f"hostname {device.hostname}", "!"]
     bridge = getattr(device, "bridge", None)
-    if device.kind == "layer3switch" and device.stack.forwarding:
+    if device.like == "layer3switch" and device.stack.forwarding:
         lines += ["ip routing", "!"]
-    if device.kind == "router" and not device.stack.forwarding:
+    if device.like == "router" and not device.stack.forwarding:
         lines += ["no ip routing", "!"]
     if device.resolver.domain:
         lines.append(f"ip domain-name {device.resolver.domain}")
@@ -92,7 +92,8 @@ def running_config(device: "CiscoDevice") -> str:
                 lines.append(" shutdown")
     if bridge:
         lines += _protection(device)
-    if device.kind != "switch":
+    lines += wireless.running(device)
+    if device.like not in ("switch", "ap"):
         from .voice import running
         lines += running(device)
     lines.append("!")
@@ -101,13 +102,13 @@ def running_config(device: "CiscoDevice") -> str:
     for iface in sorted(
         device.interfaces.values(), key=lambda i: 2 if isinstance(i, Tunnel) else 1 - isinstance(i, PortChannel)
     ):
-        if isinstance(iface, Null):
+        if isinstance(iface, Null) or iface.name == "Capwap0":
             continue
         lines += [f"interface {iface.name}", *(" " + line for line in _interface(device, iface)), "!"]
     for route in device.stack.static_routes:
         if route.source != "S":
             continue
-        if device.kind == "switch" and route.network.prefixlen == 0 and route.next_hop:
+        if device.like in ("switch", "ap") and route.network.prefixlen == 0 and route.next_hop:
             lines.append(f"ip default-gateway {route.next_hop}")
             continue
         via = " ".join(str(v) for v in (route.interface and route.interface.name, route.next_hop) if v)
@@ -122,7 +123,7 @@ def running_config(device: "CiscoDevice") -> str:
 
 
 def _nat(device: "CiscoDevice") -> list[str]:
-    if device.kind != "router":
+    if device.like != "router":
         return []
     nat, start = device.stack.gate.nat, "ip nat inside source"
     out = [f"ip nat translation {name} {seconds}" for name, seconds in nat.timeouts.items()
@@ -154,7 +155,7 @@ def _access_lists(device: "CiscoDevice") -> list[str]:
 
 
 def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
-    from . import ipv6, routing
+    from . import ipv6, routing, wireless
     out = []
     if iface.description:
         out.append(f"description {iface.description}")
@@ -185,8 +186,9 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
             out.append(f"spanning-tree port-priority {iface.stp_priority}")
         out += _security(iface) + _guard(iface)
     else:
-        if isinstance(iface, Port) and device.kind == "layer3switch":
+        if isinstance(iface, Port) and device.like == "layer3switch":
             out.append("no switchport")
+        out += wireless.running_interface(device, iface)
         if iface.name in device.dhcp_clients:
             out.append("ip address dhcp")
         elif iface.address:
@@ -211,7 +213,7 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
         out.append(f"channel-group {iface.member.channel.number} mode {iface.member.mode}")
     if iface.mtu != (1476 if isinstance(iface, Tunnel) else 1500):
         out.append(f"ip mtu {iface.mtu}")
-    default_down = isinstance(iface, Port) and device.kind == "router" or isinstance(iface, Svi) and iface.vlan == 1
+    default_down = isinstance(iface, Port) and device.like == "router" or isinstance(iface, Svi) and iface.vlan == 1
     if not iface.admin_up:
         out.append("shutdown")
     elif default_down:

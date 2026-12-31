@@ -41,7 +41,7 @@ def _options(text: str, flags: tuple[str, ...], numbers: dict[str, tuple[int, in
 
 def commands(t: "CiscoTerminal") -> dict[str, list[Command]]:
     d = t.device
-    if d.kind not in ROUTED.split(","):
+    if d.like not in ROUTED.split(","):
         return {}
     out: dict[str, list[Command]] = {}
     for part in (_ospf(t), _bgp(t), _policy(t), _gateways(t), _tunnels(t)):
@@ -581,7 +581,7 @@ def _gateways(t: "CiscoTerminal") -> dict[str, list[Command]]:
 # --- tunnels ---------------------------------------------------------------------
 def _tunnels(t: "CiscoTerminal") -> dict[str, list[Command]]:
     d = t.device
-    if d.kind != "router":
+    if d.like != "router":
         return {}
 
     def tunnel(name: str, value: Any) -> None:

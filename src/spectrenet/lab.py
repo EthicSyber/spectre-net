@@ -11,12 +11,15 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any
 
+from .access_point import AccessPoint
 from .addresses import Mac
 from .appliances import Appliance, Camera, Printer
+from .controller import RadioPlan, WirelessController
 from .devices import KINDS as MAIN_KINDS
 from .devices import PC, CiscoDevice, Device, Switch
 from .errors import SpectreError, ConfigurationError
 from .firewall import Firewall
+from .gadgets import Microwave, Smartphone
 from .home import HomeRouter
 from .interfaces import Interface
 from .link import Link
@@ -24,11 +27,13 @@ from .network import Network
 from .phones import Phone
 from .plain import Hub, MediaConverter, PlainDevice, PowerInjector, UnmanagedSwitch
 from .services import DhcpPool
+from .wlan import Profile
 from .services.voice import Line, PhoneEntry
 
 VERSION = 1
 KINDS = {**MAIN_KINDS, **{c.kind: c for c in (Hub, UnmanagedSwitch, MediaConverter, Printer, Camera, Phone, Firewall,
-                                           HomeRouter, PowerInjector)}}
+                                           HomeRouter, PowerInjector, Smartphone, Microwave, AccessPoint,
+                                           WirelessController)}}
 
 
 def network_to_dict(net: Network) -> dict[str, Any]:
@@ -39,13 +44,15 @@ def network_to_dict(net: Network) -> dict[str, Any]:
         "devices": [_device_to_dict(d) for d in net.devices.values()],
         "links": [{"a": f"{c.a.device.name}:{c.a.name}", "b": f"{c.b.device.name}:{c.b.name}",
                    "plugged": c.plugged, **c.settings} for c in net.links],
+        "places": {name: list(net.air.where(name)) for name in net.devices if name in net.air.spots},
+        "walls": [[w.x1, w.y1, w.x2, w.y2, w.material] for w in net.air.walls],
     }
 
 
 def _device_to_dict(device: Device) -> dict[str, Any]:
     data: dict[str, Any] = {"name": device.name, "kind": device.kind, "mac": str(device.base_mac),
                             "powered": device.switched_on, "ports": [p.name for p in device.ports]}
-    if isinstance(device, (PlainDevice, Appliance, HomeRouter)):
+    if isinstance(device, (PlainDevice, Appliance, HomeRouter, AccessPoint)):
         data["options"] = device.options
     if isinstance(device, Switch) and device.supply:
         data["poe"] = device.supply.budget
@@ -53,6 +60,8 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
         data["config"] = device.running_config
         if device.startup_config is not None:
             data["startup_config"] = device.startup_config
+        if isinstance(device, WirelessController):
+            data["radios"] = [[*key, plan.channel, plan.width, plan.power] for key, plan in device.plans.items()]
     elif isinstance(device, PC):
         data.update(
             hostname=device.hostname,
@@ -84,6 +93,10 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
             hosts={name: str(ip) for name, ip in device.resolver.hosts.items()},
             hosts6={name: str(ip) for name, ip in device.resolver.hosts6.items()},
         )
+        if device.wifi:
+            card = device.wifi
+            data["wifi"] = {"wish": card.wish, "profiles": [
+                [p.ssid, p.password, p.user, p.hidden, p.band, p.auto] for p in card.profiles]}
         if device.dhcp_server:
             data["dhcp_server"] = {
                 "pools": [{"name": p.name, "network": str(p.network),
@@ -96,6 +109,10 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
         data["dns_server"] = {
             "forwarder": str(device.dns_server.forwarder) if device.dns_server.forwarder else None,
             "records": [[r.name, r.type, r.value, r.ttl] for r in device.dns_server.records]}
+    if device.radius_server:
+        server = device.radius_server
+        data["radius_server"] = {"secret": server.secret, "clients": {str(ip): s for ip, s in server.clients.items()},
+                                 "users": [[name, p.password, p.vlan] for name, p in server.users.items()]}
     if device.call_server and not isinstance(device, CiscoDevice):
         server = device.call_server
         data["call_server"] = {
@@ -124,6 +141,10 @@ def network_from_dict(data: dict[str, Any]) -> Network:
         net = Network(data.get("seed", 0), data.get("event_limit", 200_000))
         for entry in data["devices"]:
             net.add(_device_from_dict(entry), mac=entry["mac"])
+        for name, (x, y) in data.get("places", {}).items():
+            net.place(name, x, y)
+        for wall in data.get("walls", []):
+            net.wall(*wall)
         for entry in data["links"]:
             link = net.connect(entry["a"], entry["b"], **{k: entry[k] for k in Link.SETTINGS if k in entry})
             if not entry.get("plugged", True):
@@ -150,15 +171,24 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
     if issubclass(kind, PC):
         if issubclass(kind, Appliance):
             device = kind(data["name"], None, **data["options"])
+        elif issubclass(kind, Smartphone):
+            device = kind(data["name"])
         else:
-            device = PC(data["name"], os=data["os"], interfaces=0)
+            device = kind(data["name"], os=data["os"])
+            device.interfaces.clear()
+            device.dhcp_clients.clear()
             for name in data["ports"]:
                 device.add_port(name)
+            if "wifi" in data:
+                device.add_wifi(next(n for n in data["interfaces"] if n not in data["ports"]))
+        if "wifi" in data:
+            card = device.wifi
+            card.profiles = [Profile(*p) for p in data["wifi"]["profiles"]]
+            card.wish = data["wifi"]["wish"]
         device.hostname = data["hostname"]
         for name, settings in data["interfaces"].items():
             device.interface(name).admin_up = settings["up"]
-            if settings["address"]:
-                device.set_ip(name, settings["address"])
+            device.set_ip(name, settings["address"])
             if "ipv6" in settings:  # labs from before 0.6.0 lack it, and get what a new PC has
                 iface, saved = device.interface(name), settings["ipv6"]
                 iface.v6.autoconf, iface.v6.enabled = saved["auto"], saved["enabled"]
@@ -177,14 +207,22 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
             for pool in data["dhcp_server"]["pools"]:
                 server.add_pool(DhcpPool.make(**pool))
     else:
-        extra = {"poe": data["poe"]} if data.get("poe") else {}
+        extra = {"poe": data["poe"]} if data.get("poe") else data.get("options", {})
         device = kind(data["name"], data["ports"], **extra)
         device.configure(data["config"], saved=True)
         device.startup_config = data.get("startup_config")
+        for name, band, *plan in data.get("radios", []):
+            device.plans[name, band] = RadioPlan(*plan)
     if "dns_server" in data:
         server = device.serve_dns(forwarder=data["dns_server"]["forwarder"])
         for name, type_, value, ttl in data["dns_server"]["records"]:
             server.add(name, value, type_, ttl, ptr=False)
+    if "radius_server" in data:
+        saved = data["radius_server"]
+        server = device.serve_radius(secret=saved["secret"])
+        server.clients = {IPv4Address(ip): secret for ip, secret in saved["clients"].items()}
+        for name, password, vlan in saved["users"]:
+            server.add(name, password, vlan)
     if "call_server" in data:
         saved, voice = data["call_server"], device.serve_voice()
         voice.set_address(IPv4Address(saved["address"]) if saved["address"] else None)

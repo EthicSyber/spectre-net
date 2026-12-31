@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 
 from .appliances import Printer
 from .errors import ConfigurationError, SpectreError
+from .gadgets import Microwave
 from .home import HomeRouter
+from .devices import PC
 from .labs import LABS
 from .network import Network
 from .phones import Phone
@@ -22,6 +25,13 @@ HELP = """Lab commands:
   forward ROUTER PORT NAME [PORT]
                           let the internet reach a PC behind a home router, such as
                           "forward home 8080 pc1 80"; "forward home 8080 off" stops it
+  join NAME NETWORK [PASSWORD] [USER]
+                          take a laptop or smartphone to a wireless network; put quotes
+                          around names with spaces. "leave NAME" disconnects it
+  walk NAME X Y           carry a device to another place (in metres) and wait until it is there;
+                          "place NAME X Y" puts it there at once
+  map                     where everything wireless is, and how well it hears its access point
+  heat NAME [SECONDS]     start a microwave oven
   refill NAME             give a printer paper and toner
   unplug A B / plug A B   pull a cable out, or put it back
   connect A B             add a cable, such as "connect laptop sw1:g0/3"
@@ -32,7 +42,8 @@ HELP = """Lab commands:
   fix                     undo every fault
   wait SECONDS            let simulated time pass
   capture FILE.pcap       record everything, or add a NAME for what one device
-                          sees; "capture stop" writes the file for Wireshark
+                          sees, or "air" for the raw radio; "capture stop" writes
+                          the file for Wireshark
   save FILE.json          save the whole lab
   quit"""
 
@@ -55,7 +66,10 @@ class Shell:
             if self.current.closed:
                 self.current.closed, self.current = False, None
             return out
-        words = line.split()
+        try:
+            words = shlex.split(line)
+        except ValueError:
+            words = line.split()
         if not words:
             return ""
         try:
@@ -92,6 +106,17 @@ class Shell:
             printer.refill()
         elif word in ("call", "dial", "hangup"):
             return self._call(word, *args)
+        elif word in ("join", "leave"):
+            return self._wifi(word, *args)
+        elif word in ("walk", "place"):
+            return self._move(word, args[0], float(args[1]), float(args[2]))
+        elif word == "map":
+            return self._map()
+        elif word == "heat":
+            oven = net[args[0]]
+            if not isinstance(oven, Microwave):
+                return f"{oven.name} is not a microwave oven."
+            oven.start(float(args[1]) if len(args) > 1 else 120.0)
         elif word == "forward":
             self._forward(*args)
         elif word in ("unplug", "plug"):
@@ -115,7 +140,9 @@ class Shell:
             return f"It is now {net.now:.1f} seconds."
         elif word == "capture":
             if args[0] != "stop":
-                self.capture = (net.capture(args[1] if len(args) > 1 else None), args[0])
+                where = args[1] if len(args) > 1 else None
+                recording = net.capture_air() if where == "air" and where not in net else net.capture(where)
+                self.capture = (recording, args[0])
                 return 'Recording. Type "capture stop" to write the file.'
             if not self.capture:
                 return "Nothing is being recorded."
@@ -127,6 +154,63 @@ class Shell:
         else:
             return HELP
         return "Done."
+
+    def _wifi(self, word: str, name: str, *args: str) -> str:
+        device = self.net[name]
+        if not isinstance(device, PC) or not device.wifi:
+            raise ConfigurationError(f"{name} has no wireless card")
+        if word == "leave":
+            device.leave()
+            self.net.run(0.1)
+            return "Done."
+        ssid, password, user = [*args, "", ""][:3]
+        old = next((p for p in device.wifi.profiles if p.ssid == ssid), None)
+        if old and not password:
+            password, user = old.password, old.user
+        device.join(ssid, password, user=user)
+        return self._hears(device)
+
+    @staticmethod
+    def _hears(device: PC) -> str:
+        card = device.wifi
+        if not card.network:
+            return f"{device.name} is not connected."
+        r = card.network.radio
+        return (f"{device.name} is on {card.network.ssid.name}, through {r.device.name} at {r.band:g} GHz, "
+                f"{card.signal:.0f} dBm, {card.speed / 1e6:.0f} Mbit/s, address {card.ip or 'none yet'}.")
+
+    def _move(self, word: str, name: str, x: float, y: float) -> str:
+        device = self.net[name]
+        if word == "place":
+            self.net.place(device, x, y)
+            self.net.run(5)
+        else:
+            roams = device.wifi.roams if isinstance(device, PC) and device.wifi else 0
+            self.net.run(self.net.walk(device, x, y) + 2)
+            if isinstance(device, PC) and device.wifi and device.wifi.roams > roams:
+                return self._hears(device) + f" It changed access point {device.wifi.roams - roams} time(s) on the way."
+        return self._hears(device) if isinstance(device, PC) and device.wifi else "Done."
+
+    def _map(self) -> str:
+        """A line for everything with a radio, and everything that was given a place."""
+        air, out = self.net.air, []
+        radios = {r.device.name for r in air.radios}
+        for d in self.net.devices.values():
+            if d.name not in radios and d.name not in air.spots:
+                continue
+            x, y = air.where(d)
+            line = f"{d.name:<12}{f'({x:.0f}, {y:.0f})':<13}"
+            card = d.wifi if isinstance(d, PC) else None
+            if card and card.network:
+                r = card.network.radio
+                line += f"{card.network.ssid.name} through {r.device.name}, {r.band:g} GHz, {card.signal:.0f} dBm"
+            elif card:
+                line += "not connected"
+            else:
+                line += ", ".join(f"channel {r.channel}" for r in air.radios if r.device is d and r.on)
+            out.append(line.rstrip())
+        out += [f"{w.material:<12}({w.x1:g}, {w.y1:g}) to ({w.x2:g}, {w.y2:g})" for w in air.walls]
+        return "\n".join(out) or "Nothing here is wireless."
 
     def _phone(self, name: str) -> Phone:
         phone = self.net[name]

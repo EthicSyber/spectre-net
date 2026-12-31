@@ -105,6 +105,12 @@ def _ip6(text: str) -> IPv6Address:
     return IPv6Address(text)
 
 
+def _dbm(text: str) -> int:
+    if not re.fullmatch(r"-1|\d{1,2}", text) or int(text) > 23:
+        raise ValueError
+    return int(text)
+
+
 PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "ip": (_ip, "A.B.C.D"), "mask": (_mask, "A.B.C.D  mask"), "word": (str, "WORD"),
     "line": (str, "LINE"), "iface": (_interface, "Interface name"), "vlan": (_number(1, 4094), "<1-4094>"),
@@ -139,6 +145,9 @@ PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "weight": (_number(0, 65535), "<0-65535>  weight"), "paths": (_number(1, 32), "<1-32>"),
     "seconds0": (_number(0, 65535), "<0-65535>  seconds"), "mbits": (_number(1, 4294967), "<1-4294967>  Mbit/s"),
     "mtu6": (_number(1280, 1500), "<1280-1500>"), "rainterval": (_number(4, 1800), "<4-1800>  seconds"),
+    "channel": (_number(1, 165), "<1-165>  channel"), "dbm": (_dbm, "<-1 - 23>  dBm"),
+    "wlanid": (_number(1, 4096), "<1-4096>  WLAN ID"), "txlevel": (_number(1, 8), "<1-8>  power level, 1 is the most"),
+    "stations": (_number(1, 255), "<1-255>  clients"),
     "ralifetime": (_number(0, 9000), "<0-9000>  seconds"),
 }
 
@@ -170,8 +179,10 @@ def tokenize(line: str, virtual: bool = False) -> list[Token]:
     out: list[Token] = []
     for token in tokens:
         if virtual and out and token.text.isdigit() and re.fullmatch(
-                r"lo(o(p(b(a(ck?)?)?)?)?)?|tu(n(n(el?)?)?)?|vl(an?)?|po(r(t(-channel)?)?)?", out[-1].text.lower()):
-            out[-1] = Token(out[-1].text + token.text, out[-1].column)
+                r"lo(o(p(b(a(ck?)?)?)?)?)?|tu(n(n(el?)?)?)?|vl(an?)?|"
+                r"po(r(t(-channel)?)?)?|bvi?|do(t(11(r(a(d(io?)?)?)?)?)?)?",
+                out[-1].text.lower()):
+            out[-1] = Token(out[-1].text + " " * out[-1].text.endswith("1") + token.text, out[-1].column)
         elif out and re.fullmatch(r"\d+(/\d+)+(\.\d+)?", token.text) and out[-1].text.isalpha() \
                 and any(w.startswith(out[-1].text.lower()) for w in _KIND_WORDS):
             out[-1] = Token(out[-1].text + token.text, out[-1].column)

@@ -121,6 +121,7 @@ class RoutingTable:
         Among equally good routes each destination sticks to one, as routers share out traffic.
         """
         ways = [found for found in map(self._resolve, self._matching(dst)) if found]
+        ways = [way for way in ways if not way[0].wireless] or ways  # a cable is better than the air
         if not ways:
             raise NoRouteError(f"{self.device.name} has no route to {dst}", device=self.device.name, dst=dst)
         interface, hop = ways[zlib.crc32(dst.packed) % len(ways)] if len(ways) > 1 else ways[0]

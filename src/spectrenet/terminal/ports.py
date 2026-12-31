@@ -21,7 +21,7 @@ SWITCHES = "switch,layer3switch"
 
 def commands(t: "CiscoTerminal", parse_vlans: Callable[[str], set[int]]) -> dict[str, list[Command]]:
     d = t.device
-    if d.kind not in SWITCHES.split(","):
+    if d.like not in SWITCHES.split(","):
         return {}
     bridge = d.bridge
     guard, mirror, qos, recovery = bridge.snooping, bridge.mirror, bridge.qos, d.recovery

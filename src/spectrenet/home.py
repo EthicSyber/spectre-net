@@ -13,6 +13,8 @@ from .interfaces import Interface, Port
 from .packets import ICMP, TCP, UDP, DnsQuestion, DnsRecord, Ethernet, IPv4
 from .packets.dns import NOERROR, NXDOMAIN, SERVFAIL
 from .plain import Learner
+from .wifi import Cells, RadioPort, Ssid, Station
+from .services.radius import RadiusClient
 from .services import DhcpPool, DnsServer
 
 if TYPE_CHECKING:
@@ -165,13 +167,17 @@ class HomeRouter(Learner):
     def __init__(self, name: str, lan: str = "192.168.1.1/24", wan: str | None = "dhcp",
                  gateway: str | None = None, dns: "str | list[str] | None" = None, *,
                  ports: "int | list[str]" = 4, answer_ping: bool = False, dmz_host: str | None = None,
-                 forwards: Iterable[tuple[str, int, str, int]] = ()) -> None:
+                 forwards: Iterable[tuple[str, int, str, int]] = (), wifi: str | None = None, password: str = "",
+                 security: str | None = None) -> None:
         super().__init__(name)
         self.stack.gate = self.gate = HomeGate(self)
         self.wan = self.add_port("wan")
         for port_name in [f"lan{n}" for n in range(1, ports + 1)] if isinstance(ports, int) else ports:
             self.add_port(port_name)
         self.lan = self.interfaces["lan"] = Lan(self, "lan")
+        self.cells = Cells(self, RadiusClient(self))
+        if wifi:
+            self.set_wifi(wifi, password, security)
         self.forwards: dict[tuple[str, int], Endpoint] = {}
         self.dmz_host: IPv4Address | None = None
         self.answer_ping = answer_ping
@@ -189,6 +195,19 @@ class HomeRouter(Learner):
         self.expose(dmz_host)
 
     # --- settings ----------------------------------------------------------
+    def set_wifi(self, name: str | None, password: str = "", security: str | None = None) -> None:
+        """Name the wireless network and choose its password (WPA2 unless told otherwise). None switches Wi-Fi off."""
+        ssid = Ssid(name, security or ("wpa2" if password else "open"), password) if name else None
+        if ssid and ssid.security == "wpa2-enterprise":
+            raise ConfigurationError(f"{self.name} cannot check company logins")
+        if ssid and not self.cells.ports:
+            for n, band in enumerate((2.4, 5)):
+                radio = self.interfaces[f"wlan{n}"] = RadioPort(self, f"wlan{n}", 0x30 + n, band)
+                if self.network:
+                    radio.refresh()
+        self.cells.ssids = {ssid.name: ssid} if ssid else {}
+        self.cells.sync()
+
     def set_lan(self, address: str) -> None:
         """Change the home network. Devices get new addresses when their leases run out or they reconnect."""
         new = to_host_interface(address)
@@ -229,12 +248,14 @@ class HomeRouter(Learner):
 
     @property
     def options(self) -> dict[str, Any]:
-        resolver = self.resolver
+        resolver, wifi = self.resolver, next(iter(self.cells.ssids.values()), None)
         return {"lan": str(self.lan.address),
                 "wan": "dhcp" if "wan" in self.dhcp_clients else str(self.wan.address) if self.wan.address else None,
                 "gateway": next((str(r.next_hop) for r in self.stack.static_routes if r.source == "S"), None),
                 "dns": [] if resolver.from_dhcp else [str(s) for s in resolver.servers],
                 "answer_ping": self.answer_ping, "dmz_host": str(self.dmz_host) if self.dmz_host else None,
+                "wifi": wifi.name if wifi else None, "password": wifi.password if wifi else "",
+                "security": wifi.security if wifi else None,
                 "forwards": [[protocol, port, str(ip), to] for (protocol, port), (ip, to) in self.forwards.items()]}
 
     # --- the built-in switch -----------------------------------------------
@@ -255,14 +276,39 @@ class HomeRouter(Learner):
     def handle_frame(self, port: Port, frame: Ethernet) -> None:
         if port is self.wan:
             super().handle_frame(port, frame)
-        elif self.learn(port, frame):
+            return
+        moved = self.cells.find(frame.src)
+        if moved:
+            moved.network.remove(moved, "plugged in with a cable")
+        if self.learn(port, frame):
             if frame.dst == self.lan.mac or frame.dst.is_group:
                 if frame.vlan is None:
                     self.stack.receive(self.lan, frame.ethertype, frame.payload, broadcast=frame.dst.is_group)
             if frame.dst != self.lan.mac:
                 self.switch(port, frame)
 
-    def switch(self, came_in: Port | None, frame: Ethernet) -> None:
+    def attached(self) -> None:
+        super().attached()
+        self.cells.attached()
+
+    def from_air(self, station: Station, frame: Ethernet) -> None:
+        if frame.dst == self.lan.mac or frame.dst.is_group:
+            self.stack.receive(self.lan, frame.ethertype, frame.payload, broadcast=frame.dst.is_group)
+        if frame.dst != self.lan.mac:
+            self.switch(station, frame)
+
+    def station_ready(self, station: Station) -> None:
+        self.mac_table.pop(station.mac, None)
+
+    def radio_changed(self, port: RadioPort) -> None:
+        """Nor here."""
+
+    def station_gone(self, station: Station) -> None:
+        """Nothing to tell anybody."""
+
+    def switch(self, came_in: "Port | Station | None", frame: Ethernet) -> None:
+        if self.cells.to_air(frame, None, came_in if isinstance(came_in, Station) else None):
+            return
         known = None if frame.dst.is_group else self.lookup(frame.dst)
         for port in [known] if known else self.ports[1:]:
             if port is not came_in and port.is_up:
@@ -282,6 +328,10 @@ class HomeRouter(Learner):
         conns = len(list(self.gate.connections))
         out = [f"Internet  {where}", f"Home      {self.lan.address}",
                "Sockets   " + ", ".join(f"{p.name} {'up' if p.is_up else 'down'}" for p in self.ports)]
+        for port in self.cells.ports:
+            if port.radio.on:
+                out.append(f"Wi-Fi     {port.networks[0].ssid.name}, {port.band:g} GHz, channel {port.radio.channel}, "
+                           f"{len(port.networks[0].stations)} connected")
         leases = self.dhcp_server.active()
         out += [f"Device    {b.ip!s:<16}{b.mac}  {b.hostname}".rstrip() for b in leases]
         out += [f"Forward   {protocol} port {port} to {ip}:{to}"
@@ -302,5 +352,6 @@ class HomeRouter(Learner):
                  f"From a PC at home, open http://{self.lan.ip}/ with curl.")
 
     def power_off(self) -> None:
+        self.cells.reset()
         super().power_off()
         self.mac_table.clear()

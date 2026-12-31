@@ -13,7 +13,7 @@ from .clock import Clock
 from .discovery import Discovery
 from .errors import (SpectreError, ConfigurationError, DeviceNotAttachedError, DnsError, InterfaceError,
                      NameNotFoundError, NetworkError, NoFreeInterfaceError, PacketDecodeError, PacketError,
-                     TcpTimeoutError, TransportError, UnknownInterfaceError)
+                     TcpTimeoutError, TransportError, UnknownInterfaceError, WirelessError)
 from .interfaces import Interface, Loopback, Null, Port, PortChannel, SubInterface, Svi, full_name
 from .packets import DhcpMessage, DnsRecord, Ethernet, UdpDatagram
 from .packets.lacp import ETH_SLOW, SLOW_MAC
@@ -29,6 +29,7 @@ from .recovery import Recovery
 from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, HttpServer, Resolver
 from .services.dns import reverse_name
 from .services.dhcp import relay
+from .services.radius import RadiusServer
 from .services.printing import print_document
 from .services.rtsp import StreamResult, watch
 from .services.voice import CallServer
@@ -36,6 +37,7 @@ from .routing import RoutingTable
 from .stack import IPStack
 from .tcp import TcpConnection
 from .tunnels import Tunnel
+from .wlan import Heard, Profile, WlanPort
 from .tools import Ping, PingResult, Traceroute, TraceResult
 
 if TYPE_CHECKING:
@@ -80,6 +82,7 @@ class Device:
         self.dhcp_server: DhcpServer | None = None
         self.dns_server: DnsServer | None = None
         self.call_server: CallServer | None = None
+        self.radius_server: RadiusServer | None = None
         self.discovery: "Discovery | None" = None
         self.http_servers: dict[int, HttpServer] = {}
         self._dhcp_socket: Any = None
@@ -240,6 +243,8 @@ class Device:
             self.stack.reset()
             for client in self.dhcp_clients.values():
                 client.stop(release=False)
+            if self.radius_server:
+                self.radius_server.reset()
             self.resolver.cache.clear()
             if self.call_server:
                 self.call_server.reset()
@@ -403,6 +408,16 @@ class Device:
             self.call_server.add(number, phone)
         return self.call_server
 
+    def serve_radius(self, users: "dict[str, str] | None" = None, secret: str = "") -> RadiusServer:
+        """Start a login server for company Wi-Fi. ``users`` maps names to passwords. Access points need ``secret``."""
+        if not self.radius_server:
+            self.radius_server = RadiusServer(self)
+        if secret:
+            self.radius_server.secret = secret
+        for name, password in (users or {}).items():
+            self.radius_server.add(name, password)
+        return self.radius_server
+
     def serve_http(self, pages: dict[str, str] | None = None, port: int = 80) -> HttpServer:
         self.http_servers[port] = HttpServer(self, pages, port)
         return self.http_servers[port]
@@ -534,7 +549,8 @@ class PC(Device):
 
     def __init__(self, name: str, ip: str | None = None, gateway: str | None = None,
                  dns: "str | list[str] | None" = None, *, os: str = "linux", interfaces: int = 1,
-                 ip6: str | None = None, gateway6: str | None = None, ipv6: bool | None = None) -> None:
+                 ip6: str | None = None, gateway6: str | None = None, ipv6: bool | None = None,
+                 wifi: bool = False) -> None:
         if os not in ("linux", "windows"):
             raise ConfigurationError(f"os must be 'linux' or 'windows', not {os!r}")
         self.os = os
@@ -544,16 +560,77 @@ class PC(Device):
         super().__init__(name)
         for number in range(interfaces):
             self.add_port(f"eth{number}")
+        if wifi:
+            self.add_wifi()
+        first = "eth0" if interfaces else "wlan0"
         if ip:
-            self.set_ip("eth0", ip)
+            self.set_ip(first, ip)
         if ip6:
-            self.add_ip6("eth0", ip6)
+            self.add_ip6(first, ip6)
         if gateway:
             self.set_gateway(gateway)
         if gateway6:
             self.set_gateway(gateway6)
         if dns:
             self.set_dns(*([dns] if isinstance(dns, str) else dns))
+
+    # --- wireless ------------------------------------------------------------
+    @property
+    def wifi(self) -> "WlanPort | None":
+        """The wireless card, if there is one."""
+        return next((i for i in self.interfaces.values() if isinstance(i, WlanPort)), None)
+
+    def add_wifi(self, name: str = "wlan0") -> WlanPort:
+        """Fit a wireless card. It asks for an address by DHCP once it joins a network."""
+        if self.wifi or name in self.interfaces:
+            raise ConfigurationError(f"{self.name} already has {name}")
+        card = self.interfaces[name] = WlanPort(self, name)
+        card.v6.autoconf = self.ipv6
+        self.set_ip(name, "dhcp")
+        if self.network:
+            card.refresh()
+        return card
+
+    def _card(self) -> WlanPort:
+        if not self.wifi:
+            raise InterfaceError(f"{self.name} has no wireless card", hint=f"Fit one with {self.name}.add_wifi().")
+        return self.wifi
+
+    def join(self, ssid: str, password: str = "", *, user: str = "", band: float | None = None,
+             hidden: bool = False) -> None:
+        """Join a wireless network, and wait until that worked. It is remembered, and used whenever it is in range.
+
+        ``user`` is for company networks, where everybody has a login of their own. Before the device is
+        part of a network, this only notes down what to join.
+        """
+        card = self._card()
+        card.know(Profile(ssid, password, user, hidden, band))
+        if self.network is None:
+            return
+        card.join(ssid)
+        self._finish(lambda: card.settled)
+        if card.error:
+            raise card.error
+        if not card.network:
+            raise WirelessError(f"{self.name} did not join {ssid!r}")
+        if card.name in self.dhcp_clients:
+            self.clock.run(10, until=lambda: card.address is not None or not card.network)
+
+    def leave(self) -> None:
+        """Disconnect from the wireless network, and stay off it until told to join again."""
+        self._card().leave()
+
+    def scan(self) -> "list[Heard]":
+        """Which wireless networks are in range, strongest first. Listening takes two seconds."""
+        card = self._card()
+        if not card.ready:
+            raise WirelessError(f"The wireless card of {self.name} is off")
+        begun = self.clock.now
+        self.clock.run(30, until=lambda: card.state not in ("joining", "scanning") or card.scanned_at > begun)
+        if card.scanned_at <= begun:
+            card.scan()
+            self.clock.run(10, until=lambda: card.scanned_at > begun)
+        return card.scanned
 
     def print_to(self, printer: str, text: str, name: str = "document") -> None:
         """Send text to a network printer. A form feed ("\\f") starts a new page."""
@@ -589,6 +666,11 @@ class CiscoDevice(Device):
         self.policy = Policy()  # prefix lists and route maps
         if self.forwarding:
             self.stack.gate = RouterGate(self)
+
+    @property
+    def like(self) -> str:
+        """Whose commands it takes, if that is not what ``kind`` says."""
+        return self.kind
 
     def terminal(self) -> "Terminal":
         from .terminal import CiscoTerminal
@@ -634,9 +716,13 @@ class CiscoDevice(Device):
         Python warning for each.
         """
         terminal = self.terminal()
+        powered = self.powered
+        if self.network is None:
+            self.powered = True  # on the workbench, where even a device without a plug of its own can be set up
         try:
             terminal.configure(commands, saved)
         finally:
+            self.powered = powered
             terminal.close()
 
     @property
@@ -903,4 +989,19 @@ class Layer3Switch(Switch):
             self.bridge.set_port(port, switched=on)
 
 
-KINDS: dict[str, type[Device]] = {c.kind: c for c in (PC, Router, Switch, Layer3Switch)}
+class Laptop(PC):
+    """A PC with a wireless card beside its network socket."""
+
+    kind = "laptop"
+
+    def __init__(self, name: str, ssid: str | None = None, password: str = "", *, user: str = "", os: str = "linux",
+                 ip: str | None = None, ipv6: bool | None = None) -> None:
+        super().__init__(name, os=os, ipv6=ipv6, wifi=True)
+        self.set_ip("eth0", "dhcp")
+        if ip:
+            self.set_ip("wlan0", ip)
+        if ssid:
+            self.join(ssid, password, user=user)
+
+
+KINDS: dict[str, type[Device]] = {c.kind: c for c in (PC, Laptop, Router, Switch, Layer3Switch)}

@@ -14,7 +14,11 @@ from .packets.discovery import CDP_MAC, ETH_LLDP, decode_cdp, decode_lldp
 from .packets.ipv6 import NeighborMessage, RouterAdvert
 from .packets import bgp, ospf
 from .packets.bgp import BGP_PORT
+from .packets.capwap import CONTROL_PORT, DATA_PORT, Capwap, unload
+from .packets.capwap import NAMES as CAPWAP_NAMES
+from .packets.eapol import Eap
 from .packets.gateways import HSRP_PORT, VRRP, HsrpMessage, VrrpMessage
+from .packets.radius import CODES, EAP, RADIUS_PORT, USER, Radius
 from .packets.sip import SIP_PORT, Rtp, SipMessage
 from .packets.lacp import COLLECTING, ETH_SLOW, SYNC, Lacpdu
 from .packets.stp import IEEE_MAC, PVST_MAC, Bpdu
@@ -106,6 +110,17 @@ def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
                 op = ("hello", "coup", "resign")[hsrp.op]
                 return "HSRP", (f"{head}HSRPv0-{op}, state={hsrp.state.lower()} group={hsrp.group} addr={hsrp.ip} "
                                 f"hellotime={hsrp.hello}s holdtime={hsrp.hold}s priority={hsrp.priority}")
+            if RADIUS_PORT in (udp.sport, udp.dport):
+                radius = Radius.decode(udp.payload)
+                user = (radius.get(USER) or b"").decode("utf-8", "replace")
+                inside = f", {Eap.decode(radius.get(EAP)).text}" if radius.get(EAP) else ""
+                return "RADIUS", (f"{head}RADIUS, {CODES.get(radius.code, radius.code)}, id {radius.ident}"
+                                  + (f", user {user}" if user else "") + inside)
+            if CONTROL_PORT in (udp.sport, udp.dport):
+                control = Capwap.decode(udp.payload)
+                return "CAPWAP", f"{head}CAPWAP, {CAPWAP_NAMES.get(control.kind, control.kind)}, seq {control.seq}"
+            if DATA_PORT in (udp.sport, udp.dport):
+                return "CAPWAP", f"{head}CAPWAP data: {describe(unload(udp.payload)[0])[1]}"
             if SIP_PORT in (udp.sport, udp.dport):
                 return "SIP", f"{head}SIP: {SipMessage.decode(udp.payload).start}"
             if 69 in (udp.sport, udp.dport) and udp.payload[:2] == b"\0\1":
@@ -210,7 +225,9 @@ class Capture:
     def _record(self, event: "Event") -> None:
         if self._device not in (None, event.device) or self._interface not in (None, event.interface):
             return
-        frame = CapturedFrame(event.time, event.device, event.interface, event.raw)
+        self._keep(CapturedFrame(event.time, event.device, event.interface, event.raw))
+
+    def _keep(self, frame: CapturedFrame) -> None:
         if isinstance(self._only, str):
             wanted = frame.protocol in self._only.upper().split(",")
         else:

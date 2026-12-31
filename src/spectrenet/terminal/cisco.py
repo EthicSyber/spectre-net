@@ -19,7 +19,7 @@ from ..port_security import VIOLATIONS, PortSecurity
 from ..services.dhcp import DhcpPool
 from ..snooping import ArpList
 from ..tools import Ping, Traceroute
-from . import ipv6, messages, ports, routing, show, show_routing, voice
+from . import ipv6, messages, ports, routing, show, show_routing, voice, wireless
 from .base import Terminal
 from .parser import Command, complete, match
 from .rules import expected, parse_rule
@@ -61,7 +61,7 @@ class CiscoTerminal(Terminal):
     device: "CiscoDevice"
     console_events: tuple[str, ...] = (
         "link.*", "arp.conflict", "stp.bpduguard", "stp.native_mismatch", "stp.dispute", "security.violation",
-        "channel.*", "cdp.native_mismatch", "acl.logged", *messages.EVENTS)
+        "channel.*", "cdp.native_mismatch", "acl.logged", *messages.EVENTS, *wireless.EVENTS)
 
     def __init__(self, device: "CiscoDevice") -> None:
         super().__init__(device)
@@ -79,7 +79,7 @@ class CiscoTerminal(Terminal):
         self._offs: list[Callable[[], None]] = []
         if device.network:
             self._offs = [device.network.on(pattern, self._logged) for pattern in self.console_events]
-        self._tables = {mode: [c for c in table if c.on(device.kind)] for mode, table in self._every_command().items()}
+        self._tables = {mode: [c for c in table if c.on(device.like)] for mode, table in self._every_command().items()}
 
     def close(self) -> None:
         """Stop collecting console log messages."""
@@ -95,7 +95,8 @@ class CiscoTerminal(Terminal):
                   "arpacl": "(config-arp-nacl)#", "voip": "(conf-voi-serv)#", "voipsip": "(conf-serv-sip)#",
                   "vglobal": "(config-register-global)#", "vdn": "(config-register-dn)#",
                   "vpool": "(config-register-pool)#", "ospf": "(config-router)#",
-                  "bgp": "(config-router)#", "routemap": "(config-route-map)#", "track": "(config-track)#"}[self.mode]
+                  "bgp": "(config-router)#", "routemap": "(config-route-map)#", "track": "(config-track)#",
+                  **wireless.PROMPTS}[self.mode]
         return self.device.hostname + suffix
 
     def _logged(self, event: "Event") -> None:
@@ -154,6 +155,8 @@ class CiscoTerminal(Terminal):
         elif event.name == "stp.dispute":
             lines = [f"%SPANTREE-2-BLOCK_DISPUTE: Blocking {short_name(name)} on VLAN{event.vlan:04d}. "
                      "The neighbour does not hear this switch."]
+        elif event.name.startswith(("wifi.", "capwap.")):
+            lines = list(wireless.messages(event, self.device))
         elif event.name != "stp.native_mismatch":
             lines = messages.lines(event, self.debugging)
         else:
@@ -266,6 +269,7 @@ class CiscoTerminal(Terminal):
             voice.commands(self),
             ipv6.commands(self),
             routing.commands(self),
+            wireless.commands(self),
         ):
             for mode, table in more.items():
                 tables[mode] = [*tables.get(mode, []), *table]
@@ -576,7 +580,7 @@ class CiscoTerminal(Terminal):
 
     def _nat_commands(self) -> list[Command]:
         d, start = self.device, "ip nat inside source"
-        if d.kind != "router":
+        if d.like != "router":
             return []
         nat = d.stack.gate.nat
         add, remove = nat.add_static, nat.remove_static

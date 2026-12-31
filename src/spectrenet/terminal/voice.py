@@ -19,7 +19,7 @@ ROUTED = ("router", "layer3switch")
 
 def commands(t: "CiscoTerminal") -> dict[str, list[Command]]:
     d = t.device
-    if d.kind not in ROUTED:
+    if d.like not in ROUTED:
         return {}
 
     def server() -> CallServer:

@@ -15,7 +15,8 @@ Every packet is built and read byte by byte on a simulated clock, so nothing is 
 needs Python 3.10 or newer.
 
 **Devices so far:** Linux and Windows PCs, switches, layer 3 switches, routers, firewalls, home routers, hubs, unmanaged
-switches, media converters, printers, cameras, IP phones and power injectors.
+switches, media converters, printers, cameras, IP phones, power injectors, Wi-Fi access points and their controllers,
+laptops and smartphones.
 
 ## Try it
 
@@ -26,6 +27,7 @@ spectre-net internet                 # a home, an office and a branch, with NAT 
 spectre-net shop                     # hub, unmanaged switch, fibre converters, printer and camera
 spectre-net phones                   # IP phones and cameras powered by their network cables, and a guarded switch
 spectre-net branches                 # two gateways, two internet providers and a branch, with OSPF, BGP, tunnels and IPv6
+spectre-net wireless                 # an office floor with three access points, to walk around with a laptop
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
 ```
@@ -79,6 +81,21 @@ In the `branches` lab (`spectre-net branches`), where routers find the way thems
 | `lab>` | `plug gw1 isp1`, `wait 60`, `power gw1 off`, `wait 60` | the same with a whole router gone |
 | `use gw2` | `enable`, `show standby brief`, `show vrrp brief` | who answers for the shared gateway address |
 | `use visitor` | `traceroute 203.0.113.10` | which provider the world comes in by |
+
+In the `wireless` lab (`spectre-net wireless`), where devices have a place, in metres, and walls are in the way:
+
+| At | Type | What happens |
+|---|---|---|
+| `lab>` | `map`, `walk laptop 26 8`, `walk laptop 44 12` | the laptop moves on to the next access point and keeps its address |
+| `use laptop` | `nmcli dev wifi`, `iw dev wlan0 link`, `ping -c 3 server` | what is in range, and how well |
+| `use pc1` | `netsh wlan show interfaces` | the same on Windows |
+| `lab>` | `leave phone1`, `join phone1 Guest wrong-password`, `join phone1 Guest welcome-in` | signing in fails, then works |
+| `use wlc1` | `enable`, `show wireless client summary`, `show ap summary`, `show wlan summary` | the controller runs all three access points |
+| `lab>` | `capture air.pcap air`, `join phone1 Guest welcome-in`, `capture stop` | everything in the air, for Wireshark |
+
+Wireshark shows the recording encrypted. Under Preferences, Protocols, IEEE 802.11, Decryption keys, add a `wpa-pwd` key
+`welcome-in:Guest`, and it reads what the phone says, as it would on a real "wpa2" network. It has to have seen the
+phone join. With "wpa3" the password alone is not enough, which is the point of WPA3.
 
 In the `shop` lab (`spectre-net shop`), full of simple boxes:
 
@@ -185,6 +202,38 @@ net.run(60)                                                         # time to me
 print(net["pc1"].ping("10.2.0.5"), net["pc1"].ip6())                # IPv6 addresses make themselves
 ```
 
+```python
+from spectrenet import AccessPoint, Laptop, Microwave, Network, PC, Smartphone, Switch
+
+net = Network()
+sw = net.add(Switch("sw1", 8))
+sw.configure("interface range g0/1 - 8\n spanning-tree portfast")
+server = net.add(PC("server", "10.0.0.2/24"))
+net.connect(server, sw)
+server.serve_dhcp("10.0.0.0/24", exclude=[("10.0.0.1", "10.0.0.9")])
+server.serve_radius({"ada": "difference-engine"}, secret="between-us")    # who may log in to "Staff"
+for n in (1, 2):
+    ap = net.add(AccessPoint(f"ap{n}"))
+    net.connect(ap, sw)
+    net.place(ap, 40 * n, 0)                                        # metres
+    ap.ssid("Guest", "welcome-in", security="wpa2-wpa3")            # or "open", "wpa2", "wpa3"
+    ap.ssid("Staff", security="wpa2-enterprise")
+    ap.login_server("10.0.0.2", "between-us")
+net.wall(60, -10, 60, 10, "brick")
+laptop = net.add(Laptop("laptop", "Staff", "difference-engine", user="ada"))
+phone = net.add(Smartphone("phone", "Guest", "welcome-in"))
+net.place(laptop, 42, 3)
+net.place(phone, 45, 3)
+net.run(20)
+net.walk(laptop, 78, 3)                                             # at walking speed, while the clock runs
+print(laptop.ping("10.0.0.2", count=30), laptop.wifi.network.host.name, laptop.wifi.signal)
+net.place(net.add(Microwave("oven")), 46, 3)
+net["oven"].start(60)                                               # bad for 2.4 GHz, harmless at 5 GHz
+```
+
+A `WirelessController` does the same for any number of `AccessPoint(..., managed=True)`, `HomeRouter("home",
+wifi="Home", password="...")` is a home router with Wi-Fi, and `PC.add_wifi()` fits a wireless card to a PC.
+
 * **Time is simulated.** `net.run(5)` advances five seconds instantly, `net.step()` runs one event, and
   `net.converge()` lets a new lab settle for a minute. Ping, traceroute and lookups run the clock themselves.
 * **The engine never prints.** Subscribe instead: `net.on("packet.dropped", handler)`, `"link.*"` or `"*"`.
@@ -239,6 +288,16 @@ print(net["pc1"].ping("10.2.0.5"), net["pc1"].ip6())                # IPv6 addre
 * IPv6 devices make their own addresses, check that nobody else has them, and learn their gateway from the router.
   Routers never cut IPv6 packets up. They say what fits, and the sender tries again.
 * When a name has both kinds of address, PCs try IPv6 first.
+* Everybody on a Wi-Fi channel takes turns. Two that start at the same moment collide, and nearby access points on the
+  same channel share its speed. Speed follows the signal: distance and walls slow a client down before they cut it off.
+* A client picks its own access point. It looks for a better one once its signal is weak, and moves only for a clear
+  gain, so a laptop can hang on to a far one for a while.
+* 5 GHz is faster than 2.4 GHz but stops sooner at walls. Microwave ovens only trouble 2.4 GHz.
+* "wpa2" does the four-way handshake, "wpa3" the SAE exchange before it, and "wpa2-enterprise" asks a RADIUS server who
+  may come in, which can also choose the VLAN. A wrong password fails the way it does on a real network. After three
+  wrong ones in a row a device stops trying by itself.
+* Managed access points find their controller by broadcast, or by an address they are given, and send all their clients'
+  traffic to it through a CAPWAP tunnel. Without the controller they go off the air.
 * Router ports without an address start shut down.
 * Starting TTL is 64 on Linux, 128 on Windows and 255 on network gear.
 
@@ -250,10 +309,17 @@ DHCPv6, multicast listener reports, IPv6 redirects and IPv6 access lists. IPv6 o
 printers and cameras. Encrypted tunnels and VPNs.
 
 Time-based and reflexive access lists, access lists on switch ports, NAT of outside addresses, NAT on layer 3 switches,
-firewall failover, TCP sequence checks on the firewall, UPnP, Wi-Fi, PAgP, MST, port security on trunks, VLAN access
+firewall failover, TCP sequence checks on the firewall, UPnP, PAgP, MST, port security on trunks, VLAN access
 maps, private VLANs, 802.1X, remote mirroring, policing, shaping and policy maps, encrypted calls, video calls,
 transfer, hold and voicemail, calls through NAT, Cisco's own phone protocol (SCCP), passwords, TCP congestion control
 and more than one IPv4 address per interface.
+
+Of Wi-Fi: 6 GHz, radar on 5 GHz channels, power saving, fast roaming (802.11r), mesh, several streams to several clients
+at once, WPA3 for company logins, and any login method but EAP-pwd. Radio is signal strength by distance and walls, on
+one floor, without reflections. Beacons cost time on the air, but only recordings show them. CAPWAP control messages are
+not encrypted and use a format of our own inside. On access points, `aaa` lines are kept but change nothing, VLANs are
+bridged without `bridge-group` lines, and WPA3 is set from Python. `netsh wlan connect` takes `key=` and `user=`, which
+the real one does not. Sign-in and encryption are there to learn from, not to protect real data.
 
 Cameras and phones send made-up data, not pictures or sound.
 The Cisco-style terminals cover common commands, not all of IOS or ASA, and contain no Cisco software. Behaviour follows
@@ -268,8 +334,10 @@ ARP inspection, source guard), `storm`, `mirror`, `qos`, `power` and `recovery` 
 is CDP and LLDP. `stack6` is IPv6, `routing` holds the route tables, `ospf` and `bgp` fill them, `policy` has prefix
 lists and route maps, `gateways` is HSRP and VRRP, and `tunnels` is GRE. `flows` rewrites addresses and ports,
 `access_lists`, `nat`, `connections`, `firewall` and `home` build on it. `plain` holds hubs, unmanaged switches and
-converters, and `appliances` holds printers and cameras, and `phones` the phone. `devices` assembles them, and
-`terminal/` puts command lines on top. Run the tests with `pytest`.
+converters, and `appliances` holds printers and cameras, and `phones` the phone. `air` is the shared radio, `wlan` the
+client's side of Wi-Fi and `wifi` the access point's, `ciphers` and `dragonfly` their mathematics, and `access_point`,
+`controller` and `gadgets` the devices. `devices` assembles them, and `terminal/` puts command lines on top. Run the
+tests with `pytest`.
 
 ## Licence
 

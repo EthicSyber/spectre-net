@@ -257,9 +257,12 @@ class DhcpClient:
             self.lease = None
             self.device.stack.set_address(self.iface, None)
             self.device.stack.static_routes = [
-                r for r in self.device.stack.static_routes if r.source != "D"]
+                r for r in self.device.stack.static_routes
+                if r.source != "D" or r.interface not in (None, self.iface)]
             if self.device.resolver.from_dhcp:
-                self.device.resolver.servers, self.device.resolver.from_dhcp = [], False
+                others = [c.lease.dns for c in self.device.dhcp_clients.values() if c.lease and c.lease.dns]
+                self.device.resolver.servers = list(others[0]) if others else []
+                self.device.resolver.from_dhcp = bool(others)
 
     def _send(self, message: DhcpMessage, dst: IPv4Address | None = None) -> None:
         if dst is None:
@@ -307,7 +310,8 @@ class DhcpClient:
             if fresh:
                 stack.set_address(self.iface, IPv4Interface((message.your_ip, str(message.netmask))))
             if message.router and fresh and self.default_route:
-                stack.add_route(IPv4Network("0.0.0.0/0"), message.router, distance=254, source="D")
+                stack.add_route(IPv4Network("0.0.0.0/0"), message.router,
+                                self.iface if len(self.device.dhcp_clients) > 1 else None, 254, "D")
         except SpectreError as exc:
             self.state = "INIT"
             self._finish(exc)

@@ -29,6 +29,10 @@ KINDS = {  # full name: (short name, bits per second, spanning tree cost)
     "BVI": ("BV", 1_000_000_000, 4),
     "Port-channel": ("Po", 1_000_000_000, 4),
     "Vlan": ("Vl", 1_000_000_000, 4),
+    "Serial": ("Se", 1_544_000, 647),
+    "Dialer": ("Di", 100_000_000, 19),
+    "Virtual-Template": ("Vt", 100_000_000, 19),
+    "Virtual-Access": ("Vi", 100_000_000, 19),
     "Loopback": ("Lo", 8_000_000_000, 4),
     "Tunnel": ("Tu", 100_000, 4),
     "Null": ("Nu", 8_000_000_000, 4),
@@ -42,7 +46,7 @@ def full_name(name: str) -> str:
     if not match or re.fullmatch(r"(eth|lo)\d+", name):
         return name.strip()
     word, number = match.group(1).lower(), match.group(2)
-    for kind in sorted(KINDS):
+    for kind in sorted(KINDS, key=lambda k: (k.startswith(("Virtual", "Dialer")), k)):  # "v10" is a VLAN
         if kind.lower().startswith(word) and word != "p":  # "p1" stays a plain name
             return kind + number
     return name.strip()
@@ -93,6 +97,10 @@ class Interface:
         self.access_in = self.access_out = ""  # access list names
         self.nat = ""  # "inside" or "outside"
         self.zone, self.level = "", 0  # its name and trust level on a firewall
+        self.adjust_mss = 0  # "ip tcp adjust-mss": how big TCP may make its segments through here
+        self.dial_pool = 0  # the number of the dialer that logs in through here
+        self.proxy_neighbours = False  # "ip local-proxy-arp": answer for others on the same network
+        self.peer: IPv4Address | None = None  # who is at the other end, when that was agreed on
         self.counters: Counter[str] = Counter()
         self.was_up = False
 
@@ -163,6 +171,7 @@ class Port(Interface):
         self.stp_priority = 128
         self.err_disabled = False
         self.err_reason = ""
+        self.was_wired = False
         self.security = PortSecurity(self)
         self.member: "Member | None" = None  # its place in an EtherChannel
         self.lacp_priority = 32768
@@ -179,10 +188,15 @@ class Port(Interface):
         return Mac(self.device.base_mac.value + 1 + self.index)
 
     @property
-    def is_up(self) -> bool:
+    def carrier(self) -> bool:
+        """The cable is in, and both ends are switched on."""
         if not self.ready or not self.link or not self.link.plugged:
             return False
         return self.link.other(self).ready
+
+    @property
+    def is_up(self) -> bool:
+        return self.carrier
 
     @property
     def speed(self) -> int:
@@ -212,10 +226,11 @@ class Port(Interface):
     def refresh(self) -> None:
         if self.device.supply:
             self.device.supply.check(self)
+        self.was_wired = self.carrier
         super().refresh()
         if self.link:
             peer = self.link.other(self)
-            if peer.is_up != peer.was_up:
+            if peer.carrier != peer.was_wired:
                 peer.refresh()
 
     def carries(self, vlan: int) -> bool:
@@ -233,7 +248,7 @@ class Port(Interface):
 
     def send_raw(self, raw: bytes, urgent: bool = False) -> None:
         """``urgent`` frames overtake the others that are waiting for the cable."""
-        if not self.is_up or self.link is None:
+        if not self.carrier or self.link is None:
             self.device.emit("frame.dropped", interface=self.name, reason="interface is down", raw=raw)
             return
         self.counters["tx_packets"] += 1

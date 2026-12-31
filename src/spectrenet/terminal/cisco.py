@@ -19,7 +19,7 @@ from ..port_security import VIOLATIONS, PortSecurity
 from ..services.dhcp import DhcpPool
 from ..snooping import ArpList
 from ..tools import Ping, Traceroute
-from . import ipv6, messages, monitoring, ports, routing, show, show_routing, voice, wireless
+from . import ipv6, messages, monitoring, ports, routing, show, show_routing, voice, vpn, wan, wireless
 from .base import Terminal
 from .parser import Command, complete, match
 from .rules import expected, parse_rule
@@ -70,7 +70,8 @@ class CiscoTerminal(Terminal):
         self.access_list: AccessList | None = None
         self.arp_list: ArpList | None = None
         self.voice: Any = None  # the line or phone being configured
-        self.step: Any = None  # the part of a route map being configured
+        self.step: Any = None  # the part of a route map or VPN being configured
+        self.ring: Any = None  # the keys being configured
         self.debugging: set[str] = set()
         self._line = ""
         self._log: list[str] = []
@@ -94,7 +95,7 @@ class CiscoTerminal(Terminal):
                   "vglobal": "(config-register-global)#", "vdn": "(config-register-dn)#",
                   "vpool": "(config-register-pool)#", "ospf": "(config-router)#",
                   "bgp": "(config-router)#", "routemap": "(config-route-map)#", "track": "(config-track)#",
-                  **wireless.PROMPTS}[self.mode]
+                  **wireless.PROMPTS, **wan.PROMPTS, **vpn.PROMPTS}[self.mode]
         return self.device.hostname + suffix
 
     def _logged(self, event: "Event") -> None:
@@ -210,6 +211,8 @@ class CiscoTerminal(Terminal):
             routing.commands(self),
             wireless.commands(self),
             monitoring.commands(self),
+            wan.commands(self),
+            vpn.commands(self),
         ):
             for mode, table in more.items():
                 tables[mode] = [*tables.get(mode, []), *table]

@@ -97,8 +97,15 @@ HARDWARE = [
     ("Smartphone", "smartphone", "Wi-Fi only"), ("Phone", "phone", "SIP calls you can rate"), ("Camera", "camera", "Streams over RTSP"),
     ("Printer", "printer", "Runs out of paper"), ("Hub", "hub", "Collisions included"), ("UnmanagedSwitch", "hub", "No settings at all"),
     ("MediaConverter", "converter", "Copper to fibre"), ("PowerInjector", "injector", "Power for one cable"), ("Microwave", "microwave", "Ruins 2.4 GHz"),
+    ("LoadBalancer", "loadbalancer", "HAProxy style"), ("ProxyServer", "proxy", "Squid style"), ("Storage", "storage", "RAID, NFS, iSCSI"),
+    ("Monitor", "monitor", "SNMP and logs"), ("Modem", "modem", "Cable, DSL or fibre"), ("HeadEnd", "headend", "The other end of the line"),
+    ("CellTower", "tower", "4G and 5G"), ("MobileModem", "mobilemodem", "Moves between towers"), ("VpnGateway", "vpn", "WireGuard"),
+    ("Internet", "internet", "36 cities, real distances"),
 ]
 HARDWARE_NAMES = {"Layer3Switch": "Layer 3 switch", "HomeRouter": "Home router", "AccessPoint": "Access point",
+                  "LoadBalancer": "Load balancer", "ProxyServer": "Proxy", "Storage": "Storage box", "Monitor": "Monitoring server",
+                  "HeadEnd": "CMTS, DSLAM and OLT", "CellTower": "Mobile tower", "MobileModem": "Mobile modem",
+                  "VpnGateway": "VPN gateway", "Internet": "The internet",
                   "WirelessController": "Wireless controller", "UnmanagedSwitch": "Unmanaged switch",
                   "MediaConverter": "Media converter", "PowerInjector": "Power injector", "Microwave": "Microwave oven"}
 SCENES = [("Ping a server", [("pc1", "ping -c 2 www.office.lab")]), ("Open a web page", [("pc3", "curl http://www.office.lab/")]),
@@ -704,7 +711,7 @@ def install_runtime(dest: Path) -> None:
 # --------------------------------------------------------------------------------------------
 
 VERSION = spectrenet.__version__
-PYTHON_PARTS = [("Printer(", "Printers, cameras and simple boxes"), ("HomeRouter(", "Firewalls and home routers"), ("Phone(", "Phones"),
+PYTHON_PARTS = [("LoadBalancer(", "Data centre"), ("Internet(", "Modems, VPNs and the internet"), ("Printer(", "Printers, cameras and simple boxes"), ("HomeRouter(", "Firewalls and home routers"), ("Phone(", "Phones"),
                 ("router ospf", "Routing and IPv6"), ("Smartphone(", "Wi-Fi"), ("spanning_tree(", "Switches"), ("Network(seed", "A first network")]
 
 

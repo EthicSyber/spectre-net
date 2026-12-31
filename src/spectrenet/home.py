@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import html
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 from typing import TYPE_CHECKING, Any, Iterable
 
 from .addresses import LIMITED_BROADCAST, Mac, to_host_interface, to_ip
@@ -13,6 +13,8 @@ from .interfaces import Interface, Port
 from .packets import ICMP, TCP, UDP, DnsQuestion, DnsRecord, Ethernet, IPv4
 from .packets.dns import NOERROR, NXDOMAIN, SERVFAIL
 from .plain import Learner
+from .ppp import PppInterface, Terms
+from .pppoe import MTU, pppoe_of
 from .wifi import Cells, RadioPort, Ssid, Station
 from .services.radius import RadiusClient
 from .services import DhcpPool, DnsServer
@@ -32,6 +34,26 @@ class Lan(Interface):
     def send(self, dst: Mac, ethertype: int, payload: bytes, src: Mac | None = None) -> None:
         self.counters["tx_packets"] += 1
         self.device.switch(None, Ethernet(dst, self.mac, ethertype, payload))
+
+
+class Login(PppInterface):
+    """The internet side when the provider wants a name and a password."""
+
+    def __init__(self, device: "HomeRouter", user: str, password: str) -> None:
+        super().__init__(device, "ppp0")
+        self.user, self.password = user, password
+        self.negotiated = True
+        self.mtu, self.adjust_mss = MTU, MTU - 40
+        self.link = None
+
+    def terms(self) -> Terms:
+        terms = Terms()
+        terms.user, terms.password, terms.want_dns = self.user, self.password, True
+        return terms
+
+    def opened(self) -> None:
+        super().opened()
+        self.device.resolver.servers, self.device.resolver.from_dhcp = list(self.session.given_dns), True
 
 
 class Relay(DnsServer):
@@ -168,10 +190,11 @@ class HomeRouter(Learner):
                  gateway: str | None = None, dns: "str | list[str] | None" = None, *,
                  ports: "int | list[str]" = 4, answer_ping: bool = False, dmz_host: str | None = None,
                  forwards: Iterable[tuple[str, int, str, int]] = (), wifi: str | None = None, password: str = "",
-                 security: str | None = None) -> None:
+                 security: str | None = None, user: str | None = None, line_password: str = "") -> None:
         super().__init__(name)
         self.stack.gate = self.gate = HomeGate(self)
-        self.wan = self.add_port("wan")
+        self.wan: Interface = self.add_port("wan")
+        self.socket = self.ports[0]  # where the cable goes. With PPPoE the login has an interface of its own
         for port_name in [f"lan{n}" for n in range(1, ports + 1)] if isinstance(ports, int) else ports:
             self.add_port(port_name)
         self.lan = self.interfaces["lan"] = Lan(self, "lan")
@@ -182,7 +205,9 @@ class HomeRouter(Learner):
         self.dmz_host: IPv4Address | None = None
         self.answer_ping = answer_ping
         self.set_lan(lan)
-        if wan:
+        if user:
+            self.login(user, line_password)
+        elif wan:
             self.set_ip("wan", wan)
         if gateway:
             self.set_gateway(gateway)
@@ -207,6 +232,20 @@ class HomeRouter(Learner):
                     radio.refresh()
         self.cells.ssids = {ssid.name: ssid} if ssid else {}
         self.cells.sync()
+
+    def login(self, user: str | None, password: str = "") -> None:
+        """Sign in to the provider with a name and a password (PPPoE), as many DSL lines need. None stops that."""
+        lines = pppoe_of(self)
+        lines.drop_client(self.socket)
+        if isinstance(self.wan, Login):
+            self.stack.static_routes = [r for r in self.stack.static_routes if r.interface is not self.wan]
+            self.interfaces.pop("ppp0", None)
+        self.wan = self.socket
+        if user:
+            self.set_ip("wan", None)
+            self.wan = self.interfaces["ppp0"] = Login(self, user, password)
+            self.stack.add_route(IPv4Network("0.0.0.0/0"), None, self.wan, source="P")
+            lines.client(self.socket, self.wan)
 
     def set_lan(self, address: str) -> None:
         """Change the home network. Devices get new addresses when their leases run out or they reconnect."""
@@ -249,8 +288,9 @@ class HomeRouter(Learner):
     @property
     def options(self) -> dict[str, Any]:
         resolver, wifi = self.resolver, next(iter(self.cells.ssids.values()), None)
-        return {"lan": str(self.lan.address),
-                "wan": "dhcp" if "wan" in self.dhcp_clients else str(self.wan.address) if self.wan.address else None,
+        login = {"user": self.wan.user, "line_password": self.wan.password} if isinstance(self.wan, Login) else {}
+        return {**login, "lan": str(self.lan.address),
+                "wan": "dhcp" if "wan" in self.dhcp_clients else str(self.wan.address) if self.wan.address and not login else None,
                 "gateway": next((str(r.next_hop) for r in self.stack.static_routes if r.source == "S"), None),
                 "dns": [] if resolver.from_dhcp else [str(s) for s in resolver.servers],
                 "answer_ping": self.answer_ping, "dmz_host": str(self.dmz_host) if self.dmz_host else None,
@@ -268,13 +308,15 @@ class HomeRouter(Learner):
                                    hint=f'The internet side is "{self.name}:wan".')
 
     def set_ip(self, interface: str, address: str | None) -> None:
-        if self.interface(interface) not in (self.wan, self.lan):
+        if interface == "wan" and isinstance(self.wan, Login) and address is not None:
+            self.login(None)
+        if self.interface(interface) not in (self.wan, self.socket, self.lan):
             raise InterfaceError(f"{interface} is a switch port",
                                  hint='The addresses belong to "wan" and "lan".')
         super().set_ip(interface, address)
 
     def handle_frame(self, port: Port, frame: Ethernet) -> None:
-        if port is self.wan:
+        if port is self.socket:
             super().handle_frame(port, frame)
             return
         moved = self.cells.find(frame.src)
@@ -317,9 +359,14 @@ class HomeRouter(Learner):
     # --- looking at it -----------------------------------------------------
     def status(self) -> str:
         client, wan = self.dhcp_clients.get("wan"), self.wan
-        cable: "Link | None" = wan.link
-        if wan.address:
-            where = f"{wan.address}, gateway {self.gateway or 'none'}, " \
+        cable: "Link | None" = self.socket.link
+        if isinstance(wan, Login) and not wan.address:
+            call = self.pppoe.clients[0]
+            where = f"signing in as {wan.user}" + (f": {call.reason}" if call.reason else "") \
+                if self.socket.is_up else "nothing is connected to the WAN port"
+        elif wan.address:
+            gateway = self.gateway or getattr(wan, "peer", None)
+            where = f"{wan.address}, gateway {gateway or 'none'}, " \
                     f"DNS {', '.join(map(str, self.resolver.servers)) or 'none'}"
         elif client and client.error:
             where = f"no address: {client.error.message}"

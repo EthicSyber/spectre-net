@@ -10,10 +10,13 @@ from ..errors import TerminalError
 from ..packets.discovery import CAPABILITIES
 from ..flows import PROTOCOLS, Endpoint
 from ..interfaces import Interface, Loopback, Null, Port, PortChannel, SubInterface, Svi
+from ..pppoe import Dialer, VirtualTemplate
+from ..serial_line import SerialPort
 from ..tunnels import Tunnel
 from .base import table
 from .running_config import vlan_ranges
 from .show_routing import tunnel_lines
+from .wan import interface_lines
 
 if TYPE_CHECKING:
     from ..devices import CiscoDevice, Device
@@ -45,7 +48,8 @@ def _uptime(d: "CiscoDevice") -> str:
 
 def version(d: "CiscoDevice") -> str:
     model = {"router": "router", "switch": "layer 2 switch", "layer3switch": "layer 3 switch",
-             "firewall": "firewall", "ap": "access point", "wlc": "wireless controller"}[d.kind]
+             "firewall": "firewall", "ap": "access point", "wlc": "wireless controller",
+             "internet": "internet"}[d.kind]
     style = "ASA-style command line" if d.kind == "firewall" else "IOS-style command line, Version 15.2"
     return (f"spectre-net simulated {model}, {style}\n"
             f"This is a simulation. It contains no Cisco software.\n\n"
@@ -59,7 +63,9 @@ def _status(iface: Interface) -> tuple[str, str]:
         return "administratively down", "down"
     if isinstance(iface, Port) and iface.err_disabled:
         return "down", "down (err-disabled)"
-    if isinstance(iface, (Svi, Loopback, Tunnel)):
+    if isinstance(iface, SerialPort) and iface.carrier:
+        return "up", "up" if iface.is_up else "down"
+    if isinstance(iface, (Svi, Loopback, Tunnel, Dialer)):
         return "up", "up" if iface.is_up else "down"
     return ("up", "up") if iface.is_up else ("down", "down")
 
@@ -76,7 +82,7 @@ def ip_interface_brief(d: "CiscoDevice") -> str:
     rows = [("Interface", "IP-Address", "OK?", "Method", "Status", "Protocol")]
     for i in _ordered(d):
         status, protocol = _status(i)
-        method = "DHCP" if i.name in d.dhcp_clients else "manual" if i.address else "unset"
+        method = "DHCP" if i.name in d.dhcp_clients else "IPCP" if getattr(i, "negotiated", False) else "manual" if i.address else "unset"
         rows.append((i.name, i.ip or "unassigned", "YES", method, status, protocol.split()[0]))
     return table(rows, (23, 16, 4, 7, 22, 8))
 
@@ -105,6 +111,11 @@ def ip_interface(d: "CiscoDevice", name: str | None = None) -> str:
 
 
 def _hardware(i: Interface) -> str:
+    if isinstance(i, SerialPort):
+        return "simulated serial"
+    if isinstance(i, (Dialer, VirtualTemplate)) or i.name.startswith("Virtual-Access"):
+        return "Unknown" if isinstance(i, Dialer) else "Virtual Access interface" if "Access" in i.name else \
+            "Virtual Template interface"
     if isinstance(i, (Loopback, Null, Tunnel)):
         return "Unknown" if isinstance(i, Null) else type(i).__name__
     if i.name.startswith("Dot11Radio"):
@@ -130,6 +141,7 @@ def interfaces(d: "CiscoDevice", name: str | None = None) -> str:
         out.append(f"  MTU {i.mtu} bytes, BW {i.bandwidth // 1000} Kbit/sec")
         if isinstance(i, Tunnel):
             out += tunnel_lines(i)
+        out += interface_lines(i)
         if isinstance(i, PortChannel) and i.bundled:
             out.append("  Members in this channel: " + " ".join(m.port.short for m in i.bundled))
         if isinstance(i, SubInterface) and i.vlan:

@@ -33,6 +33,8 @@ GROUPS = [
     ("Switches and routers", "", ["Switch", "Layer3Switch", "Router"]),
     ("Firewalls and home routers", "", ["Firewall", "HomeRouter"]),
     ("Wireless", "", ["AccessPoint", "WirelessController", "Microwave"]),
+    ("Data centre", "", ["LoadBalancer", "ProxyServer", "Storage", "Monitor"]),
+    ("Modems, VPN and the internet", "", ["Internet", "Modem", "HeadEnd", "MobileModem", "CellTower", "VpnGateway"]),
     ("Phones, printers and cameras", "", ["Phone", "Printer", "Camera"]),
     ("Simple boxes", "They have no command line. `status()` shows what you would see by looking at them.",
      ["Hub", "UnmanagedSwitch", "MediaConverter", "PowerInjector"]),
@@ -205,6 +207,8 @@ FAMILIES = [
     ("Routing", ("ospf", "bgp", "gateway", "tunnel")), ("Filtering and address translation", ("acl", "nat", "firewall", "connection")),
     ("Connections and services", ("tcp", "http", "tftp", "radius", "printer", "camera")),
     ("Phones", ("phone", "voice")), ("Wireless", ("wifi", "capwap")),
+    ("Data centre", ("balancer", "proxy", "storage", "nfs", "iscsi", "monitor", "snmp", "syslog", "ntp")),
+    ("Modems, VPN and the internet", ("modem", "ppp", "mobile", "internet", "vpn")),
 ]
 MEANING = {
     "frame.sent": "A frame left a port, or an antenna. `raw` holds its bytes.", "frame.received": "A frame arrived.",
@@ -258,6 +262,21 @@ MEANING = {
     "wifi.bad_key": "A client used the wrong password.", "wifi.channel": "A radio moved to another channel.",
     "capwap.joined": "An access point found its controller.", "capwap.lost": "An access point lost its controller.",
     "capwap.member": "A controller gained or lost an access point.",
+    "balancer.server": "A load balancer began or stopped using a server.", "proxy.request": "A proxy fetched a page, or had a copy.",
+    "proxy.denied": "A proxy refused a page.", "storage.failed": "A drive died.", "storage.rebuilt": "A new drive is filled.",
+    "nfs.mounted": "A computer opened a shared folder.", "nfs.refused": "A computer may not use a shared folder.",
+    "iscsi.refused": "A computer may not use a network disk.", "monitor.alert": "Something watched stopped answering.",
+    "monitor.recovered": "It answers again.", "monitor.trap": "A device sent an SNMP trap.",
+    "snmp.refused": "An SNMP message had the wrong community.", "syslog.received": "A log server received a line.",
+    "ntp.synchronized": "A clock follows a time server.", "ntp.stepped": "A clock was set right in one go.",
+    "ntp.lost": "A clock lost its time server.", "modem.online": "A modem reached the provider. `down` and `up` are in Mbit/s.",
+    "modem.offline": "A modem lost its line.", "ppp.up": "A PPP login succeeded.", "ppp.down": "A PPP session ended.",
+    "ppp.refused": "A provider refused a name or password.", "mobile.connected": "A mobile modem found a tower.",
+    "mobile.moved": "It moved on to another tower.", "mobile.lost": "No tower is in reach.",
+    "internet.cut": "A cable between two cities was cut.", "internet.mended": "It works again.",
+    "vpn.up": "An encrypted tunnel is ready.", "vpn.down": "An encrypted tunnel ended.", "vpn.rekeyed": "A tunnel has new keys.",
+    "vpn.moved": "The other end has a new address.", "vpn.refused": "Somebody with the wrong key or settings was turned away.",
+    "vpn.failed": "The other end did not agree.",
 }
 
 
@@ -331,7 +350,10 @@ MODES = {"user": "Before `enable`", "exec": "After `enable`", "config": "`config
          "voip": "`voice service voip`", "voipsip": "`sip`, under `voice service voip`", "vglobal": "`voice register global`",
          "vdn": "`voice register dn N`", "vpool": "`voice register pool N`", "ospf": "`router ospf N`", "bgp": "`router bgp N`",
          "routemap": "`route-map NAME`", "track": "`track N`", "object": "`object network NAME`", "policy": "`policy-map NAME`",
-         "class": "`class NAME`, under a policy map"}
+         "class": "`class NAME`, under a policy map", "bba": "`bba-group pppoe NAME`", "ikeproposal": "`crypto ikev2 proposal NAME`",
+         "ikepolicy": "`crypto ikev2 policy NAME`", "keyring": "`crypto ikev2 keyring NAME`", "keypeer": "`peer NAME`, in a keyring",
+         "ikeprofile": "`crypto ikev2 profile NAME`", "transform": "`crypto ipsec transform-set NAME ...`",
+         "ipsecprofile": "`crypto ipsec profile NAME`"}
 SHORT = {"switch": "switches", "layer3switch": "layer 3 switches", "router": "routers", "ap": "access points", "wlc": "controllers"}
 
 

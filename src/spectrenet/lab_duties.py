@@ -11,6 +11,7 @@ from .monitor import Monitor
 from .servers import LoadBalancer, ProxyServer
 from .services.http import HttpServer
 from .storage import GB, Drive, Storage
+from .wireguard import text_of, up, wg_ports
 
 OPTIONS = {"delay": 0.0, "workers": 8, "root": "", "max_age": None}
 
@@ -85,6 +86,8 @@ def to_dict(device: PC) -> dict[str, Any]:
             out["mounts"] = d.files.wanted
         if d.files.own.data or d.files.own.folders != new.folders:
             out["files"] = _files(d.files.own)
+    if wg_ports(d):
+        out["wireguard"] = {i.name: text_of(i) for i in wg_ports(d)}
     if isinstance(d, LoadBalancer):
         out["service"] = {"config": d.settings_text(), "running": d.balancer.running}
         out["shared"] = [[g.iface.name, g.number, str(g.ip), g.priority] for g in d.gateways.all if g.ip]
@@ -132,6 +135,8 @@ def from_dict(device: PC, data: dict[str, Any]) -> None:
             (d.balancer if isinstance(d, LoadBalancer) else d.web).stop()  # type: ignore[attr-defined]
     if "files" in data:
         _set_files(d.files.own, data["files"])
+    for name, text in data.get("wireguard", {}).items():
+        up(d, name, text)
     for name, group, ip, priority in data.get("shared", []):
         d.share(ip, priority=priority, group=group, interface=name)  # type: ignore[attr-defined]
     for target, kind, name, every, community in data.get("watches", []):

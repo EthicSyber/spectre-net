@@ -10,6 +10,8 @@ from .appliances import Printer
 from .errors import ConfigurationError, SpectreError
 from .gadgets import Microwave
 from .home import HomeRouter
+from .internet import Internet
+from .mobile import CellTower, MobileModem
 from .devices import PC
 from .labs import LABS
 from .network import Network
@@ -43,6 +45,9 @@ HELP = """Lab commands:
   loss A B RATE           lose this share of frames, such as 0.2
   delay A B SECONDS       slow a cable down
   power NAME on|off       switch a device on or off
+  cut CITY CITY           break a cable of the internet, such as "cut London Paris";
+                          "mend CITY CITY" repairs it, and "congest CITY CITY 0.1" fills it up
+                          so that a tenth of the packets is lost
   fix                     undo every fault
   wait SECONDS            let simulated time pass
   capture FILE.pcap       record everything, or add a NAME for what one device
@@ -155,6 +160,8 @@ class Shell:
                 net.run(1)
                 if not net[args[0]].powered:
                     return f"{args[0]} gets its power from its network cable, and none is coming."
+        elif word in ("cut", "mend", "congest"):
+            return self._cables(word, *args)
         elif word == "fix":
             net.faults.clear()
         elif word == "wait":
@@ -176,6 +183,18 @@ class Shell:
         else:
             return HELP
         return "Done."
+
+    def _cables(self, word: str, a: str, b: str, loss: str = "0.05") -> str:
+        """Do something to a cable between two cities, and say which way traffic goes now."""
+        cloud = next((d for d in self.net.devices.values() if isinstance(d, Internet)), None)
+        if not cloud:
+            raise ConfigurationError("There is no internet in this lab")
+        if word == "congest":
+            return f"{cloud.congest(a, b, float(loss))}: {float(loss):.0%} of the packets are lost."
+        cable = getattr(cloud, word)(a, b)
+        self.net.run(4)
+        way = cloud.way(a, b)
+        return f"{cable} is {'cut' if word == 'cut' else 'fine'}. Traffic now goes {' > '.join(way) or 'nowhere'}."
 
     def _wifi(self, word: str, name: str, *args: str) -> str:
         device = self.net[name]
@@ -211,7 +230,13 @@ class Shell:
             self.net.run(self.net.walk(device, x, y) + 2)
             if isinstance(device, PC) and device.wifi and device.wifi.roams > roams:
                 return self._hears(device) + f" It changed access point {device.wifi.roams - roams} time(s) on the way."
+        if isinstance(device, MobileModem):
+            return f"{device.name}: {self._mobile(device)}."
         return self._hears(device) if isinstance(device, PC) and device.wifi else "Done."
+
+    @staticmethod
+    def _mobile(modem: MobileModem) -> str:
+        return modem.state + (f", {modem.signal:.0f} dBm" if modem.tower else "")
 
     def _map(self) -> str:
         """A line for everything with a radio, and everything that was given a place."""
@@ -228,6 +253,10 @@ class Shell:
                 line += f"{card.network.ssid.name} through {r.device.name}, {r.band:g} GHz, {card.signal:.0f} dBm"
             elif card:
                 line += "not connected"
+            elif isinstance(d, MobileModem):
+                line += self._mobile(d)
+            elif isinstance(d, CellTower):
+                line += f"{d.type.upper()} tower, {len(d.members)} connected"
             else:
                 line += ", ".join(f"channel {r.channel}" for r in air.radios if r.device is d and r.on)
             out.append(line.rstrip())

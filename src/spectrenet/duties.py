@@ -28,6 +28,8 @@ HOST_LOG: "dict[str, tuple[str, int, Callable[[dict], str]]]" = {
     "ntp.stepped": ("chronyd", 4, lambda e: f"System clock wrong by {e['offset']:.6f} seconds"),
     "balancer.server": ("haproxy", 1, lambda e: f"Server {e['backend']}/{e['server']} is {e['state']}, reason: "
                                                 f"{e['reason']}. {e['left']} active servers left."),
+    "vpn.up": ("wireguard", 6, lambda e: f"{e['interface']}: Keypair created for peer {e['identity']}"),
+    "vpn.down": ("wireguard", 6, lambda e: f"{e['interface']}: Keypairs destroyed for peer {e['identity']}"),
     "gateway.state": ("Keepalived_vrrp", 6, lambda e: f"(VI_{e['group']}) Entering {e['new'].upper()} STATE"),
     "nfs.mounted": ("rpc.mountd", 6, lambda e: f"authenticated mount request from {e['client']} for {e['share']}"),
     "nfs.refused": ("rpc.mountd", 4, lambda e: f"refused mount request from {e['client']} for {e['share']}: "

@@ -19,10 +19,15 @@ from .packets.capwap import CONTROL_PORT, DATA_PORT, Capwap, unload
 from .packets.capwap import NAMES as CAPWAP_NAMES
 from .packets.eapol import Eap
 from .packets.gateways import HSRP_PORT, VRRP, HsrpMessage, VrrpMessage
+from .packets.ike import (ANSWER, ESP, EXCHANGES, IKE_PORT, INIT, NAT_PORT, PAYLOADS, EspPacket, IkeMessage)
 from .packets.iscsi import ISCSI_PORT
 from .packets.iscsi import NAMES as ISCSI_NAMES
 from .packets.ntp import CLIENT, NTP_PORT, SERVER, Ntp
-from .packets.radius import CODES, EAP, RADIUS_PORT, USER, Radius
+from .packets.ppp import (AC_NAME, CHAP, CHAP_CODES, CODES, DATA, ETH_PPPOE, ETH_PPPOE_DATA, HDLC_START, PAP, PAP_CODES,
+                          PPP_START, PPPOE_NAMES, PROTOCOLS, Control, Pppoe, is_serial, read_serial)
+from .packets.ppp import IP as PPP_IP
+from .packets.radius import CODES as RADIUS_CODES
+from .packets.radius import EAP, RADIUS_PORT, USER, Radius
 from .packets.rpc import MOUNT, MOUNT_PORT, NFS, NFS_CALLS, NFS_PORT, PORTMAP, PORTMAP_PORT, RpcReply, read_rpc
 from .packets.sip import SIP_PORT, Rtp, SipMessage
 from .packets.snmp import PDUS, SNMP_PORT, TRAP_PORT, Snmp
@@ -40,6 +45,13 @@ if TYPE_CHECKING:
 def describe(raw: bytes) -> tuple[str, str]:
     """The protocol and a tcpdump-style line for one encoded frame."""
     try:
+        if is_serial(raw):
+            start, kind, payload = read_serial(raw)
+            if start == PPP_START:
+                return _describe_ppp(kind, payload)
+            if kind in (ETH_IPV4, ETH_IPV6):
+                return _describe_ip((IPv4 if kind == ETH_IPV4 else IPv6).decode(payload))
+            return "HDLC", "HDLC keepalive" + f", seq {int.from_bytes(payload[4:8], 'big')}" * (len(payload) >= 8)
         frame = Ethernet.decode(raw)
         tag = f"vlan {frame.vlan}, " + f"p {frame.priority}, " * bool(frame.priority) if frame.vlan else ""
         if frame.dst in (IEEE_MAC, PVST_MAC):
@@ -72,9 +84,54 @@ def describe(raw: bytes) -> tuple[str, str]:
         if frame.ethertype == ETH_IPV6:
             protocol, text = _describe_ip(IPv6.decode(frame.payload))
             return protocol, tag + text
+        if frame.ethertype in (ETH_PPPOE, ETH_PPPOE_DATA):
+            pppoe = Pppoe.decode(frame.payload)
+            if pppoe.code != DATA:
+                name = pppoe.tags.get(AC_NAME, b"").decode("latin-1")
+                number = f" [ses {pppoe.session}]" if pppoe.session else ""
+                return "PPPOE", f"{tag}PPPoE {PPPOE_NAMES[pppoe.code]}{number}" + f' [AC-Name "{name}"]' * bool(name)
+            inside = _describe_ppp(int.from_bytes(pppoe.payload[:2], "big"), pppoe.payload[2:])[1]
+            return "PPPOE", f"{tag}PPPoE [ses {pppoe.session}] {inside}"
         return "ETH", f"{tag}ethertype 0x{frame.ethertype:04x}"
     except PacketError as exc:
         return "BAD", str(exc)
+
+
+def _describe_ppp(kind: int, payload: bytes) -> tuple[str, str]:
+    if kind == PPP_IP:
+        return _describe_ip(IPv4.decode(payload))
+    names = {CHAP: CHAP_CODES, PAP: PAP_CODES}.get(kind, CODES)
+    if kind not in PROTOCOLS:
+        return "PPP", f"PPP protocol 0x{kind:04x}"
+    message = Control.decode(payload)
+    return "PPP", f"{PROTOCOLS[kind]}, {names.get(message.code, message.code)}, id {message.ident}"
+
+
+def _describe_vpn(data: bytes, ports: "set[int]") -> "tuple[str, str] | None":
+    """The VPN protocols that travel in UDP."""
+    if NAT_PORT in ports and data[:4] != bytes(4):
+        return ("ESP", "isakmp-nat-keep-alive") if data == b"\xff" else ("ESP", "UDP-encap: " + _describe_esp(data))
+    if {IKE_PORT, NAT_PORT} & ports:
+        message = IkeMessage.decode(data[4:] if NAT_PORT in ports else data)
+        parts = "".join(f" ({PAYLOADS.get(k, f'#{k}')})" for k, _ in message.payloads)
+        return "IKE", (f"isakmp: {'child_sa ' if message.exchange != INIT else 'parent_sa '}"
+                       f" {EXCHANGES.get(message.exchange, message.exchange)}"
+                       f"[{'R' if message.flags & ANSWER else 'I'}]:{parts}")
+    kind, size = int.from_bytes(data[:4], "little"), len(data)
+    if len(data) >= 32 and (kind, size) in ((1, 148), (2, 92)):
+        return "WIREGUARD", f"WireGuard, Handshake {'Initiation' if kind == 1 else 'Response'}, " \
+                            f"sender 0x{int.from_bytes(data[4:8], 'little'):08x}"
+    if kind == 4 and size >= 32 and size % 16 == 0:
+        count = int.from_bytes(data[8:16], "little")
+        what = "Keepalive" if size == 32 else "Transport Data"
+        return "WIREGUARD", f"WireGuard, {what}, receiver 0x{int.from_bytes(data[4:8], 'little'):08x}, " \
+                            f"counter {count}, length {size - 32}"
+    return None
+
+
+def _describe_esp(data: bytes) -> str:
+    esp = EspPacket.decode(data)
+    return f"ESP(spi=0x{esp.spi:08x},seq=0x{esp.seq:x}), length {len(data)}"
 
 
 def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
@@ -122,7 +179,7 @@ def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
                 radius = Radius.decode(udp.payload)
                 user = (radius.get(USER) or b"").decode("utf-8", "replace")
                 inside = f", {Eap.decode(radius.get(EAP)).text}" if radius.get(EAP) else ""
-                return "RADIUS", (f"{head}RADIUS, {CODES.get(radius.code, radius.code)}, id {radius.ident}"
+                return "RADIUS", (f"{head}RADIUS, {RADIUS_CODES.get(radius.code, radius.code)}, id {radius.ident}"
                                   + (f", user {user}" if user else "") + inside)
             if CONTROL_PORT in (udp.sport, udp.dport):
                 control = Capwap.decode(udp.payload)
@@ -133,6 +190,9 @@ def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
                 return "SIP", f"{head}SIP: {SipMessage.decode(udp.payload).start}"
             if 69 in (udp.sport, udp.dport) and udp.payload[:2] == b"\0\1":
                 return "TFTP", f"{head}TFTP, read {udp.payload[2:].split(bytes(1))[0].decode('latin-1')}"
+            vpn = _describe_vpn(udp.payload, {udp.sport, udp.dport})
+            if vpn:
+                return vpn[0], head + vpn[1]
             if NTP_PORT in (udp.sport, udp.dport):
                 ntp = Ntp.decode(udp.payload)
                 kind = {CLIENT: "Client", SERVER: "Server"}.get(ntp.mode, f"mode {ntp.mode}")
@@ -172,6 +232,8 @@ def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
         inside = _describe_ip(kind.decode(gre.payload))[1] if kind else \
             f"protocol 0x{gre.proto:04x}" if gre.proto else "keepalive"
         return "GRE", f"{head}GREv0, length {len(ip.payload)}: {inside}"
+    if ip.proto == ESP:
+        return "ESP", head + _describe_esp(ip.payload)
     return name, f"{head}protocol {ip.proto}, length {len(ip.payload)}"
 
 
@@ -250,6 +312,15 @@ class CapturedFrame:
         return f"{self.time:.6f} {describe(self.raw)[1]}"
 
 
+def _link_type(raw: bytes) -> int:
+    """The number that recordings use for a sort of cable: Ethernet, Cisco's HDLC or PPP."""
+    return (104 if raw[:2] == HDLC_START else 50) if is_serial(raw) else 1
+
+
+def _without_crc(raw: bytes) -> bytes:
+    return raw[:-2] if is_serial(raw) else raw[:-4]
+
+
 class Capture:
     """Records frames until ``stop()``. Also works in a ``with`` block.
 
@@ -298,11 +369,32 @@ class Capture:
         return "\n".join(map(str, self.frames))
 
     def to_pcap(self) -> bytes:
-        """A classic pcap file with nanosecond timestamps. The CRC is left off, as in real captures."""
-        out = [struct.pack("<IHHiIII", 0xA1B23C4D, 2, 4, 0, 0, 262144, 1)]
+        """A classic pcap file with nanosecond timestamps. The CRC is left off, as in real captures.
+
+        A file of that kind holds one sort of cable. When serial lines and Ethernet are mixed, the newer pcapng
+        format is used, which Wireshark and tcpdump recognise by themselves.
+        """
+        sorts = sorted({_link_type(f.raw) for f in self.frames}) or [1]
+        if len(sorts) > 1:
+            return self._to_pcapng(sorts)
+        out = [struct.pack("<IHHiIII", 0xA1B23C4D, 2, 4, 0, 0, 262144, sorts[0])]
         for frame in self.frames:
-            data, ns = frame.raw[:-4], round(frame.time * 1e9)
+            data, ns = _without_crc(frame.raw), round(frame.time * 1e9)
             out.append(struct.pack("<IIII", ns // 10**9, ns % 10**9, len(data), len(data)) + data)
+        return b"".join(out)
+
+    def _to_pcapng(self, sorts: "list[int]") -> bytes:
+        def block(kind: int, body: bytes) -> bytes:
+            body += bytes(-len(body) % 4)
+            size = struct.pack("<I", len(body) + 12)
+            return struct.pack("<I", kind) + size + body + size
+        out = [block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))]
+        out += [block(1, struct.pack("<HHI", sort, 0, 262144) + struct.pack("<HHB3xHH", 9, 1, 9, 0, 0))
+                for sort in sorts]
+        for frame in self.frames:
+            data, ns = _without_crc(frame.raw), round(frame.time * 1e9)
+            out.append(block(6, struct.pack("<IIIII", sorts.index(_link_type(frame.raw)), ns >> 32, ns & 0xFFFFFFFF,
+                                            len(data), len(data)) + data))
         return b"".join(out)
 
     def save(self, path: "str | Path") -> Path:

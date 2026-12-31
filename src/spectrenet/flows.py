@@ -121,6 +121,24 @@ def rewrite_error(packet: IPv4, *, src: IPv4Address | None = None, dst: IPv4Addr
                    payload=replace(icmp, payload=bytes(raw)).encode(), came_as=packet.came_as or packet)
 
 
+def limit_segments(packet: IPv4, most: int) -> IPv4:
+    """"ip tcp adjust-mss": lower what the two ends of a new connection tell each other about their packet size."""
+    data = packet.payload
+    if not tcp_flags(packet) & SYN or packet.offset:
+        return packet
+    at, end = 20, min((data[12] >> 4) * 4, len(data))
+    while at + 1 < end and data[at]:
+        size = 1 if data[at] == 1 else data[at + 1]
+        if data[at] == 2 and size == 4 and at + 4 <= end:
+            old, new = bytes(data[at + 2:at + 4]), min(int.from_bytes(data[at + 2:at + 4], "big"), most)
+            changed = bytearray(data)
+            changed[at + 2:at + 4] = new.to_bytes(2, "big")
+            _adjust(changed, 16, old, new.to_bytes(2, "big"))
+            return replace(packet, payload=bytes(changed)) if at % 2 == 0 else packet
+        at += max(1, size)
+    return packet
+
+
 def pick_port(wanted: int, taken: Callable[[int], bool]) -> int | None:
     """Keep the port if it is free, or else find one in the same range, as real address sharing does."""
     if not taken(wanted):

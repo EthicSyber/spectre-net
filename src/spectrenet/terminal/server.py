@@ -28,7 +28,7 @@ def virtual_files(d: "PC") -> "dict[str, Callable[[], str]]":
         "/etc/hosts": lambda: "\n".join(["127.0.0.1\tlocalhost", *(
             f"{ip}\t{name}" for name, ip in [*r.hosts.items(), *r.hosts6.items()])]),
         "/etc/resolv.conf": lambda: "\n".join([*([f"search {r.domain}"] if r.domain else []),
-                                               *(f"nameserver {s}" for s in r.servers + d.stack.v6.dns)]),
+                                               *(f"nameserver {s}" for s in r.in_use)]),
         "/etc/fstab": lambda: "\n".join(f"{source} {spot} {'ext4' if source.startswith('/dev/') else 'nfs'} "
                                         "_netdev,x-systemd.automount 0 0" for spot, source in d.files.wanted.items()),
         "/var/log/syslog": lambda: "\n".join(log_lines(d)),

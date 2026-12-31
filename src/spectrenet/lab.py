@@ -23,7 +23,10 @@ from .firewall import Firewall
 from .gadgets import Microwave, Smartphone
 from .home import HomeRouter
 from .interfaces import Interface
+from .internet import Internet
 from .link import Link
+from .mobile import CellTower, MobileModem
+from .modems import HeadEnd, Modem
 from .monitor import Monitor
 from .network import Network
 from .phones import Phone
@@ -31,13 +34,16 @@ from .plain import Hub, MediaConverter, PlainDevice, PowerInjector, UnmanagedSwi
 from .servers import LoadBalancer, ProxyServer
 from .services import DhcpPool
 from .storage import Storage
+from .vpn import VpnGateway
 from .wlan import Profile
+from .wireguard import WgPort
 from .services.voice import Line, PhoneEntry
 
 VERSION = 1
 KINDS = {**MAIN_KINDS, **{c.kind: c for c in (Hub, UnmanagedSwitch, MediaConverter, Printer, Camera, Phone, Firewall,
                                            HomeRouter, PowerInjector, Smartphone, Microwave, AccessPoint,
-                                           WirelessController, LoadBalancer, ProxyServer, Storage, Monitor)}}
+                                           WirelessController, LoadBalancer, ProxyServer, Storage, Monitor, Modem, HeadEnd,
+                                           CellTower, MobileModem, VpnGateway, Internet)}}
 
 
 def network_to_dict(net: Network) -> dict[str, Any]:
@@ -56,7 +62,7 @@ def network_to_dict(net: Network) -> dict[str, Any]:
 def _device_to_dict(device: Device) -> dict[str, Any]:
     data: dict[str, Any] = {"name": device.name, "kind": device.kind, "mac": str(device.base_mac),
                             "powered": device.switched_on, "ports": [p.name for p in device.ports]}
-    if isinstance(device, (PlainDevice, Appliance, HomeRouter, AccessPoint)):
+    if isinstance(device, (PlainDevice, Appliance, HomeRouter, AccessPoint, Internet)):
         data["options"] = device.options
     if isinstance(device, Switch) and device.supply:
         data["poe"] = device.supply.budget
@@ -76,7 +82,7 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
                     "up": i.admin_up,
                     "ipv6": _ipv6(i),
                 }
-                for i in device.interfaces.values()
+                for i in device.interfaces.values() if not isinstance(i, WgPort)
             },
             routes=[
                 {"network": str(r.network), "via": str(r.next_hop), "distance": r.distance}
@@ -170,6 +176,8 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
     if kind is None:
         raise ConfigurationError(f"Unknown kind of device: {data['kind']!r}")
     device: Device
+    if issubclass(kind, (Modem, HeadEnd, CellTower, MobileModem)):
+        return kind(data["name"], **data["options"])
     if issubclass(kind, PlainDevice):
         return kind(data["name"], data["ports"], **data["options"])
     if issubclass(kind, HomeRouter):
@@ -180,7 +188,7 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
         elif issubclass(kind, Smartphone):
             device = kind(data["name"])
         else:
-            device = kind(data["name"], os=data["os"])
+            device = kind(data["name"], os=data["os"], **({"vpn": None} if kind is VpnGateway else {}))
             device.interfaces.clear()
             device.dhcp_clients.clear()
             for name in data["ports"]:

@@ -17,6 +17,11 @@
     return "rgba(" + (n >> 16) + "," + (n >> 8 & 255) + "," + (n & 255) + "," + a + ")";
   }
 
+  Object.assign(COLOURS, {  // encrypted, and dialling in
+    ESP: "#4be3b0", WIREGUARD: "#4be3b0", IKE: "#c8f56a", PPPOE: "#7f9cff", PPP: "#7f9cff", HDLC: "#7f9cff",
+    NTP: "#9fb8da", SYSLOG: "#ffd76b", SNMP: "#ffd76b", ISCSI: "#9dffb0", NFS: "#9dffb0"
+  });
+
   // ---- device icons: line drawings on a 40 by 40 field centred on 0,0 ----
   function path(c, points, close) {
     c.moveTo(points[0], points[1]);
@@ -52,7 +57,17 @@
     smartphone: function (c) { box(c, -8.5, -16, 17, 32, 3.5); path(c, [-2.5, -12.5, 2.5, -12.5]); path(c, [-3, 12.5, 3, 12.5]); },
     printer: function (c) { box(c, -16, -4, 32, 14, 2.5); path(c, [-10, -4, -10, -15, 10, -15, 10, -4]); path(c, [-10, 5, -10, 15, 10, 15, 10, 5]); path(c, [11, 0, 11.4, 0]); },
     camera: function (c) { box(c, -16, -9, 24, 15, 3); path(c, [8, -4, 16, -8, 16, 5, 8, 1]); path(c, [-4, 6, -4, 14]); path(c, [-10, 14, 2, 14]); c.moveTo(-2.5, -1.5); c.arc(-6, -1.5, 3.5, 0, 7); },
-    microwave: function (c) { box(c, -18, -11, 36, 23, 2.5); box(c, -14, -7, 21, 15, 1.5); path(c, [12, -5, 12.4, -5]); path(c, [12, 0, 12.4, 0]); path(c, [12, 5, 12.4, 5]); }
+    microwave: function (c) { box(c, -18, -11, 36, 23, 2.5); box(c, -14, -7, 21, 15, 1.5); path(c, [12, -5, 12.4, -5]); path(c, [12, 0, 12.4, 0]); path(c, [12, 5, 12.4, 5]); },
+    loadbalancer: function (c) { box(c, -17, -13, 34, 26, 3); arrow(c, -12, 0, -3, 0); arrow(c, 0, -2, 11, -8); arrow(c, 1, 0, 12, 0); arrow(c, 0, 2, 11, 8); },
+    proxy: function (c) { box(c, -10, -17, 20, 34, 2.5); arrow(c, -6, -6, 6, -6); arrow(c, 6, 1, -6, 1); path(c, [-10, 9, 10, 9]); path(c, [5, 13, 5.4, 13]); },
+    storage: function (c) { [-11, 0, 11].forEach(function (y) { c.moveTo(14, y); c.ellipse(0, y, 14, 4.5, 0, 0, Math.PI * (y < 0 ? 2 : 1)); }); path(c, [-14, -11, -14, 11]); path(c, [14, -11, 14, 11]); },
+    monitor: function (c) { screenOn(c, 32, 22); path(c, [-12, -3, -6, -3, -3, -10, 1, 2, 4, -4, 12, -4]); path(c, [-10, 13, 10, 13]); path(c, [0, 7, 0, 13]); },
+    modem: function (c) { box(c, -15, -3, 30, 13, 3); [-9, -3, 3].forEach(function (x) { path(c, [x, 4, x + 0.4, 4]); }); path(c, [10, -3, 10, -14]); path(c, [-15, 14, -19, 14]); },
+    headend: function (c) { box(c, -10, -17, 20, 34, 2.5); [-11, -5, 1, 7].forEach(function (y) { path(c, [-6, y, 6, y]); }); [-6, 0, 6].forEach(function (y) { path(c, [10, y, 17, y * 1.8]); }); },
+    tower: function (c) { path(c, [-9, 17, 0, -7, 9, 17]); path(c, [-5.5, 8, 5.5, 8]); path(c, [-3, 1, 3, 1]); path(c, [-5.5, 8, 3, 1]); wave(c, 0, -8, 2); },
+    mobilemodem: function (c) { box(c, -14, 2, 28, 12, 3); path(c, [-8, 8, -7.6, 8]); path(c, [-3, 8, -2.6, 8]); path(c, [9, 2, 9, -8]); wave(c, 0, -2, 2); },
+    vpn: function (c) { path(c, [0, -17, 14, -12, 14, 1, 8, 11, 0, 17, -8, 11, -14, 1, -14, -12], true); box(c, -5.5, -2, 11, 9, 1.5); c.moveTo(-3.5, -2); c.lineTo(-3.5, -5); c.arc(0, -5, 3.5, Math.PI, 0); c.lineTo(3.5, -2); },
+    internet: function (c) { c.moveTo(17, 0); c.arc(0, 0, 17, 0, 7); c.moveTo(7, 0); c.ellipse(0, 0, 7, 17, 0, 0, 7); path(c, [-17, 0, 17, 0]); path(c, [-14.5, -9, 14.5, -9]); path(c, [-14.5, 9, 14.5, 9]); }
   };
   function wave(c, x, y, n) {
     for (var i = 1; i <= n; i++) { var r = i * 4.6; c.moveTo(x - r * 0.75, y - r * 0.66); c.arc(x, y, r, Math.PI * 1.23, Math.PI * 1.77); }
@@ -62,7 +77,7 @@
     c.save();
     c.translate(x, y); c.scale(size / 40, size / 40);
     c.lineJoin = c.lineCap = "round";
-    if (glow) { c.beginPath(); ICONS[kind](c); c.strokeStyle = rgba(line, 0.16 * glow); c.lineWidth = 6; c.stroke(); }
+    if (glow) { c.beginPath(); (ICONS[kind] || ICONS.hub)(c); c.strokeStyle = rgba(line, 0.16 * glow); c.lineWidth = 6; c.stroke(); }
     c.beginPath(); (ICONS[kind] || ICONS.hub)(c);
     c.strokeStyle = line; c.lineWidth = Math.max(1.5, 1.35 * 40 / size); c.stroke();
     c.restore();

@@ -10,7 +10,7 @@ from .addresses import (BROADCAST_MAC, IP, LIMITED_BROADCAST, UNSPECIFIED, Mac, 
 from .clock import Timer
 from .errors import (AddressOverlapError, MessageTooLongError, NetworkError, NoRouteError,
                      NoSourceAddressError, PacketDecodeError, PacketError, PortInUseError)
-from .flows import Gate
+from .flows import Gate, limit_segments
 from .interfaces import Interface, Null
 from .packets import (ARP_REPLY, ARP_REQUEST, ETH_ARP, ETH_IPV4, ETH_IPV6, ICMP, TCP, UDP, Arp, Icmp, Icmp6, IPv4,
                       IPv6, TcpSegment, UdpDatagram)
@@ -107,29 +107,31 @@ class IPStack(RoutingTable):
         return ip in LOOPBACK_NET or any(i.ip == ip or ip in i.shared for i in self.device.interfaces.values())
 
     def connected(self) -> list[Route]:
-        return [Route(i.address.network, "C", None, i) for i in self.interfaces if i.is_up]
+        ends = [Route(IPv4Network(i.peer), "C", None, i) for i in self.device.interfaces.values() if i.peer and i.is_up]
+        return [Route(i.address.network, "C", None, i) for i in self.interfaces if i.is_up] + ends
 
     # --- sending -----------------------------------------------------------
-    def source_for(self, dst: IP) -> IP:
+    def source_for(self, dst: IP, avoid: Interface | None = None) -> IP:
         """The address this device would send from."""
         if dst.version == 6:
-            return self.v6.source_for(dst)
+            return self.v6.source_for(dst, self.v6.lookup(dst, avoid)[0] if avoid else None)
         if self.is_local(dst):
             return dst
-        iface = self.lookup(dst)[0]
+        iface = self.lookup(dst, avoid)[0]
         if iface.ip is None:
             raise NoSourceAddressError(f"{iface.name} has no IP address")
         return iface.ip
 
     def send(self, proto: int, payload: bytes, dst: IP, *, src: IP | None = None,
              ttl: int | None = None, dont_fragment: bool = False,
-             interface: Interface | None = None, dscp: int = 0, mac: Mac | None = None) -> None:
+             interface: Interface | None = None, dscp: int = 0, mac: Mac | None = None,
+             avoid: Interface | None = None) -> None:
         """Send from this device. Raises NetworkError when it cannot leave at all.
 
         ``mac`` is another source MAC address for multicasts, as routers that share a gateway address need.
         """
         if dst.version == 6:
-            self.v6.send(proto, payload, dst, src=src, ttl=ttl, interface=interface, dscp=dscp)
+            self.v6.send(proto, payload, dst, src=src, ttl=ttl, interface=interface, dscp=dscp, avoid=avoid)
             return
         if len(payload) > 65515:
             raise MessageTooLongError(f"{len(payload)} bytes do not fit in one IPv4 packet")
@@ -141,8 +143,8 @@ class IPStack(RoutingTable):
         elif self.is_local(dst):
             self.device.clock.after(0.00001, self._deliver, replace(packet, src=src or dst), None)
         else:
-            iface, hop = self.lookup(dst)
-            self._transmit(replace(packet, src=src or self.source_for(dst)), iface, hop)
+            iface, hop = self.lookup(dst, avoid)
+            self._transmit(replace(packet, src=src or self.source_for(dst, avoid)), iface, hop)
 
     def _reply(self, proto: int, payload: bytes, dst: IPv4Address, src: IPv4Address | None) -> None:
         """Send without raising, for answers sent from inside event handling."""
@@ -156,6 +158,8 @@ class IPStack(RoutingTable):
             self.drop("routed to Null0", packet)
             self.send_icmp_error(packet, Icmp(Icmp.UNREACHABLE, Icmp.HOST))
             return
+        if iface.adjust_mss:
+            packet = limit_segments(packet, iface.adjust_mss)
         if packet.size > iface.mtu and packet.dont_fragment:
             self.drop("too big and must not be fragmented", packet)
             self.send_icmp_error(packet, Icmp(Icmp.UNREACHABLE, Icmp.FRAG_NEEDED, 0, iface.mtu))
@@ -230,6 +234,7 @@ class IPStack(RoutingTable):
             return
         shared = next((mac for mac, ip in iface.virtual.items() if ip == arp.target_ip), None)
         for_us = arp.target_ip == iface.ip or shared is not None or (
+            iface.proxy_neighbours and arp.target_ip != arp.sender_ip and arp.target_ip in iface.address.network) or (
             self.gate is not None and arp.target_ip != arp.sender_ip and self.gate.answers_for(arp.target_ip, iface))
         key = (iface, arp.sender_ip)
         if arp.sender_ip in iface.address.network and (
@@ -297,6 +302,8 @@ class IPStack(RoutingTable):
         if packet.dst in LOOPBACK_NET or packet.src in LOOPBACK_NET:
             self.drop("loopback address on the wire", packet)
             return
+        if iface.adjust_mss:
+            packet = limit_segments(packet, iface.adjust_mss)
         if self.gate:
             allowed = self.gate.arriving(packet, iface)
             if allowed is None:
@@ -448,13 +455,14 @@ class IPStack(RoutingTable):
 
     def send_udp(self, sport: int, data: bytes, dst: IP, dport: int, *,
                  src: IP | None = None, interface: Interface | None = None,
-                 ttl: int | None = None, dscp: int = 0, mac: Mac | None = None) -> None:
+                 ttl: int | None = None, dscp: int = 0, mac: Mac | None = None,
+                 avoid: Interface | None = None) -> None:
         if len(data) > 65507:
             raise MessageTooLongError(f"{len(data)} bytes do not fit in one UDP datagram")
         if src is None:
-            src = (interface.ip or UNSPECIFIED) if interface and dst.version == 4 else self.source_for(dst)
+            src = (interface.ip or UNSPECIFIED) if interface and dst.version == 4 else self.source_for(dst, avoid)
         self.send(UDP, UdpDatagram(sport, dport, data).encode(src, without_zone(dst)), dst, src=src, ttl=ttl,
-                  interface=interface, dscp=dscp, mac=mac)
+                  interface=interface, dscp=dscp, mac=mac, avoid=avoid)
 
     def _receive_udp(self, packet: Any, iface: Interface | None) -> None:
         datagram = UdpDatagram.decode(packet.payload, packet.src, packet.dst)

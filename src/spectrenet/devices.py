@@ -16,8 +16,10 @@ from .errors import (SpectreError, ConfigurationError, DeviceNotAttachedError, D
                      NameNotFoundError, NetworkError, NoFreeInterfaceError, PacketDecodeError, PacketError,
                      TcpTimeoutError, TransportError, UnknownInterfaceError, WirelessError)
 from .events import Event
+from .ipsec import Ike, simple_tunnel
 from .interfaces import Interface, Loopback, Null, Port, PortChannel, SubInterface, Svi, full_name
 from .packets import DhcpMessage, DnsRecord, Ethernet, UdpDatagram
+from .packets.ppp import ETH_PPPOE, ETH_PPPOE_DATA, is_serial
 from .packets.lacp import ETH_SLOW, SLOW_MAC
 from .packets.stp import IEEE_MAC, PVST_MAC
 from .nat import RouterGate
@@ -25,9 +27,11 @@ from .bgp import Bgp
 from .gateways import Gateways
 from .ospf import Ospf
 from .policy import Policy
+from .pppoe import Dialer, Lines, VirtualTemplate
 from .port_security import PortSecurity
 from .power import PowerSupply
 from .recovery import Recovery
+from .serial_line import SerialPort
 from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, Resolver
 from .services.dns import reverse_name
 from .services.dhcp import relay
@@ -65,6 +69,7 @@ class Device(Duties):
     default_ttl = 64
     queue_while_arping = True
     arp_timeout = 300.0
+    stack_type: type[IPStack] = IPStack
 
     def __init__(self, name: str) -> None:
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,62}", name or ""):
@@ -78,7 +83,7 @@ class Device(Duties):
         self.feed: "Port | None" = None  # the port that powers it
         self.supply: "PowerSupply | None" = None  # what it can give others
         self.interfaces: dict[str, Interface] = {}
-        self.stack = IPStack(self, forwarding=self.forwarding, ttl=self.default_ttl,
+        self.stack = self.stack_type(self, forwarding=self.forwarding, ttl=self.default_ttl,
                              queue_while_arping=self.queue_while_arping, arp_timeout=self.arp_timeout)
         self.resolver = Resolver(self)
         self.dhcp_clients: dict[str, DhcpClient] = {}
@@ -87,6 +92,9 @@ class Device(Duties):
         self.call_server: CallServer | None = None
         self.radius_server: RadiusServer | None = None
         self.discovery: "Discovery | None" = None
+        self.pppoe: Lines | None = None  # logging in to a provider, or being one
+        self.users: dict[str, str] = {}  # names and passwords of those who may log in
+        self.local_pools: dict[str, tuple[IPv4Address, IPv4Address]] = {}  # addresses to hand out to them
         self._start_duties()
         self._dhcp_socket: Any = None
         self._ping_id = 0
@@ -131,7 +139,7 @@ class Device(Duties):
         index = len(self.ports)
         if index >= 250:
             raise InterfaceError("A device can have at most 250 ports")
-        port = Port(self, name, index, switched=switched)
+        port = SerialPort(self, name, index) if name.startswith("Serial") else Port(self, name, index, switched=switched)
         port.v6.autoconf = self.ipv6
         self.interfaces[name] = port
         return port
@@ -173,12 +181,17 @@ class Device(Duties):
                 other.refresh()
         if iface.name in self.dhcp_clients:
             self.dhcp_clients[iface.name].interface_changed()
+        if self.pppoe:
+            self.pppoe.changed(iface)
         self.addresses_changed()
 
     def receive(self, port: Port, raw: bytes) -> None:
         port.counters["rx_packets"] += 1
         port.counters["rx_bytes"] += len(raw)
         self.emit("frame.received", interface=port.name, raw=raw)
+        if isinstance(port, SerialPort) and is_serial(raw):
+            port.arrived(raw)
+            return
         try:
             frame = Ethernet.decode(raw)
         except PacketDecodeError as exc:
@@ -197,7 +210,10 @@ class Device(Duties):
                 self.emit("frame.dropped", interface=port.name, reason=f"no interface for VLAN {frame.vlan}",
                           raw=b"")
                 return
-        if frame.dst == port.mac or frame.dst.is_group or frame.dst in iface.virtual:
+        if frame.ethertype in (ETH_PPPOE, ETH_PPPOE_DATA):
+            if self.pppoe and (frame.dst == iface.mac or frame.dst.is_group):
+                self.pppoe.receive(iface, frame)
+        elif frame.dst == port.mac or frame.dst.is_group or frame.dst in iface.virtual:
             self.stack.receive(iface, frame.ethertype, frame.payload, broadcast=frame.dst.is_group)
 
     def neighbor_heard(self, port: Port, info: "Introduction") -> None:
@@ -249,6 +265,8 @@ class Device(Duties):
     def power_off(self) -> None:
         self.switched_on = False
         if self.powered:
+            if self.pppoe:
+                self.pppoe.reset()
             self.stack.reset()
             for client in self.dhcp_clients.values():
                 client.stop(release=False)
@@ -652,6 +670,7 @@ class CiscoDevice(Device):
         self.access_lists: dict[str, AccessList] = {}
         self.ospf: Ospf | None = None
         self.bgp: Bgp | None = None
+        self.ike: Ike | None = None  # the keys of its VPN tunnels
         self.gateways = Gateways(self)
         self._checking = False  # whether tunnels are about to be looked at
         self.policy = Policy()  # prefix lists and route maps
@@ -705,6 +724,8 @@ class CiscoDevice(Device):
             if process:
                 process.reset()
         self.gateways.reset()
+        if self.ike:
+            self.ike.reset()
         super().power_off()
 
     def relay_dhcp(self, datagram: UdpDatagram, packet: Any, iface: Interface | None) -> bool:
@@ -743,6 +764,10 @@ class CiscoDevice(Device):
             made = Null(self, name)
         elif re.fullmatch(r"Tunnel\d+", name) and self.forwarding:
             made = Tunnel(self, name)
+        elif re.fullmatch(r"Dialer\d+", name) and self.like == "router":
+            made = Dialer(self, name)
+        elif re.fullmatch(r"Virtual-Template\d+", name) and self.like == "router":
+            made = VirtualTemplate(self, name)
         else:
             made = self._create_special(name)
         self.interfaces[name] = made
@@ -763,6 +788,9 @@ class CiscoDevice(Device):
             self.bridge.snooping.forget(iface)
         elif isinstance(iface, Port):
             raise InterfaceError("Physical interfaces cannot be removed")
+        if self.pppoe:
+            for client in [c for c in self.pppoe.clients if c.iface is iface]:
+                self.pppoe.drop_client(client.port)
         self.set_ip(iface.name, None)
         self.remove_ip6(iface.name)
         iface.set_admin(False)
@@ -799,6 +827,55 @@ class Router(CiscoDevice):
         if dot and isinstance(self.interfaces.get(parent), Port):
             return SubInterface(self.interfaces[parent], int(number))
         return super()._create_special(name)
+
+    def vpn(self, name: str, *, peer: str, key: str, address: str, source: str) -> Tunnel:
+        """An encrypted tunnel to another router, such as "Tunnel0". Both ends need the same ``key``.
+
+        ``source`` is our interface on the internet, ``peer`` the other router's address there, and ``address``
+        our own inside the tunnel, such as "10.255.0.1/30". Routes to the other site are still up to you.
+        """
+        self.configure(simple_tunnel(name, source=source, peer=peer, key=key, address=address))
+        return self.interface(name)  # type: ignore[return-value]
+
+    def serve_pppoe(self, port: str, users: "dict[str, str]", first: str, last: str, *, address: str,
+                    dns: "str | list[str]" = (), auth: str = "chap") -> VirtualTemplate:
+        """Let customers behind ``port`` log in with a name and a password, as DSL providers do.
+
+        They get addresses from ``first`` to ``last``. ``address`` is the router's own, for a loopback interface.
+        """
+        servers = [dns] if isinstance(dns, str) else list(dns)
+        for user, password in users.items():
+            if not all(word and not any(c.isspace() for c in word) for word in (user, password)):
+                raise ConfigurationError("Names and passwords for a login need at least one letter and no spaces")
+        self.configure("\n".join([
+            *(f"username {user} password 0 {password}" for user, password in users.items()),
+            f"ip local pool CUSTOMERS {to_ip(first)} {to_ip(last)}", "interface Loopback100",
+            f"ip address {to_ip(address)} 255.255.255.255", "interface Virtual-Template1",
+            "ip unnumbered Loopback100", f"ppp authentication {auth}", "peer default ip address pool CUSTOMERS",
+            *([f"ppp ipcp dns {' '.join(map(str, map(to_ip, servers[:2])))}"] if servers else []),
+            "bba-group pppoe global", "virtual-template 1", f"interface {port}", "no shutdown",
+            "pppoe enable group global"]))
+        return self.interface("Virtual-Template1")  # type: ignore[return-value]
+
+    def dial(self, port: str, user: str, password: str, *, number: int = 1) -> Dialer:
+        """Log in to a provider through ``port`` (PPPoE), with a default route and name servers from there."""
+        if not all(word and not any(c.isspace() for c in word) for word in (user, password)):
+            raise ConfigurationError("Names and passwords for a login need at least one letter and no spaces")
+        self.configure(f"""
+            interface Dialer{number}
+             ip address negotiated
+             encapsulation ppp
+             dialer pool {number}
+             ppp chap hostname {user}
+             ppp chap password 0 {password}
+             ppp pap sent-username {user} password 0 {password}
+             ppp ipcp dns request
+             ppp ipcp route default
+             ip tcp adjust-mss 1452
+            interface {port}
+             no shutdown
+             pppoe-client dial-pool-number {number}""")
+        return self.interface(f"Dialer{number}")  # type: ignore[return-value]
 
 
 class Switch(CiscoDevice):

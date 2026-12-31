@@ -149,6 +149,7 @@ PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "wlanid": (_number(1, 4096), "<1-4096>  WLAN ID"), "txlevel": (_number(1, 8), "<1-8>  power level, 1 is the most"),
     "stratum": (_number(1, 15), "<1-15>  stratum number"),
     "stations": (_number(1, 255), "<1-255>  clients"),
+    "mss": (_number(500, 1460), "<500-1460>  segment size in bytes"),
     "ralifetime": (_number(0, 9000), "<0-9000>  seconds"),
 }
 
@@ -180,7 +181,7 @@ def tokenize(line: str, virtual: bool = False) -> list[Token]:
     out: list[Token] = []
     for token in tokens:
         if virtual and out and token.text.isdigit() and re.fullmatch(
-                r"lo(o(p(b(a(ck?)?)?)?)?)?|tu(n(n(el?)?)?)?|vl(an?)?|"
+                r"lo(o(p(b(a(ck?)?)?)?)?)?|tu(n(n(el?)?)?)?|vl(an?)?|di(a(l(er?)?)?)?|virtual-template|"
                 r"po(r(t(-channel)?)?)?|bvi?|do(t(11(r(a(d(io?)?)?)?)?)?)?",
                 out[-1].text.lower()):
             out[-1] = Token(out[-1].text + " " * out[-1].text.endswith("1") + token.text, out[-1].column)

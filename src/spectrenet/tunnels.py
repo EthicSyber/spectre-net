@@ -1,4 +1,7 @@
-"""GRE tunnels (RFC 2784): a cable that is not there. Packets travel inside other packets across any network."""
+"""GRE and IPsec tunnels: a cable that is not there. Packets travel inside other packets across any network.
+
+GRE (RFC 2784) hides nothing. With a protection profile, ``ipsec.py`` agrees on keys with the far end first.
+"""
 from __future__ import annotations
 
 import struct
@@ -17,6 +20,7 @@ if TYPE_CHECKING:
 
 GRE = 47
 RECURSION_PAUSE = 10.0
+MTU = {"gre": 1476, "ipsec": 1438}  # 1500 less everything that goes around a packet
 
 
 @dataclass(frozen=True)
@@ -54,7 +58,10 @@ class Tunnel(Interface):
 
     def __init__(self, device: "Device", name: str) -> None:
         super().__init__(device, name)
-        self.mtu = 1476  # 1500 less the outer IP and GRE headers
+        self.mode = "gre"  # or "ipsec", where the packets have nothing but the encryption around them
+        self.protection = ""  # an IPsec profile
+        self.base_line = False  # whether the far end could be reached, apart from any keys
+        self.mtu = MTU[self.mode]
         self.source: "Interface | IPv4Address | None" = None
         self.destination: IPv4Address | None = None
         self.key: int | None = None
@@ -91,8 +98,27 @@ class Tunnel(Interface):
                     self._paused_until = clock.now + RECURSION_PAUSE
                     clock.after(RECURSION_PAUSE, self.check, background=True)
                     self.device.emit("tunnel.recursion", interface=self.name)
+        self.base_line = line and self.admin_up
+        ike = self.device.ike
+        if ike:
+            ike.look()
+        if self.protection or self.mode == "ipsec":
+            line = line and ike is not None and ike.child_for(self) is not None
         self.line = line and (self.keepalive is None or self._missed <= self.keepalive[1])
         self.refresh()
+
+    def set_admin(self, up: bool) -> None:
+        super().set_admin(up)
+        if self.device.network and self.protection:
+            self.check()
+
+    def set_mode(self, mode: str) -> None:
+        """"gre" or "ipsec". The size of the packets that fit follows, unless it was set by hand."""
+        if self.mtu == MTU[self.mode]:
+            self.mtu = MTU[mode]
+        self.mode = mode
+        if self.device.network:
+            self.device.routes_changed()
 
     def set_keepalive(self, every: int | None, tries: int = 3) -> None:
         """Without this, a tunnel looks fine even when the router at the far end is gone."""
@@ -111,6 +137,8 @@ class Tunnel(Interface):
             return
         self._beat = self.device.clock.after(self.keepalive[0], self._ask, background=True)
         source, stack = self.source_ip, self.device.stack
+        if self.protection or self.mode != "gre":
+            return  # the keys have their own way of noticing
         if not (self.admin_up and self.device.powered and source and self.destination):
             return
         self._missed += 1
@@ -134,8 +162,16 @@ class Tunnel(Interface):
                 return
             self.counters["tx_packets"] += 1
             self.counters["tx_bytes"] += len(payload)
+            dscp = payload[1] >> 2 if payload[0] >> 4 == 4 else 0
+            if self.protection:
+                inside = (GRE, GrePacket(ethertype, payload, self.key).encode()) if self.mode == "gre" else (4, payload)
+                if self.mode == "ipsec" and ethertype != ETH_IPV4:
+                    self.device.stack.drop("only IPv4 goes through this tunnel", dst=self.destination)
+                elif not self.device.ike.protect(self, *inside, dscp):
+                    self.device.stack.drop("no keys for this tunnel yet", dst=self.destination)
+                return
             self.device.stack.send(GRE, GrePacket(ethertype, payload, self.key).encode(), self.destination,
-                                   src=self.source_ip, ttl=255, dscp=payload[1] >> 2 if payload[0] >> 4 == 4 else 0)
+                                   src=self.source_ip, ttl=255, dscp=dscp)
         except NetworkError as exc:
             self.device.stack.drop(str(exc), dst=self.destination)
 
@@ -143,7 +179,7 @@ class Tunnel(Interface):
         """Any tunnel can take the packet in; it goes to the one it belongs to."""
         gre = GrePacket.decode(packet.payload)
         for tunnel in self.device.interfaces.values():
-            if not isinstance(tunnel, Tunnel) or tunnel.key != gre.key \
+            if not isinstance(tunnel, Tunnel) or tunnel.key != gre.key or tunnel.protection or tunnel.mode != "gre" \
                     or (tunnel.destination, tunnel.source_ip) != (packet.src, packet.dst):
                 continue
             if gre.proto == 0:  # our own keepalive came back
@@ -152,8 +188,20 @@ class Tunnel(Interface):
                     tunnel.check()
                 return
             if tunnel.admin_up:  # even while its line is down, or two ends waiting for each other would wait for ever
-                tunnel.counters["rx_packets"] += 1
-                tunnel.counters["rx_bytes"] += len(gre.payload)
-                self.device.stack.receive(tunnel, gre.proto, gre.payload, broadcast=False)
+                tunnel._arrived(gre.proto, gre.payload)
                 return
         self.device.stack.drop("no tunnel for this GRE packet", packet)
+
+    def _arrived(self, ethertype: int, payload: bytes) -> None:
+        self.counters["rx_packets"] += 1
+        self.counters["rx_bytes"] += len(payload)
+        self.device.stack.receive(self, ethertype, payload, broadcast=False)
+
+    def unhidden(self, following: int, data: bytes) -> None:
+        """Something came out of the encryption."""
+        if following == GRE and self.mode == "gre":
+            gre = GrePacket.decode(data)
+            if gre.key == self.key and gre.proto:
+                self._arrived(gre.proto, gre.payload)
+        elif following == 4 and self.mode == "ipsec":
+            self._arrived(ETH_IPV4, data)

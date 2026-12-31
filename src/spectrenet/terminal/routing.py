@@ -12,6 +12,7 @@ from ..ospf import Imported, Ospf
 from ..policy import PrefixList, PrefixRule, Step
 from ..tunnels import Tunnel
 from . import show_routing as show
+from .vpn import running_tunnel
 from .parser import Command
 
 if TYPE_CHECKING:
@@ -607,7 +608,6 @@ def _tunnels(t: "CiscoTerminal") -> dict[str, list[Command]]:
                Command("no tunnel source", lambda: tunnel("source", None)),
                Command("tunnel destination <ip>", lambda ip: tunnel("destination", ip)),
                Command("no tunnel destination", lambda: tunnel("destination", None)),
-               Command("tunnel mode gre ip", lambda: None), Command("no tunnel mode", lambda: None),
                Command("keepalive", lambda: keepalive(10)), Command("keepalive <rank>", lambda n: keepalive(n)),
                Command("keepalive <rank> <rank>", lambda n, tries: keepalive(n, tries)),
                Command("no keepalive", lambda: keepalive(None)),
@@ -649,6 +649,7 @@ def running_interface(iface: Interface) -> list[str]:
         if group.name:
             out.append(f"{start} {'name' if protocol == 'HSRP' else 'description'} {group.name}")
     if isinstance(iface, Tunnel):
+        out += running_tunnel(iface)[:-1 if iface.protection else None]
         if iface.source:
             out.append(f"tunnel source {iface.source.name if isinstance(iface.source, Interface) else iface.source}")
         if iface.destination:

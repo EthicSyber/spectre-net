@@ -313,10 +313,10 @@ class IPv6Stack(RoutingTable):
         raise NoRouteError(f"{dst} could be on any interface", device=self.device.name, dst=dst,
                            hint=f"Name one, such as {dst}%{up[0].name}." if up else None)
 
-    def lookup(self, dst: IPv6Address) -> "tuple[Interface, IPv6Address]":
+    def lookup(self, dst: IPv6Address, avoid: "Interface | None" = None) -> "tuple[Interface, IPv6Address]":
         if dst.is_link_local or dst.is_multicast:
             return self._interface_for(dst), without_zone(dst)
-        return super().lookup(dst)
+        return super().lookup(dst, avoid)
 
     def mtu_to(self, dst: IPv6Address) -> int:
         mtu = 1500 if self.is_local(dst) else self.lookup(dst)[0].mtu
@@ -342,7 +342,8 @@ class IPv6Stack(RoutingTable):
                                         128 - (int(a.ip) ^ int(dst)).bit_length())).ip
 
     def send(self, proto: int, payload: bytes, dst: IPv6Address, *, src: IPv6Address | None = None,
-             ttl: int | None = None, interface: "Interface | None" = None, dscp: int = 0) -> None:
+             ttl: int | None = None, interface: "Interface | None" = None, dscp: int = 0,
+             avoid: "Interface | None" = None) -> None:
         """Send from this device. Raises NetworkError when it cannot leave at all."""
         if len(payload) > 65535:
             raise MessageTooLongError(f"{len(payload)} bytes do not fit in one IPv6 packet")
@@ -350,7 +351,7 @@ class IPv6Stack(RoutingTable):
         plain = without_zone(dst)
         hop = plain
         if interface is None and not self.is_local(dst):
-            interface, hop = self.lookup(dst)
+            interface, hop = self.lookup(dst, avoid)
         src = src or (without_zone(dst) if interface is None else self.source_for(plain, interface))
         limit = ttl if ttl is not None else (interface.v6.hop_limit if interface else None) or self.partner.ttl
         packet = IPv6(src, plain, proto, payload, limit, self._ident, dscp=dscp)

@@ -100,22 +100,24 @@ class DnsServer:
         self.device.emit("dns.query", client=src, query=query.question.name,
                          type=query.question.type, answers=len(answers))
         if code == NXDOMAIN and self.forwarder:
-            self._forward(query, src, sport)
+            self._forward(query, src, sport, self.socket.asked)
             return
         self._send(replace(query, response=True, rcode=code, answers=tuple(answers),
-                           authoritative=True), src, sport)
+                           authoritative=True), src, sport, self.socket.asked)
 
-    def _send(self, message: DnsMessage, dst: IP, port: int) -> None:
+    def _send(self, message: DnsMessage, dst: IP, port: int, asked: "IP | None") -> None:
+        """Answer from the address that was asked, or the client would not believe it."""
         try:
-            self.socket.send(message.encode(), dst, port)
+            local = asked is not None and self.device.stack.is_local(asked)
+            self.socket.send(message.encode(), dst, port, src=asked if local else None)
         except NetworkError as exc:
             self.device.emit("dns.failed", client=dst, reason=str(exc))
 
-    def _forward(self, query: DnsMessage, client: IP, port: int) -> None:
+    def _forward(self, query: DnsMessage, client: IP, port: int, asked: "IP | None") -> None:
         def finish(message: DnsMessage) -> None:
             timer.cancel()
             upstream.close()
-            self._send(message, client, port)
+            self._send(message, client, port, asked)
 
         def reply(data: bytes, src: IP, *_: Any) -> None:
             try:
@@ -144,6 +146,7 @@ class Resolver:
         self.device = device
         self.servers: list[IP] = []
         self.from_dhcp = False
+        self.inside: list[IP] = []  # those of a VPN, which take over while it is on
         self.domain = ""
         self.hosts: dict[str, IP] = {}
         self.hosts6: dict[str, IP] = {}
@@ -152,8 +155,16 @@ class Resolver:
     def add_host(self, name: str, ip: str) -> None:
         (self.hosts6 if ":" in ip else self.hosts)[clean(name)] = to_any(ip)
 
-    def query(self, name: str, type: str, callback: Callback, server: IP | None = None) -> None:
-        """Ask for one record type. ``callback(message, error)`` always runs, maybe at once."""
+    @property
+    def in_use(self) -> list[IP]:
+        return self.inside or self.servers + self.device.stack.v6.dns
+
+    def query(self, name: str, type: str, callback: Callback, server: IP | None = None,
+              avoid: Any = None) -> None:
+        """Ask for one record type. ``callback(message, error)`` always runs, maybe at once.
+
+        ``avoid`` is an interface that the question must not go through.
+        """
         name, type = clean(name), type.upper()
         cached = self.cache.get((name, type))
         if cached and server is None:
@@ -161,7 +172,7 @@ class Resolver:
                 callback(cached[1], None)
                 return
             del self.cache[name, type]
-        servers = [server] if server else self.servers + self.device.stack.v6.dns
+        servers = [server] if server else self.in_use
         if not servers:
             callback(None, DnsNotConfiguredError(f"Cannot look up {name}: no DNS server is configured"))
             return
@@ -190,7 +201,7 @@ class Resolver:
                 return
             state["timer"] = self.device.clock.after(TIMEOUT, attempt)
             try:
-                socket.send(wire, plan[state["turn"]], PORT)
+                socket.send(wire, plan[state["turn"]], PORT, avoid=avoid)
             except NetworkError:
                 attempt()
 

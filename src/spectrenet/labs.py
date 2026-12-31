@@ -8,12 +8,16 @@ from .devices import PC, Laptop, Layer3Switch, Router, Switch
 from .firewall import Firewall
 from .gadgets import Microwave, Smartphone
 from .home import HomeRouter
+from .internet import Internet
+from .mobile import CellTower, MobileModem
+from .modems import HeadEnd, Modem
 from .monitor import Monitor
 from .network import Network
 from .phones import Phone
 from .plain import Hub, MediaConverter, UnmanagedSwitch
 from .servers import LoadBalancer, ProxyServer
 from .storage import Storage
+from .vpn import VpnGateway
 
 
 def office(seed: int = 0) -> Network:
@@ -809,5 +813,165 @@ def datacentre() -> Network:
     return net
 
 
+def world() -> Network:
+    """A company around the world, on one internet with real distances.
+
+    ::
+
+        London     hq --- files, vpn, pc1        fibre; a leased line to depot
+        New York   ny --- pc2                    DSL with a login; an encrypted tunnel to hq
+        Paris      home --- anna                 cable; anna works from home over the VPN
+        Berlin     van --- driver                mobile internet, with two towers along the road
+        Tokyo      web                           http://www.example.com/
+
+    ny and hq keep an IPsec tunnel between them. The laptops of anna and driver connect to vpn with WireGuard.
+    """
+    net = Network()
+    cloud = net.add(Internet("internet"))
+    hq = net.add(Router("hq", ["g0/0", "g0/1", "s0/0/0"]))
+    depot = net.add(Router("depot", ["g0/0", "s0/0/0"]))
+    files = net.add(PC("files", "10.1.0.20/24", "10.1.0.1", "10.1.0.20"))
+    vpn = net.add(VpnGateway("vpn", "10.1.0.5/24", "10.1.0.1", "10.1.0.20"))
+    pc1, pc3 = net.add(PC("pc1", "dhcp")), net.add(PC("pc3", "dhcp"))
+    office = net.add(Switch("sw1", 8))
+    fibre, hq_modem = net.add(HeadEnd("olt", "fibre")), net.add(Modem("ont", "fibre"))
+    ny, pc2 = net.add(Router("ny", ["g0/0", "g0/1"])), net.add(PC("pc2", "dhcp", os="windows"))
+    provider = net.add(Router("bras", {"g0/0": "198.51.100.18/30", "g0/1": None}))
+    copper, ny_modem = net.add(HeadEnd("dslam", "dsl")), net.add(Modem("dsl", "dsl"))
+    cable, paris_modem = net.add(HeadEnd("cmts", "cable")), net.add(Modem("cable", "cable"))
+    home, anna = net.add(HomeRouter("home")), net.add(PC("anna", "dhcp"))
+    carrier = net.add(Router("carrier", {"g0/0": "198.51.100.22/30", "g0/1": "100.64.0.1/24"}))
+    towers = [net.add(CellTower(f"tower{n}")) for n in (1, 2)]
+    masts = net.add(Switch("sw2", 4))
+    van, driver = net.add(MobileModem("van")), net.add(PC("driver", "dhcp"))
+    web = net.add(PC("web", "203.0.113.80/24", "203.0.113.1", "192.0.2.53"))
+
+    london = cloud.site("London", "198.51.100.1/28")
+    new_york = cloud.site("New York", "198.51.100.17/30")
+    paris = cloud.site("Paris", "198.51.100.65/26")
+    berlin = cloud.site("Berlin", "198.51.100.21/30")
+    tokyo = cloud.site("Tokyo", "203.0.113.1/24")
+    cloud.serve_names({"www.example.com": "203.0.113.80", "vpn.example.com": "198.51.100.2",
+                       "ny.example.com": "198.51.100.130"})
+    cloud.add_route("198.51.100.128/27", "198.51.100.18")
+    cloud.serve_dhcp("198.51.100.64/26", "198.51.100.65", "192.0.2.53")
+
+    hq.configure("""
+        ip dhcp pool OFFICE
+         network 10.1.0.0 255.255.255.0
+         default-router 10.1.0.1
+         dns-server 10.1.0.20
+         domain-name corp.lab
+        ip dhcp excluded-address 10.1.0.1 10.1.0.99
+        username depot password 0 on-the-wire
+        interface g0/0
+         description Fibre to the internet
+         ip address 198.51.100.2 255.255.255.240
+         ip nat outside
+         no shutdown
+        interface g0/1
+         ip address 10.1.0.1 255.255.255.0
+         ip nat inside
+         no shutdown
+        interface s0/0/0
+         description Leased line to the depot
+         ip address 10.9.0.1 255.255.255.252
+         encapsulation ppp
+         ppp authentication chap
+         ip nat inside
+         no shutdown
+        access-list 1 permit 10.0.0.0 0.255.255.255
+        ip nat inside source list 1 interface g0/0 overload
+        ip nat inside source static udp 10.1.0.5 51820 interface g0/0 51820
+        ip route 0.0.0.0 0.0.0.0 198.51.100.1
+        ip route 10.3.0.0 255.255.255.0 10.9.0.2""")
+    depot.configure("""
+        ip dhcp pool DEPOT
+         network 10.3.0.0 255.255.255.0
+         default-router 10.3.0.1
+         dns-server 10.1.0.20
+         domain-name corp.lab
+        interface g0/0
+         ip address 10.3.0.1 255.255.255.0
+         no shutdown
+        interface s0/0/0
+         ip address 10.9.0.2 255.255.255.252
+         encapsulation ppp
+         ppp chap hostname depot
+         ppp chap password 0 on-the-wire
+         no shutdown
+        ip route 0.0.0.0 0.0.0.0 10.9.0.1""")
+    provider.serve_pppoe("g0/1", {"ny@example.com": "broad-way"}, "198.51.100.130", "198.51.100.130",
+                         address="198.51.100.129", dns="192.0.2.53")
+    provider.set_gateway("198.51.100.17")
+    provider.configure("ip route 198.51.100.128 255.255.255.224 Null0")  # whoever is not dialled in
+    ny.dial("g0/0", "ny@example.com", "broad-way")
+    ny.configure("""
+        ip dhcp pool BRANCH
+         network 10.2.0.0 255.255.255.0
+         default-router 10.2.0.1
+         dns-server 10.1.0.20
+         domain-name corp.lab
+        interface g0/1
+         ip address 10.2.0.1 255.255.255.0
+         ip nat inside
+         no shutdown
+        interface Dialer1
+         ip nat outside
+        access-list 1 permit 10.2.0.0 0.0.0.255
+        ip nat inside source list 1 interface Dialer1 overload""")
+    key = "seven-sisters-and-broadway"
+    hq.vpn("Tunnel0", source="g0/0", peer="198.51.100.130", key=key, address="10.255.0.1/30")
+    ny.vpn("Tunnel0", source="Dialer1", peer="198.51.100.2", key=key, address="10.255.0.2/30")
+    hq.add_route("10.2.0.0/24", "10.255.0.2")
+    ny.add_route("10.0.0.0/8", "10.255.0.1")
+    carrier.serve_dhcp("100.64.0.0/24", "100.64.0.1", "192.0.2.53")
+    carrier.set_gateway("198.51.100.21")
+    carrier.configure("""
+        interface g0/0
+         ip nat outside
+        interface g0/1
+         ip nat inside
+        access-list 1 permit 100.64.0.0 0.0.0.255
+        ip nat inside source list 1 interface g0/0 overload""")
+    for switch in (office, masts):
+        switch.configure("spanning-tree mode rapid-pvst")
+        for port in switch.ports:
+            switch.portfast(port.name)
+    files.serve_dns({"files.corp.lab": "10.1.0.20", "vpn.corp.lab": "10.1.0.5"}, forwarder="192.0.2.53")
+    files.serve_http({"/": "<h1>Plans for next year</h1>\n"})
+    web.serve_http({"/": "<h1>Hello from Tokyo</h1>\n"})
+    copper.plan("line1", 50, 10, metres=900)
+
+    net.connect(london, fibre["uplink"], latency=0.0002)
+    net.connect(fibre["line1"], hq_modem["line"])
+    net.connect(hq_modem["lan"], hq["g0/0"])
+    net.connect(hq["g0/1"], office["g0/1"])
+    for number, device in enumerate((files, vpn, pc1), 2):
+        net.connect(office[f"g0/{number}"], device)
+    net.connect(hq["s0/0/0"], depot["s0/0/0"], latency=0.004)
+    net.connect(depot["g0/0"], pc3)
+    net.connect(new_york, provider["g0/0"], latency=0.0002)
+    net.connect(provider["g0/1"], copper["uplink"])
+    net.connect(copper["line1"], ny_modem["line"])
+    net.connect(ny_modem["lan"], ny["g0/0"])
+    net.connect(ny["g0/1"], pc2)
+    net.connect(paris, cable["uplink"], latency=0.0002)
+    net.connect(cable["line1"], paris_modem["line"])
+    net.connect(paris_modem["lan"], home["wan"])
+    net.connect(home["lan1"], anna)
+    net.connect(berlin, carrier["g0/0"], latency=0.0002)
+    net.connect(carrier["g0/1"], masts["g0/1"])
+    for number, tower in enumerate(towers, 2):
+        net.connect(masts[f"g0/{number}"], tower["uplink"])
+    net.connect(van["lan"], driver)
+    net.connect(tokyo, web, latency=0.0002)
+    for device, x in ((towers[0], 0), (towers[1], 3000), (van, 400)):
+        net.place(device, x, 0)
+    for laptop in (anna, driver):
+        vpn.client(laptop, endpoint="vpn.example.com", routes=["10.0.0.0/8"], dns="10.1.0.20")
+    return net
+
+
 LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones, "branches": branches,
-        "wireless": wireless, "datacentre": datacentre}
+        "wireless": wireless, "datacentre": datacentre, "world": world}

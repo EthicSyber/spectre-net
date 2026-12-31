@@ -110,17 +110,18 @@ class RoutingTable:
         found = self._matching(dst)
         return found[0] if found else None
 
-    def _matching(self, dst: IP) -> list[Route]:
-        matches = [r for r in self.routes() if dst in r.network]
+    def _matching(self, dst: IP, avoid: "Interface | None" = None) -> list[Route]:
+        matches = [r for r in self.routes() if dst in r.network and (avoid is None or r.interface is not avoid)]
         longest = max((r.network.prefixlen for r in matches), default=0)
         return [r for r in matches if r.network.prefixlen == longest]
 
-    def lookup(self, dst: IP) -> "tuple[Interface, IP]":
+    def lookup(self, dst: IP, avoid: "Interface | None" = None) -> "tuple[Interface, IP]":
         """Longest prefix match: the outgoing interface and the neighbour to send to.
 
         Among equally good routes each destination sticks to one, as routers share out traffic.
+        A VPN has to avoid itself, or its packets would go around for ever.
         """
-        ways = [found for found in map(self._resolve, self._matching(dst)) if found]
+        ways = [found for found in map(self._resolve, self._matching(dst, avoid)) if found]
         ways = [way for way in ways if not way[0].wireless] or ways  # a cable is better than the air
         if not ways:
             raise NoRouteError(f"{self.device.name} has no route to {dst}", device=self.device.name, dst=dst)

@@ -103,8 +103,10 @@ class Network:
         if second.link:
             raise InterfaceInUseError(f"{second} already has a cable")
         if first.medium != second.medium:
+            both = {first.medium, second.medium} == {"copper", "fibre"}
             raise LinkError(f"{first} is {first.medium} and {second} is {second.medium}",
-                            hint="Put a media converter between them.")
+                            hint="Put a media converter between them." if both else
+                            "A modem's line goes to the provider's equipment, and a serial port to another one.")
         if first.device is second.device and isinstance(b, Device):
             second = next((p for p in first.device.ports if not p.link and p is not first), second)
         link = Link(self, first, second, **settings)

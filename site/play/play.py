@@ -69,6 +69,14 @@ PLACES: dict[str, dict[str, tuple[float, float]]] = {
              "conv2": (78, 62), "sw2": (92, 40), "pc2": (92, 82)},
     "internet": {"pc1": (8, 12), "pc2": (8, 40), "home": (29, 26), "isp": (62, 46), "web": (92, 46), "fw": (38, 58),
                  "office1": (10, 66), "shop": (18, 90), "r1": (62, 86), "branch1": (90, 86)},
+    "datacentre": {"lb1": (24, 12), "infra": (8, 22), "lb2": (42, 10), "proxy": (8, 46), "mon": (8, 70), "core": (52, 38),
+                   "web1": (24, 64), "web2": (42, 64), "web3": (60, 64), "db": (78, 64), "san": (50, 90), "nas": (82, 90),
+                   "pc1": (76, 14), "pc2": (93, 28), "www": (93, 50)},
+    "world": {"internet": (48, 48), "olt": (37, 48), "ont": (27, 48), "hq": (16, 48), "depot": (16, 20), "pc3": (4, 20),
+              "sw1": (16, 74), "files": (4, 62), "vpn": (4, 86), "pc1": (16, 95), "bras": (48, 16), "dslam": (60, 16),
+              "dsl": (72, 16), "ny": (84, 16), "pc2": (96, 16), "cmts": (60, 48), "cable": (72, 48), "home": (84, 48),
+              "anna": (96, 48), "carrier": (48, 78), "sw2": (59, 78), "tower1": (71, 67), "tower2": (71, 92),
+              "van": (84, 80), "driver": (96, 80), "web": (34, 78)},
     "phones": {"r1": (50, 10), "sw1": (50, 44), "sw2": (76, 44), "phone1": (29, 22), "pc1": (8, 22),
                "phone2": (27, 50), "pc2": (8, 50), "visitor": (24, 82), "camera": (45, 86), "probe": (66, 86),
                "phone3": (93, 22), "camera2": (93, 68), "spare": (88, 92)},
@@ -188,6 +196,19 @@ def frames_json(tap: Tap) -> list[list]:
     return out
 
 
+def _by_radio(rows: list[list]) -> list[list]:
+    """The same frames once more between a mobile modem and its tower, which no cable shows."""
+    out = []
+    for row in rows:
+        here, there = (NET["net"].devices.get(name) for name in row[1:3])
+        if getattr(here, "tower", None):
+            out.append([row[0], here.tower.name, here.name, *row[3:]])
+        out.append(row)
+        if getattr(there, "tower", None):
+            out.append([row[0], there.name, there.tower.name, *row[3:]])
+    return out
+
+
 def arrange(net: Network) -> dict[str, tuple[float, float]]:
     """Places for a network nobody drew: columns by distance from the busiest device."""
     near: dict[str, list[str]] = {name: [] for name in net.devices}
@@ -265,6 +286,10 @@ def picture(net: Network, lab: str) -> dict[str, Any]:
         if card is not None and card.network and card.network.radio:
             links.append({"a": device.name, "b": card.network.radio.device.name, "state": "air",
                           "ports": f"{card.network.ssid.name}, {card.signal:.0f} dBm"})
+        tower = getattr(device, "tower", None)
+        if tower is not None:
+            links.append({"a": device.name, "b": tower.name, "state": "air",
+                          "ports": f"{device.type.upper()}, {device.signal:.0f} dBm"})
     walls = [[4 + w.x1 / 48 * 92, 2 + w.y1 / 20 * 66, 4 + w.x2 / 48 * 92, 2 + w.y2 / 20 * 66, w.material]
              for w in getattr(air, "walls", [])] if floor else []
     return {"lab": lab, "nodes": nodes, "links": links, "walls": walls, "now": round(net.now, 3)}
@@ -296,6 +321,15 @@ def _took_over(line: str, out: str) -> bool:
     return not NET["net"]["gw1"].powered and _by("pc1") and ("News of the day" in out or " 0% packet loss" in out)
 
 
+def _shop_open(line: str, out: str) -> bool:
+    return not NET["net"]["lb1"].powered and _by("pc1") and "shop.lab" in line and "<h1>" in out
+
+
+def _way_round(line: str, out: str) -> bool:
+    cloud = NET["net"]["internet"]
+    return bool(cloud.cable("London", "New York").cut_at is not None and _by("pc2") and " (0% loss)" in out)
+
+
 CHALLENGES = [
     ("office", "First contact", "From pc1, ping www.office.lab and watch the names, addresses and echoes cross the wire.",
      "use pc1, then ping www.office.lab",
@@ -310,6 +344,13 @@ CHALLENGES = [
      lambda line, out: _by("web") and "curl" in line and "8080" in line and "<" in out),
     ("campus", "An uninvited guest", "Take pc1's cable, plug the laptop into its port, and make port security shut it.",
      "disconnect pc1 sw1, connect laptop sw1:g0/3, wait 5", _heard("security.violation")),
+    ("datacentre", "The shop stays open", "Switch lb1 off, and still open http://shop.lab/ from pc1.",
+     "power lb1 off, wait 5, use pc1, curl http://shop.lab/", _shop_open),
+    ("world", "Cut the Atlantic", "Break the sea cable between London and New York, then ping files.corp.lab from pc2 and "
+     "lose nothing.", 'cut London "New York", wait 10, use pc2, ping files.corp.lab', _way_round),
+    ("world", "Change towers on the road", "Drive the van along the road until it changes towers. The VPN of driver "
+     "stays up.", "place van 2600 0, wait 5, use driver, ping -c 2 files.corp.lab",
+     lambda line, out: _by("driver") and " 0% packet loss" in out and NET["net"]["van"].tower.name == "tower2"),
     ("branches", "Lose a whole router", "Switch gw1 off, give the others a minute, and still reach the internet from pc1.",
      "power gw1 off, wait 60, use pc1, curl http://news.example.net/", _took_over),
     ("wireless", "Walk through walls", "Carry the laptop across the floor until it moves on to another access point.",
@@ -342,6 +383,19 @@ TOURS: dict[str, list[tuple[str, list[tuple[str, str]]]]] = {
                  ("Let the internet in", [("", "forward home 8080 pc1 80"), ("web", "curl http://203.0.113.100:8080/")]),
                  ("Ask the firewall why", [("fw", "enable"),
                                            ("fw", "packet-tracer input outside tcp 198.51.100.10 1234 192.0.2.3 443")])],
+    "datacentre": [("Ask the shop who is there", [("pc1", "curl http://shop.lab/who"), ("pc1", "curl http://shop.lab/who")]),
+                   ("Look at the load balancer", [("", "look lb1")]),
+                   ("Lose a web server", [("", "power web1 off"), ("", "wait 10"), ("", "look lb1")]),
+                   ("Break a drive", [("", "fail nas 2"), ("", "look nas")]),
+                   ("What the monitor sees", [("", "look mon")])],
+    "world": [("Around the world", [("pc1", "traceroute www.example.com")]),
+              ("Through the tunnel to New York", [("pc1", "ping -c 2 10.2.0.1"), ("hq", "enable"),
+                                                  ("hq", "show crypto ipsec sa")]),
+              ("Work from home", [("anna", "curl http://files.corp.lab/"), ("anna", "wg")]),
+              ("Cut a sea cable", [("", 'cut London "New York"'), ("", "wait 10"), ("pc2", "tracert files.corp.lab"),
+                                   ("ny", "traceroute 198.51.100.2")]),
+              ("The login on the telephone line", [("ny", "enable"), ("ny", "show pppoe session")]),
+              ("Look at the modems", [("", "look dslam"), ("", "look van")])],
     "phones": [("Call the next desk", [("", "call phone1 1002 1")]),
                ("Who draws power?", [("sw1", "enable"), ("sw1", "show power inline")]),
                ("What the phone knows", [("", "look phone1")]),
@@ -382,7 +436,7 @@ def _answer(out: str, line: str = "", **more: Any) -> str:
               " ".join(f"{k}={v}" for k, v in e.data.items() if k != "raw")[:160]] for e in tap.notes[-60:]]
     answer = {"out": out, "prompt": shell.prompt, "at": shell.current.device.name if shell.current else "",
               "cisco": isinstance(shell.current, CiscoTerminal), "net": picture(NET["net"], NET["lab"]),
-              "frames": frames_json(tap), "count": tap.count, "events": notes,
+              "frames": _by_radio(frames_json(tap)), "count": tap.count, "events": notes,
               "solved": _solved(line, out) if line else [], "files": _files(), **more}
     tap.clear()
     return json.dumps(answer, default=str)

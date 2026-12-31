@@ -10,6 +10,7 @@ from ..ospf import FULL, STATES
 from ..packets.bgp import INCOMPLETE
 from ..packets.ospf import ASBR, EXTERNAL, NETWORK, ROUTER, SUMMARY
 from .base import table
+from .vpn import protection_text, tunnel_text
 
 if TYPE_CHECKING:
     from ..bgp import Bgp, BgpPath, Peer
@@ -611,7 +612,8 @@ def tunnel_lines(iface: Interface) -> list[str]:
     return [
         f"  Keepalive {beat}",
         f"  Tunnel source {text}, destination {iface.destination or 'UNKNOWN'}",
-        "  Tunnel protocol/transport GRE/IP",
+        *tunnel_text(iface),
         f"    Key {'disabled' if iface.key is None else hex(iface.key)}, sequencing disabled",
         f"  Tunnel transport MTU {iface.mtu} bytes",
+        *protection_text(iface),
     ]

@@ -19,7 +19,7 @@ from ..packets.dns import TYPES
 from ..services.dns import reverse_name
 from ..stack import ArpEntry
 from ..tools import PingReply, TraceResult
-from . import wifi
+from . import wifi, wireguard
 from .base import Terminal, table
 from .server import ServerCommands
 
@@ -117,6 +117,8 @@ class HostTerminal(Terminal):
             "dig": (self._dig, "query DNS in detail (-x for reverse)"),
             "host": (self._host, "look up a name or an address briefly"),
             "curl": (more.curl, "fetch a web page (-i headers, -x proxy, -b and -c cookies, -o file)"),
+            "wg": (lambda args: wireguard.wg(self, args), "WireGuard: who is connected (wg genkey, wg pubkey, wg set)"),
+            "wg-quick": (lambda args: wireguard.wg_quick(self, args), "start or stop a VPN (wg-quick up wg0)"),
             "lp": (self._lp, "print some text (lp -h PRINTER TEXT)"),
             "lpr": (self._lp, "the same, Windows style (lpr -S PRINTER TEXT)"),
             "ffplay": (self._ffplay, "watch a camera (ffplay -t SECONDS rtsp://CAMERA/live)"),
@@ -449,15 +451,21 @@ class HostTerminal(Terminal):
             flags = "BROADCAST,MULTICAST" + (",UP" if i.admin_up else "") + (",LOWER_UP" if i.is_up else "")
             if i.admin_up and not i.is_up:
                 flags = "NO-CARRIER," + flags
-            out += [f"{number}: {i.name}: <{flags}> mtu {i.mtu} qdisc fq_codel state "
-                    f"{'UP' if i.is_up else 'DOWN'} group default qlen 1000",
-                    f"    link/ether {i.mac} brd ff:ff:ff:ff:ff:ff"]
+            if i.point_to_point:
+                flags = flags.replace("BROADCAST,MULTICAST", "POINTOPOINT,NOARP")
+                out += [f"{number}: {i.name}: <{flags}> mtu {i.mtu} qdisc noqueue state "
+                        f"{'UNKNOWN' if i.is_up else 'DOWN'} group default qlen 1000", "    link/none"]
+            else:
+                out += [f"{number}: {i.name}: <{flags}> mtu {i.mtu} qdisc fq_codel state "
+                        f"{'UP' if i.is_up else 'DOWN'} group default qlen 1000",
+                        f"    link/ether {i.mac} brd ff:ff:ff:ff:ff:ff"]
             if i.address and not link_only and self._family != 6:
                 client = self.device.dhcp_clients.get(i.name)
                 dynamic = " dynamic" if client else ""
                 life = f"{max(0, round(client.expires - self.device.clock.now))}sec" if client else "forever"
+                brd = "" if i.point_to_point else f" brd {i.address.network.broadcast_address}"
                 out += [
-                    f"    inet {i.address} brd {i.address.network.broadcast_address} scope global{dynamic} {i.name}",
+                    f"    inet {i.address}{brd} scope global{dynamic} {i.name}",
                     f"       valid_lft {life} preferred_lft {life}",
                 ]
                 out += [line for ip in i.shared for line in (
@@ -504,6 +512,10 @@ class HostTerminal(Terminal):
             if args[0].startswith("del"):
                 self.device.remove_route(network, via)
                 return ""
+            dev = self._after(args, "dev")
+            if via is None and dev and self.device.interface(dev).point_to_point:
+                stack.add_route(to_network(network), None, self.device.interface(dev))
+                return ""
             if via is None:
                 raise UsageError("use: ip route add NETWORK via GATEWAY")
             if any(r.network == to_network(network) for r in stack.static_routes) and args[0] == "add":
@@ -528,7 +540,8 @@ class HostTerminal(Terminal):
                 where = "default" if r.network.prefixlen == 0 else str(r.network)
                 found = stack._resolve(r)
                 dhcp = " proto dhcp" if r.source == "D" else ""
-                out.append(f"{where} via {r.next_hop} dev {found[0].name if found else '?'}{dhcp}")
+                out.append(f"{where} dev {r.interface.name} scope link" if r.next_hop is None else
+                           f"{where} via {r.next_hop} dev {found[0].name if found else '?'}{dhcp}")
         return "\n".join(out)
 
     def _ip6_route(self, args: list[str]) -> str:
@@ -563,7 +576,8 @@ class HostTerminal(Terminal):
                 out.append(f"{r.network} dev {r.interface.name} proto {proto} metric 256")
             else:
                 found = v6._resolve(r)
-                out.append(f"{'default' if r.network.prefixlen == 0 else r.network} via {r.next_hop} "
+                hop = f"via {r.next_hop} " if r.next_hop else ""
+                out.append(f"{'default' if r.network.prefixlen == 0 else r.network} {hop}"
                            f"dev {found[0].name if found else '?'}" + " proto ra" * (r.source == "RA") + " metric 1024")
         out += [f"fe80::/64 dev {i.name} proto kernel metric 256" for i in v6.links]
         return "\n".join(sorted(out, key=lambda line: line.startswith("default")))
@@ -721,7 +735,7 @@ class HostTerminal(Terminal):
             gateways += [g for g in [self._gateway_for(i)] if g]
             out.append(field("Default Gateway", gateways[0] if gateways else ""))
             out += [" " * 39 + g for g in gateways[1:]]
-            servers = d.resolver.servers + v6.dns
+            servers = d.resolver.in_use
             if what == "all" and servers:
                 out += [field("DNS Servers", servers[0]), *(" " * 39 + str(s) for s in servers[1:])]
         return "\n".join(out)
@@ -850,7 +864,7 @@ class HostTerminal(Terminal):
     def _server(self, name: str | None) -> str:
         if name:
             return str(self.device.resolve(name))
-        servers = self.device.resolver.servers + self.device.stack.v6.dns
+        servers = self.device.resolver.in_use
         if not servers:
             raise DnsNotConfiguredError("no DNS server is configured")
         return str(servers[0])

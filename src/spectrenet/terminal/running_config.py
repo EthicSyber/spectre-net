@@ -7,6 +7,7 @@ from ..flows import PROTOCOLS
 from ..interfaces import Interface, Null, Port, PortChannel, SubInterface, Svi
 from ..nat import TIMEOUTS
 from ..power import MOST
+from ..pppoe import Dialer, VirtualAccess, VirtualTemplate
 from ..qos import COS_TO_DSCP
 from ..recovery import CAUSES
 from ..snooping import ARP_RATE
@@ -29,7 +30,7 @@ def vlan_ranges(vlans: Iterable[int]) -> str:
 
 
 def running_config(device: "CiscoDevice") -> str:
-    from . import ipv6, monitoring, routing, wireless
+    from . import ipv6, monitoring, routing, vpn, wan, wireless
     lines = ["!", "version 15.2", "!", f"hostname {device.hostname}", "!"]
     bridge = getattr(device, "bridge", None)
     if device.like == "layer3switch" and device.stack.forwarding:
@@ -96,13 +97,16 @@ def running_config(device: "CiscoDevice") -> str:
     if device.like not in ("switch", "ap"):
         from .voice import running
         lines += running(device)
+    if device.like == "router":
+        lines += [*wan.running(device), *vpn.running(device)]
     lines.append("!")
     # port-channels come first, so that loading this never copies their settings onto the cables;
     # tunnels come last, because they name the interface they start from
     for iface in sorted(
-        device.interfaces.values(), key=lambda i: 2 if isinstance(i, Tunnel) else 1 - isinstance(i, PortChannel)
+        device.interfaces.values(), key=lambda i: 2 if isinstance(i, (Tunnel, Dialer, VirtualTemplate)) else
+        1 - isinstance(i, PortChannel)
     ):
-        if isinstance(iface, Null) or iface.name == "Capwap0":
+        if isinstance(iface, (Null, VirtualAccess)) or iface.name == "Capwap0":
             continue
         lines += [f"interface {iface.name}", *(" " + line for line in _interface(device, iface)), "!"]
     for route in device.stack.static_routes:
@@ -155,7 +159,7 @@ def _access_lists(device: "CiscoDevice") -> list[str]:
 
 
 def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
-    from . import ipv6, routing, wireless
+    from . import ipv6, routing, vpn, wan, wireless
     out = []
     if iface.description:
         out.append(f"description {iface.description}")
@@ -191,11 +195,13 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
         out += wireless.running_interface(device, iface)
         if iface.name in device.dhcp_clients:
             out.append("ip address dhcp")
+        elif getattr(iface, "negotiated", False):
+            out.append("ip address negotiated")
         elif iface.address:
             out.append(f"ip address {iface.ip} {iface.address.netmask}")
-        else:
+        elif not getattr(iface, "unnumbered", None):
             out.append("no ip address")
-        out += ipv6.running_interface(iface) + routing.running_interface(iface)
+        out += ipv6.running_interface(iface) + wan.running_interface(device, iface) + routing.running_interface(iface)
         out += [f"ip access-group {name} {way}" for name, way in ((iface.access_in, "in"), (iface.access_out, "out"))
                 if name]
         if iface.nat:
@@ -211,8 +217,10 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
         out.append(f"lacp port-priority {iface.lacp_priority}")
     if isinstance(iface, Port) and iface.member:
         out.append(f"channel-group {iface.member.channel.number} mode {iface.member.mode}")
-    if iface.mtu != (1476 if isinstance(iface, Tunnel) else 1500):
+    if iface.mtu != vpn.usual_mtu(iface):
         out.append(f"ip mtu {iface.mtu}")
+    if isinstance(iface, Tunnel) and iface.protection:  # last, when everything it needs is there
+        out += vpn.running_tunnel(iface)[-1:]
     default_down = isinstance(iface, Port) and device.like == "router" or isinstance(iface, Svi) and iface.vlan == 1
     if not iface.admin_up:
         out.append("shutdown")

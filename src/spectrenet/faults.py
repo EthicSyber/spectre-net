@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .errors import ConfigurationError
+from .internet import Internet
 from .link import Link
 
 if TYPE_CHECKING:
@@ -101,5 +102,7 @@ class Faults:
                 self.network[device].set_ip(interface, address)
         for device in self.network.devices.values():
             device.power_on()
+            if isinstance(device, Internet):
+                device.mend_all()
         self._latency.clear()
         self._addresses.clear()

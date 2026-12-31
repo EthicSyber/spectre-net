@@ -18,7 +18,8 @@ needs Python 3.10 or newer.
 
 **Devices so far:** Linux and Windows PCs, switches, layer 3 switches, routers, firewalls, home routers, hubs, unmanaged
 switches, media converters, printers, cameras, IP phones, power injectors, Wi-Fi access points and their controllers,
-laptops and smartphones, load balancers, proxies, storage boxes and monitoring servers.
+laptops and smartphones, load balancers, proxies, storage boxes, monitoring servers, modems and the provider's end of
+their lines, mobile towers, VPN gateways, and an internet with real distances.
 
 ## Try it
 
@@ -31,6 +32,7 @@ spectre-net phones                   # IP phones and cameras powered by their ne
 spectre-net branches                 # two gateways, two internet providers and a branch, with OSPF, BGP, tunnels and IPv6
 spectre-net wireless                 # an office floor with three access points, to walk around with a laptop
 spectre-net datacentre               # a web shop on three servers, with load balancers, a proxy, storage and monitoring
+spectre-net world                    # five cities on one internet, with modems, a leased line, mobile internet and VPNs
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
 ```
@@ -112,6 +114,22 @@ In the `datacentre` lab (`spectre-net datacentre`), where something can break wi
 | `use web1` | `df -h`, `ls /var/www`, `echo "<h1>Sale</h1>" > /var/www/index.html` | all three servers show the new page |
 | `use mon` | `tail /var/log/syslog`, `snmpwalk -v2c -c public 10.0.10.1 ifDescr` | everybody's logs, and what the switch tells about itself |
 | `lab>` | `look mon` | what is up, how busy the switch is, and the latest alerts |
+
+In the `world` lab (`spectre-net world`), where one company works from five cities:
+
+| At | Type | What happens |
+|---|---|---|
+| `use pc1` | `traceroute www.example.com` | from London to Tokyo city by city, and how long the light takes |
+| `use pc2` | `tracert files.corp.lab` | New York to London through an encrypted tunnel, which hides the way |
+| `lab>` | `cut London "New York"`, `wait 10`, then the same `tracert` | the internet found another way, a little longer |
+| `use anna` | `curl http://files.corp.lab/`, `wg`, `wg-quick down wg0` | working from home over WireGuard, and without it |
+| `use hq` | `enable`, `show crypto ikev2 sa`, `show crypto ipsec sa`, `show interfaces s0/0/0` | the tunnel, its keys, and the leased line |
+| `use ny` | `enable`, `show pppoe session`, `show interfaces dialer 1` | the login over the telephone line |
+| `lab>` | `look dslam`, `power dsl off`, `power dsl on`, `wait 60`, `look dsl` | a modem starts again and finds its line |
+| `lab>` | `map`, `walk van 3000 0`, `look van` | a van changes towers, and `driver` in it stays connected |
+| `lab>` | `capture world.pcap internet`, `use pc2`, `ping files.corp.lab`, `exit`, `capture stop` | what the internet sees of it: only encrypted packets |
+
+`congest "New York" London 0.1` fills a cable up, `mend London "New York"` repairs it, and `fix` undoes everything.
 
 In the `shop` lab (`spectre-net shop`), full of simple boxes:
 
@@ -279,6 +297,39 @@ print(net["web2"].http_get("http://10.0.0.20/"), mon.status(), nas.status(), sep
 Any device can also `sync_time`, `log_to`, `enable_snmp` and `set_proxy`, and any PC can `serve_time` and `serve_logs`.
 `ProxyServer` is the proxy.
 
+```python
+from spectrenet import HeadEnd, HomeRouter, Internet, Modem, Network, PC, Router, VpnGateway
+
+net = Network()
+cloud = net.add(Internet("internet"))                               # 36 cities, and the cables between them
+cloud.serve_names({"vpn.example.com": "198.51.100.2"})              # a name server at 192.0.2.53
+office = net.add(Router("office", {"g0/0": "198.51.100.2/24", "g0/1": "10.1.0.1/24"}))
+office.set_gateway("198.51.100.1")
+vpn = net.add(VpnGateway("vpn", "10.1.0.5/24", "10.1.0.1"))
+office.configure("ip nat inside source static udp 10.1.0.5 51820 interface g0/0 51820\n"
+                 "interface g0/0\n ip nat outside\ninterface g0/1\n ip nat inside")
+net.connect(cloud.site("London", "198.51.100.1/24"), "office:g0/0")
+net.connect("office:g0/1", vpn)
+
+cable, modem = net.add(HeadEnd("cmts", "cable")), net.add(Modem("modem", "cable"))      # or "dsl", or "fibre"
+home, laptop = net.add(HomeRouter("home")), net.add(PC("laptop", "dhcp"))
+cloud.serve_dhcp("203.0.113.0/24", "203.0.113.1", "192.0.2.53")
+net.connect(cloud.site("Tokyo", "203.0.113.1/24"), "cmts:uplink")
+net.connect("cmts:line1", "modem:line")
+net.connect("modem:lan", "home:wan")
+net.connect(home, laptop)
+net.converge()
+vpn.client(laptop, endpoint="vpn.example.com", routes=["10.1.0.0/24"])     # keys and settings for both ends
+net.run(10)
+print(laptop.ping("10.1.0.5"), cloud.way("London", "Tokyo"))
+cloud.cut("London", "New York")                                     # and mend(), and congest(a, b, loss)
+```
+
+`router.vpn("Tunnel0", source="g0/0", peer="203.0.113.9", key="...", address="10.255.0.1/30")` is one end of an
+IPsec tunnel between two routers. `router.serve_pppoe(...)` and `router.dial(...)` are the two ends of a PPPoE login, and
+`HomeRouter("home", user="anna", line_password="...")` logs in too. `MobileModem` and `CellTower` have a place, like
+everything wireless. Routers take serial ports: `Router("r1", {"s0/0/0": "10.9.0.1/30"})`.
+
 * **Time is simulated.** `net.run(5)` advances five seconds instantly, `net.step()` runs one event, and
   `net.converge()` lets a new lab settle for a minute. Ping, traceroute and lookups run the clock themselves.
 * **The engine never prints.** Subscribe instead: `net.on("packet.dropped", handler)`, `"link.*"` or `"*"`.
@@ -354,6 +405,19 @@ Any device can also `sync_time`, `log_to`, `enable_snmp` and `set_proxy`, and an
 * Clocks drift a little until they follow a time server, and log lines carry the sender's own idea of the time.
 * Syslog and SNMP traps go over UDP, so the news that a cable came out is lost if it had to leave through that cable.
 * SNMP version 2c sends its password, the "community", in plain text.
+* On the internet, distance costs time: about 1 ms for every 150 km of cable, so London to Tokyo and back takes 0.22
+  seconds. When a cable is cut, packets are lost for 3 seconds until the routers have found another way.
+* A modem has to find its line, tune in and be let in before it passes anything, which takes from 3 to 20 seconds.
+  DSL gets slower with every metre of wire. Cable customers share what their neighbours leave.
+* PPPoE takes 8 bytes of every frame, so only 1492 fit. Routers shorten what TCP may send (`ip tcp adjust-mss`), and
+  without that a web page can stop halfway.
+* A serial line only works when both ends use the same encapsulation. With PPP one end can ask the other for a password.
+* A mobile modem holds on to its tower until another is clearly better. It keeps its address when it moves.
+* IPsec tunnels use IKEv2 with real key exchange and encryption (AES, SHA-2, Diffie-Hellman), get new keys every hour,
+  notice a dead neighbour, and switch to UDP port 4500 when there is NAT in between. Both ends need matching settings.
+* WireGuard stays silent until there is something to send, and says nothing to strangers. Behind NAT, a computer
+  has to keep the way open with `PersistentKeepalive`. `wg` and `wg-quick` work as on Linux.
+* Wireshark can decrypt recordings of both kinds of VPN when it is given the keys, as with real traffic.
 * Router ports without an address start shut down.
 * Starting TTL is 64 on Linux, 128 on Windows and 255 on network gear.
 
@@ -362,7 +426,7 @@ Any device can also `sync_time`, `log_to`, `enable_snmp` and `set_proxy`, and an
 OSPF virtual links, area ranges, not-so-stubby areas and passwords, and more than one OSPF process. OSPF and BGP for
 IPv6. BGP communities, peer groups and confederations. RIP, EIGRP and IS-IS. HSRP version 2 and shared IPv6 gateways.
 DHCPv6, multicast listener reports, IPv6 redirects and IPv6 access lists. IPv6 on firewalls, home routers, phones,
-printers and cameras. Encrypted tunnels and VPNs.
+printers and cameras.
 
 Time-based and reflexive access lists, access lists on switch ports, NAT of outside addresses, NAT on layer 3 switches,
 firewall failover, TCP sequence checks on the firewall, UPnP, PAgP, MST, port security on trunks, VLAN access
@@ -382,6 +446,13 @@ over TCP, NTP passwords, Windows file sharing (SMB), Fibre Channel, NVMe, NFS ve
 several paths to one disk, snapshots, virtual machines and containers. The settings files of the load balancer and the
 proxy take common HAProxy and Squid lines, not all.
 
+Of the wide area: the way modems package data on the line itself (DOCSIS, ATM, GEM), mobile sign-in and roaming between
+providers, the CDP of serial lines, PPP for IPv6, PPP over several lines, frame relay, MPLS and SD-WAN. RADIUS for PPPoE
+logins. IPsec with certificates or IKE version 1, crypto maps, remote access to a router, IPsec on the firewall.
+WireGuard on home routers and smartphones, and its defence against floods. OpenVPN. On the internet, cities have one
+router each and the providers in it are not told apart. The encryption is real enough for Wireshark, but written to be
+read, not to protect real data.
+
 Cameras and phones send made-up data, not pictures or sound.
 The Cisco-style terminals cover common commands, not all of IOS or ASA, and contain no Cisco software. Behaviour follows
 the published standards and has not been compared with real equipment.
@@ -393,12 +464,15 @@ Layer 2 is `bridge`, `spanning_tree`, `rapid`, `channels` (EtherChannel) and `po
 ARP inspection, source guard), `storm`, `mirror`, `qos`, `power` and `recovery` are the rest of a switch. Then come
 `stack` (layer 3), `tcp` (layer 4) and `services/` (DNS, DHCP, web, printing, video, SIP, voice and TFTP). `discovery`
 is CDP and LLDP. `stack6` is IPv6, `routing` holds the route tables, `ospf` and `bgp` fill them, `policy` has prefix
-lists and route maps, `gateways` is HSRP and VRRP, and `tunnels` is GRE. `flows` rewrites addresses and ports,
+lists and route maps, `gateways` is HSRP and VRRP, and `tunnels` is GRE and the inside of IPsec. `flows` rewrites addresses and
+ports,
 `access_lists`, `nat`, `connections`, `firewall` and `home` build on it. `plain` holds hubs, unmanaged switches and
 converters, and `appliances` holds printers and cameras, and `phones` the phone. `air` is the shared radio, `wlan` the
 client's side of Wi-Fi and `wifi` the access point's, `ciphers` and `dragonfly` their mathematics, and `access_point`,
 `controller` and `gadgets` the devices. `clocks`, `files` and `duties` give every device a clock, files and server jobs.
-`balancer`, `servers`, `storage` and `monitor` are the data centre. `devices` assembles them, and `terminal/` puts command lines on top. Run the
+`balancer`, `servers`, `storage` and `monitor` are the data centre. `modems`, `mobile`, `ppp`, `pppoe` and `serial_line`
+are the ways to the internet, which is `internet`. `ipsec`, `wireguard` and `vpn` are the VPNs, and `vpn_ciphers` their
+mathematics. `devices` assembles them, and `terminal/` puts command lines on top. Run the
 tests with `pytest`.
 
 ## Licence

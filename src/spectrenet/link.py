@@ -122,12 +122,10 @@ class Link:
         return [(self.latency + (rng.random() * self.jitter if self.jitter else 0.0), raw) for _ in range(copies)]
 
     def deliver(self, port: "Port", raw: bytes) -> None:
-        if port.link is self and port.is_up:
+        if port.link is self and port.carrier:
             port.device.receive(port, raw)
         else:
             port.device.emit("frame.dropped", interface=port.name, reason="link went down", raw=raw)
 
     def __repr__(self) -> str:
         return f"<Link {self.a} <-> {self.b}{'' if self.plugged else ' unplugged'}>"
-
-

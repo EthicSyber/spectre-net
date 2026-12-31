@@ -13,7 +13,8 @@ if TYPE_CHECKING:
 
 EVENTS = ("power.*", "snooping.dropped", "arp.refused", "guard.rate", "storm.detected", "port.recovering",
           "voice.registered", "voice.unregistered", "ospf.neighbor", "ospf.duplicate_id", "ospf.mismatch",
-          "bgp.neighbor", "bgp.notification", "gateway.*", "tunnel.recursion", "ipv6.duplicate")
+          "bgp.neighbor", "bgp.notification", "gateway.*", "tunnel.recursion", "ipv6.duplicate",
+          "vpn.up", "vpn.down", "vpn.refused", "vpn.failed", "ppp.up", "ppp.down", "ppp.refused")
 
 
 def _shut(port: str, cause: str) -> str:
@@ -60,7 +61,25 @@ def _routing(event: "Event", debugging: "set[str] | frozenset[str]") -> list[str
     return [f"%IPV6_ND-4-DUPLICATE: Duplicate address {str(event.ip).upper()} on {name}"]
 
 
+def _lines(event: "Event") -> list[str]:
+    """VPNs and logins."""
+    if event.name in ("vpn.up", "vpn.down"):
+        return [f"%CRYPTO-5-IKEV2_SESSION_STATUS: Crypto tunnel v2 is {event.name[4:].upper()}. "
+                f"Peer {event.peer}:{event.port} Id: {event.identity}"]
+    if event.name == "vpn.refused":
+        return [f"%IKEV2-3-NEG_ABORT: Negotiation aborted due to ERROR: {event.reason} (peer {event.peer})"]
+    if event.name == "vpn.failed":
+        return [f"%IKEV2-3-NEG_ABORT: Negotiation aborted due to ERROR: {event.reason} (peer {event.peer})"]
+    if event.name == "ppp.refused":
+        return [f"%PPP-4-AUTHFAIL: Login of {event.user} failed"]
+    who = event.interface
+    return [f"%DIALER-6-BIND: Interface {short_name(who)} is logged in" if event.name == "ppp.up" else
+            f"%DIALER-6-UNBIND: Interface {short_name(who)} is logged out: {event.reason}"]
+
+
 def lines(event: "Event", device: "CiscoDevice", debugging: "set[str] | frozenset[str]" = frozenset()) -> list[str]:
+    if event.name.startswith(("vpn.", "ppp.")):
+        return _lines(event)
     if event.name.split(".")[0] in ("ospf", "bgp", "gateway", "tunnel", "ipv6"):
         return _routing(event, debugging)
     name = getattr(event, "interface", "")
@@ -122,7 +141,8 @@ def console(event: "Event", device: "CiscoDevice", debugging: "set[str] | frozen
     name = getattr(event, "interface", "")
     if event.name in ("link.up", "link.down"):
         state = event.name[5:]
-        if name.startswith(("Vlan", "Loopback", "Port-channel", "Tunnel", "Null")) or "." in name:
+        if name.startswith(("Vlan", "Loopback", "Port-channel", "Tunnel", "Null")) or "." in name \
+                or name.startswith("Serial") and state == "down" and getattr(device.interfaces.get(name), "carrier", False):
             out = [f"%LINEPROTO-5-UPDOWN: Line protocol on Interface {name}, changed state to {state}"]
         elif state == "down" and not event.admin_up:
             out = [f"%LINK-5-CHANGED: Interface {name}, changed state to administratively down",

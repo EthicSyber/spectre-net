@@ -34,9 +34,9 @@ The comparison ran on Ubuntu 24.04 on 31 December 2026, with the versions that U
 | Cameras (RTSP) and calls (SIP) | FFmpeg, SIPp | a film, a registration and a whole call |
 | Recordings of all nine sample labs | Wireshark 4.2 | no broken message and no wrong checksum |
 | 80 Linux commands with their mistakes | the same commands on Ubuntu 24.04 | the text on the screen, word for word, without times and hardware addresses |
+| Windows: `ping`, `tracert`, `ipconfig`, `route print`, `arp`, `netstat` | the same commands on a live Windows computer at GitHub | the messages word for word, the labels, headings and columns |
 
-`ipconfig`, `route print` and `netstat` were compared with published output of real Windows 10 and 11 computers. A check on
-a live Windows computer is ready and runs on GitHub, see below.
+`ipconfig`, `route print` and `netstat` were also compared with published output of real Windows 10 and 11 computers.
 
 ## What was wrong
 

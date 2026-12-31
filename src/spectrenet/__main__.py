@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shlex
 import sys
 
@@ -48,6 +49,18 @@ HELP = """Lab commands:
   quit"""
 
 
+WINDOWS = os.name == "nt"
+
+
+def split_words(line: str) -> list[str]:
+    """Split at spaces, except in quotes. On Windows a backslash is part of a path, and elsewhere it is an escape."""
+    words = shlex.shlex(line, posix=True)
+    words.whitespace_split, words.commenters = True, ""
+    if WINDOWS:
+        words.escape = ""
+    return list(words)
+
+
 class Shell:
     def __init__(self, net: Network) -> None:
         self.net = net
@@ -67,7 +80,7 @@ class Shell:
                 self.current.closed, self.current = False, None
             return out
         try:
-            words = shlex.split(line)
+            words = split_words(line)
         except ValueError:
             words = line.split()
         if not words:

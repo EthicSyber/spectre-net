@@ -1,8 +1,10 @@
 """The Cisco-style and PC command lines."""
+from pathlib import Path
+
 import pytest
 
 from spectrenet import PC, Layer3Switch, Network, Router, Switch, errors
-from spectrenet.__main__ import Shell
+from spectrenet.__main__ import Shell, split_words
 from spectrenet.labs import office
 
 
@@ -224,6 +226,25 @@ def test_odd_input_never_crashes_a_terminal(lab, name):
             continue
         for tail in ("", " ?", " -", " /", " -z", " 999.1.1.1", " a b c d e", " -c x host", " show -1", " '", " é", " -n"):
             assert isinstance(t.execute(word + tail), str)
+
+
+def test_windows_paths_at_the_lab_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr("spectrenet.__main__.WINDOWS", True)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "labs").mkdir()  # Windows looks for these folders; elsewhere the backslash is part of the name
+    (tmp_path / "my labs").mkdir()
+    shell = Shell(office())
+    shell.execute(r"capture labs\new.pcap")
+    assert shell.execute("capture stop").endswith(r" frames to labs\new.pcap")
+    assert shell.execute(r'save "my labs\new.json"') == r"Saved to my labs\new.json"
+    assert Path(r"labs\new.pcap").exists() and Path(r"my labs\new.json").exists()
+    assert split_words(r"capture C:\Users\me\air.pcap air") == ["capture", r"C:\Users\me\air.pcap", "air"]
+
+
+def test_a_backslash_is_an_escape_elsewhere(monkeypatch):
+    monkeypatch.setattr("spectrenet.__main__.WINDOWS", False)
+    assert split_words(r"save /tmp/my\ lab.json") == ["save", "/tmp/my lab.json"]  # what dragging a file in types
+    assert split_words("join phone1 'The #1 Cafe' secret") == ["join", "phone1", "The #1 Cafe", "secret"]
 
 
 def test_lab_shell(tmp_path):

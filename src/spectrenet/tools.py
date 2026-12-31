@@ -50,7 +50,8 @@ class PingResult:
     target: IP
     size: int
     replies: list[PingReply] = field(default_factory=list)
-    duration: float = 0.0
+    duration: float = 0.0  # from the first request to the last thing sent or heard
+    pipe: int = 1  # the most requests that were on their way at once
 
     @property
     def sent(self) -> int:
@@ -105,6 +106,7 @@ class Ping:
 
     def _send(self, seq: int) -> None:
         clock = self.device.clock
+        self.result.duration = clock.now - self._start
         self._waiting[seq] = (clock.now, clock.after(
             self.timeout, self._settle, PingReply(seq, "timeout"), background=self.background))
         if self.interval is not None and seq < self.count:
@@ -140,13 +142,15 @@ class Ping:
     def _settle(self, reply: PingReply) -> None:
         if reply.seq not in self._waiting:
             return
+        if reply.status != "timeout":
+            self.result.duration = self.device.clock.now - self._start
+            self.result.pipe = max(self.result.pipe, max(self._waiting) - reply.seq + 1)
         self._waiting.pop(reply.seq)[1].cancel()
         self._found[reply.seq] = reply
         if len(self._found) == self.count:
             self.done = True
             self.device.stack.icmp_listeners.remove(self._receive)
             self.result.replies = [self._found[s] for s in sorted(self._found)]
-            self.result.duration = self.device.clock.now - self._start
             if self.on_done:
                 self.on_done(self.result)
         elif self.interval is None:

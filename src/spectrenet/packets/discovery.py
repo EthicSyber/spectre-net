@@ -32,7 +32,7 @@ class Introduction:
     address: IPv4Address | None = None
     vlan: int | None = None
     ttl: int = 180
-    chassis: Mac = Mac(0)  # LLDP only
+    chassis: Mac | str = Mac(0)  # LLDP only. Not everybody uses a MAC address here
     half_duplex: bool = False  # CDP only
     voice_vlan: int | None = None  # where a switch wants phones to put their calls
     watts: float | None = None  # what a device that runs on power from the cable asks for
@@ -115,19 +115,29 @@ def decode_lldp(data: bytes) -> Introduction:
             extra.setdefault(value[:4], value[4:])
         else:
             found.setdefault(kind, value)
-    if not {1, 2, 3} <= found.keys() or len(found[1]) != 7 or len(found[3]) != 2:
+    if not {1, 2, 3} <= found.keys() or min(len(found[1]), len(found[2])) < 2 or len(found[3]) != 2:
         raise MalformedPacketError("LLDP: a required field is missing")
     address, vlan = found.get(8, b""), extra.get(b"\x00\x80\xc2\x01", b"")
     policy, power = extra.get(_MED + b"\2", b""), extra.get(_MED + b"\4", b"")
     bits = int.from_bytes(found.get(7, b"")[2:4], "big")
     return Introduction(
-        "LLDP", _text(found, 5), found[2][1:].decode("utf-8", "replace"), "", _text(found, 6),
+        "LLDP", _text(found, 5), str(_lldp_id(found[2], 3)), "", _text(found, 6),
         tuple(name for name, c in CAPABILITIES.items() if bits & c[3]),
         IPv4Address(address[2:6]) if address[:2] == b"\5\1" and len(address) >= 6 else None,
         int.from_bytes(vlan[:2], "big") if len(vlan) >= 2 else None,
-        int.from_bytes(found[3], "big"), Mac(found[1][1:]),
+        int.from_bytes(found[3], "big"), _lldp_id(found[1], 4),
         voice_vlan=int.from_bytes(policy, "big") >> 9 & 0xFFF if len(policy) == 4 and policy[0] == 1 else None,
         watts=int.from_bytes(power[1:3], "big") / 10 if len(power) == 3 else None)
+
+
+def _lldp_id(value: bytes, mac_kind: int) -> "Mac | str":
+    """Who or which port it is: a MAC address, an IPv4 address or a name. The first byte says what follows."""
+    kind, rest = value[0], value[1:]
+    if kind == mac_kind and len(rest) == 6:
+        return Mac(rest)
+    if kind == mac_kind + 1 and rest[:1] == b"\1" and len(rest) == 5:
+        return str(IPv4Address(rest[1:]))
+    return rest.decode("utf-8", "replace")
 
 
 def _text(found: dict[int, bytes], kind: int) -> str:

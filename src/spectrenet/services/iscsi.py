@@ -154,17 +154,32 @@ class IscsiTarget:
             bad((5, 0x25))  # no such unit
         elif code == 0x00:
             self._reply(conn, about, RESPONSE, pdu)
+        elif code == 0x12 and cdb[1] & 1:  # more about the disk: which pages there are, and its serial number
+            serial = volume.name.encode()
+            page = {0: bytes([0, 0x80]), 0x80: serial}.get(cdb[2])
+            if page is None:
+                bad(ILLEGAL)
+            else:
+                give(bytes([0, cdb[2]]) + len(page).to_bytes(2, "big") + page)
         elif code == 0x12:
             give(bytes([0, 0, 6, 2, 31, 0, 0, 2]) + b"SPECTRE " + f"{'VIRTUAL-DISK':<16}".encode() + b"1.0 ")
         elif code == 0xA0:
             give((8).to_bytes(4, "big") + bytes(4) + lun(0))
         elif code == 0x25:
             give((volume.blocks - 1).to_bytes(4, "big") + BLOCK.to_bytes(4, "big"))
-        elif code in (0x28, 0x2A):
-            start, count = int.from_bytes(cdb[2:6], "big"), int.from_bytes(cdb[7:9], "big")
+        elif code == 0x9E and cdb[1] & 0x1F == 0x10:  # the same for disks of more than 2 TB
+            give((volume.blocks - 1).to_bytes(8, "big") + BLOCK.to_bytes(4, "big") + bytes(20))
+        elif code == 0x1A:  # settings: none worth mentioning
+            give(bytes([3, 0, 0, 0]))
+        elif code in (0x35, 0x91):  # "write everything down", which has already happened
+            self._reply(conn, about, RESPONSE, pdu)
+        elif code in (0x28, 0x2A, 0x88, 0x8A):
+            wide = code >= 0x88
+            start = int.from_bytes(cdb[2:10] if wide else cdb[2:6], "big")
+            count = int.from_bytes(cdb[10:14] if wide else cdb[7:9], "big")
             if start + count > volume.blocks:
                 bad((5, 0x21))
-            elif code == 0x28:
+            elif code in (0x28, 0x88):
                 self.work(count * BLOCK, False, lambda error: bad(MEDIUM_ERROR) if error
                           else give(volume.read(start, count)))
             elif len(pdu.data) != count * BLOCK:

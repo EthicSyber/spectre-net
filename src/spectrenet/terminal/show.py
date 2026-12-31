@@ -1,6 +1,7 @@
 """Output of the "show" commands, laid out like IOS."""
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from ipaddress import IPv4Network
 from typing import TYPE_CHECKING
@@ -433,10 +434,15 @@ def lldp_neighbors(d: "CiscoDevice") -> str:
     found = d.discovery.neighbors("LLDP")
     rows = [("Device ID", "Local Intf", "Hold-time", "Capability", "Port ID")]
     rows += [(n.info.device, n.port.short, n.info.ttl,
-              ",".join(CAPABILITIES[c][2] for c in n.info.capabilities if CAPABILITIES[c][2]), n.info.port)
+              ",".join(CAPABILITIES[c][2] for c in n.info.capabilities if CAPABILITIES[c][2]), _dotted(n.info.port))
              for n in found]
     return ("Capability codes:\n    (R) Router, (B) Bridge, (S) Station, (T) Telephone\n\n"
             + table(rows, (20, 15, 11, 16, 12)) + f"\n\nTotal entries displayed: {len(found)}")
+
+
+def _dotted(name: object) -> str:
+    """Many computers call their port by its MAC address, which Cisco gear shows its own way."""
+    return Mac(str(name)).cisco if re.fullmatch("([0-9a-f]{2}:){5}[0-9a-f]{2}", str(name)) else str(name)
 
 
 def neighbor_detail(d: "CiscoDevice", protocol: str, only: str | None = None) -> str:
@@ -449,12 +455,12 @@ def neighbor_detail(d: "CiscoDevice", protocol: str, only: str | None = None) ->
             continue
         out += ["-" * 25, f"Device ID: {i.device}"]
         if protocol == "LLDP":
-            out.append(f"Chassis id: {i.chassis.cisco}")
+            out.append(f"Chassis id: {_dotted(i.chassis)}")
         if i.address:
             out += ["Entry address(es):", f"  IP address: {i.address}"]
         names = " ".join(c.upper() if c == "igmp" else c.title() for c in i.capabilities)
         out += [f"Platform: {i.platform},  Capabilities: {names}" if protocol == "CDP" else f"Capabilities: {names}",
-                f"Interface: {n.port.name},  Port ID (outgoing port): {i.port}",
+                f"Interface: {n.port.name},  Port ID (outgoing port): {_dotted(i.port)}",
                 f"Holdtime : {n.expires - d.clock.now:.0f} sec", "", "Version :", i.description, ""]
         if i.vlan is not None:
             out.append(f"Native VLAN: {i.vlan}" if protocol == "CDP" else f"Vlan ID: {i.vlan}")

@@ -11,12 +11,26 @@ CLIENT, SERVER = 3, 4
 ERA = 2_208_988_800  # seconds from 1900, where NTP starts counting, to 1970
 
 
+class Exact(float):
+    """Seconds as read from a message, with the original 64 bits. A float alone is too coarse to send them back
+    unchanged, and real clients throw away an answer that does not repeat their question's stamp exactly."""
+
+    stamp: int
+
+    def __new__(cls, stamp: int) -> "Exact":
+        self = super().__new__(cls, stamp / (1 << 32) - ERA if stamp else 0.0)
+        self.stamp = stamp
+        return self
+
+
 def _stamp(seconds: float) -> int:
+    if isinstance(seconds, Exact):
+        return seconds.stamp
     return round((seconds + ERA) * (1 << 32)) & 0xFFFFFFFFFFFFFFFF if seconds else 0
 
 
 def _seconds(stamp: int) -> float:
-    return stamp / (1 << 32) - ERA if stamp else 0.0
+    return Exact(stamp)
 
 
 @dataclass(frozen=True)

@@ -89,6 +89,8 @@ class DnsRecord:
 
 
 def _type(name: str) -> int:
+    if name.startswith("TYPE") and name[4:].isdigit() and int(name[4:]) < 65536:
+        return int(name[4:])  # one we do not know, but others may ask for it
     if name not in TYPES:
         raise PacketEncodeError(f"DNS: record type {name!r} is not supported")
     return TYPES[name]
@@ -102,9 +104,11 @@ class DnsMessage:
     response: bool = False
     rcode: int = NOERROR
     authoritative: bool = False
+    truncated: bool = False  # there is more, which only fits over TCP
 
     def encode(self) -> bytes:
-        flags = self.response << 15 | self.authoritative << 10 | 1 << 8 | self.response << 7 | self.rcode
+        flags = (self.response << 15 | self.authoritative << 10 | self.truncated << 9 | 1 << 8 | self.response << 7
+                 | self.rcode)
         return (pack("DNS", "!HHHHHH", self.ident, flags, 1, len(self.answers), 0, 0)
                 + _encode_name(self.question.name) + pack("DNS", "!HH", _type(self.question.type), 1)
                 + b"".join(a.encode() for a in self.answers))
@@ -130,7 +134,7 @@ class DnsMessage:
                                      cls._value(data, kind, pos, size), ttl))
             pos += size
         return cls(ident, DnsQuestion(name, TYPE_NAMES.get(qtype, f"TYPE{qtype}")), tuple(records),
-                   bool(flags & 0x8000), flags & 15, bool(flags & 0x400))
+                   bool(flags & 0x8000), flags & 15, bool(flags & 0x400), bool(flags & 0x200))
 
     @staticmethod
     def _value(data: bytes, kind: int, pos: int, size: int) -> str:

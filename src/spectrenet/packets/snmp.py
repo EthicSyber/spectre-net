@@ -1,4 +1,4 @@
-"""SNMP version 2c (RFC 3416) in its own encoding, BER: everything is a type, a length and a value."""
+"""SNMP versions 1 and 2c (RFC 1157 and 3416) in its own encoding, BER: everything is a type, a length and a value."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,7 +11,8 @@ SNMP_PORT, TRAP_PORT = 161, 162
 GET, GET_NEXT, RESPONSE, SET, GET_BULK, TRAP = 0xA0, 0xA1, 0xA2, 0xA3, 0xA5, 0xA7
 PDUS = {GET: "GetRequest", GET_NEXT: "GetNextRequest", RESPONSE: "GetResponse", SET: "SetRequest",
         GET_BULK: "GetBulkRequest", TRAP: "V2Trap"}
-ERRORS = {0: "noError", 1: "tooBig", 5: "genErr", 6: "noAccess", 7: "wrongType", 10: "wrongValue", 17: "notWritable"}
+ERRORS = {0: "noError", 1: "tooBig", 2: "noSuchName", 3: "badValue", 5: "genErr", 6: "noAccess",
+          7: "wrongType", 10: "wrongValue", 17: "notWritable"}
 INTEGER, OCTETS, NULL, OID, ADDRESS = 0x02, 0x04, 0x05, 0x06, 0x40
 COUNTER, GAUGE, TICKS, COUNTER64 = 0x41, 0x42, 0x43, 0x46
 NO_OBJECT, NO_INSTANCE, END_OF_MIB = 0x80, 0x81, 0x82
@@ -146,17 +147,19 @@ class Snmp:
     bindings: tuple[tuple[Name, Value], ...] = ()
     error: int = 0
     index: int = 0
+    version: int = 1  # as it is written in the message: 0 for version 1, 1 for version 2c
 
     def encode(self) -> bytes:
         pairs = b"".join(_wrap(0x30, _name(name) + _value(value)) for name, value in self.bindings)
         body = _integer(self.ident) + _integer(self.error) + _integer(self.index) + _wrap(0x30, pairs)
-        return _wrap(0x30, _integer(1) + _wrap(OCTETS, self.community.encode()) + _wrap(self.pdu, body))
+        return _wrap(0x30, _integer(self.version) + _wrap(OCTETS, self.community.encode()) + _wrap(self.pdu, body))
 
     @classmethod
     def decode(cls, data: bytes) -> "Snmp":
         outer = _Reader(_Reader(data).next(0x30)[1])
-        if outer.integer() != 1:
-            raise MalformedPacketError("SNMP: only version 2c is spoken here")
+        version = outer.integer()
+        if version not in (0, 1):
+            raise MalformedPacketError("SNMP: only versions 1 and 2c are spoken here")
         community = outer.next(OCTETS)[1].decode("utf-8", "replace")
         pdu, body = outer.next(*PDUS)
         inner = _Reader(body)
@@ -165,4 +168,4 @@ class Snmp:
         while pairs.more:
             pair = _Reader(pairs.next(0x30)[1])
             bindings.append((_read_name(pair.next(OID)[1]), _read_value(*pair.next())))
-        return cls(community, pdu, ident, tuple(bindings), error, index)
+        return cls(community, pdu, ident, tuple(bindings), error, index, version)

@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from ..errors import MalformedPacketError, TruncatedPacketError
 
 PORTMAP, NFS, MOUNT = 100000, 100003, 100005  # program numbers
-NFS_CALLS = {1: "getattr", 3: "lookup", 4: "access", 6: "read", 7: "write", 8: "create", 9: "mkdir", 12: "remove",
-             13: "rmdir", 17: "readdirplus", 18: "fsstat"}
+NFS_CALLS = {1: "getattr", 2: "setattr", 3: "lookup", 4: "access", 6: "read", 7: "write", 8: "create", 9: "mkdir",
+             12: "remove", 13: "rmdir", 14: "rename", 16: "readdir", 17: "readdirplus", 18: "fsstat", 19: "fsinfo",
+             20: "pathconf", 21: "commit"}
 PORTMAP_PORT, NFS_PORT, MOUNT_PORT = 111, 2049, 20048
 
 

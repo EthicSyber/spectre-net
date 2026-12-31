@@ -23,8 +23,8 @@ NOENT, IO, ACCES, EXIST, NOTDIR, ISDIR, NOSPC, ROFS, NOTEMPTY, STALE = 2, 5, 13,
 TEXTS = {NOENT: "No such file or directory", IO: "Input/output error", ACCES: "Permission denied",
          EXIST: "File exists", NOTDIR: "Not a directory", ISDIR: "Is a directory", NOSPC: "No space left on device",
          ROFS: "Read-only file system", NOTEMPTY: "Directory not empty", STALE: "Stale file handle"}
-(GETATTR, LOOKUP, ACCESS, READ, WRITE, CREATE, MKDIR, REMOVE, RMDIR, READDIRPLUS, FSSTAT) = (1, 3, 4, 6, 7, 8, 9, 12, 13,
-                                                                                          17, 18)
+GETATTR, SETATTR, LOOKUP, ACCESS, READ, WRITE, CREATE, MKDIR, REMOVE, RMDIR = 1, 2, 3, 4, 6, 7, 8, 9, 12, 13
+READDIR, READDIRPLUS, FSSTAT, FSINFO, PATHCONF, COMMIT = 16, 17, 18, 19, 20, 21
 NOTHING = u32(0)  # "no attributes"
 
 
@@ -163,7 +163,7 @@ class NfsServer:
 
     def _nfs(self, call: RpcCall, x: Xdr, who: Any, reply: Callable) -> None:
         what = call.procedure
-        changes = what in (WRITE, CREATE, MKDIR, REMOVE, RMDIR)
+        changes = what in (SETATTR, WRITE, CREATE, MKDIR, REMOVE, RMDIR, COMMIT)
         failed = {GETATTR: b""}.get(what, NOTHING + NOTHING if changes else NOTHING)
 
         def fail(error: SpectreError) -> None:
@@ -180,6 +180,11 @@ class NfsServer:
 
             if what == GETATTR:
                 reply(u32(0) + self._facts(share, path))
+            elif what == SETATTR:
+                size = _new_size(x)
+                if size is not None:
+                    files.put(path, files.get(path)[:size].ljust(size, b"\0"))
+                self.work(0, True, lambda error: fail(error) if error else reply(u32(0) + NOTHING + about(path)))
             elif what == LOOKUP:
                 name = tidy(posixpath.join(path, x.text()))
                 if name not in files.folders and name not in files.data:
@@ -216,25 +221,41 @@ class NfsServer:
                     raise FileError(TEXTS[ISDIR if what == REMOVE else NOTDIR])
                 files.delete(name)
                 self.work(0, True, lambda error: fail(error) if error else reply(u32(0) + NOTHING + about(path)))
-            elif what == READDIRPLUS:
+            elif what in (READDIR, READDIRPLUS):
                 cookie = x.u64()
                 out, entries = u32(0) + about(path) + bytes(8), files.entries(path) if path in files.folders else []
                 part = entries[cookie:cookie + 100]
                 for n, entry in enumerate(part, cookie + 1):
                     name = tidy(posixpath.join(path, entry.name))
                     number = int.from_bytes(handle(share.name, name)[:8], "big")
-                    out += u32(1) + u64(number) + opaque(entry.name) + u64(n) + about(name) + u32(1) \
-                        + opaque(self._handle(share, name))
+                    out += u32(1) + u64(number) + opaque(entry.name) + u64(n)
+                    if what == READDIRPLUS:
+                        out += about(name) + u32(1) + opaque(self._handle(share, name))
                 reply(out + u32(0, cookie + 100 >= len(entries)))
             elif what == FSSTAT:
                 free = files.size - files.used
                 reply(u32(0) + about(path) + u64(files.size) + u64(free) + u64(free) + u64(10 ** 6) * 3 + u32(0))
+            elif what == FSINFO:  # the sizes that suit us, and that links and exact times are not to be had
+                reply(u32(0) + about(path) + u32(CHUNK, CHUNK, 4096) * 2 + u32(CHUNK) + u64(2 ** 63 - 1)
+                      + u32(1, 0, 0x08))
+            elif what == PATHCONF:
+                reply(u32(0) + about(path) + u32(1, 255, 1, 1, 0, 1))
+            elif what == COMMIT:  # everything is written at once here
+                reply(u32(0) + NOTHING + about(path) + bytes(8))
             else:
                 reply(status=3)
         except PacketError:
             raise
         except SpectreError as error:
             fail(error)
+
+
+def _new_size(x: Xdr) -> int | None:
+    """Read the attributes somebody wants to change. Only the size means something here."""
+    for _ in range(3):  # permissions, owner and group
+        if x.u32():
+            x.u32()
+    return x.u64() if x.u32() else None
 
 
 # --- the other side -------------------------------------------------------------------------

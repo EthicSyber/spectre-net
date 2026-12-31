@@ -74,6 +74,7 @@ PAGES = [
         ("games", "docs/games.md", "In a game"),
         ("realism", "README.md#What behaves like the real thing", "What behaves like the real thing"),
         ("limits", "README.md#What is not modelled", "What is not modelled"),
+        ("checked", "docs/checked.md", "What is checked"),
     ]),
     ("Reference", [
         ("api", "api()", "Library API"),

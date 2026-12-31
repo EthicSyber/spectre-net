@@ -636,6 +636,11 @@ class ServerCommands:
             headers["Cookie"] = "; ".join(cookies)
         body = "&".join(options.get("d", []))
         method = options.get("X", ["HEAD" if "I" in flags else "POST" if body else "GET"])[-1].upper()
+        start = self.d.clock.now
+
+        def since() -> int:
+            return round((self.d.clock.now - start) * 1000)
+
         try:
             answer = self.d.http_request(url, method, body, headers=headers, proxy=options.get("x", [None])[-1])
         except ProxyError as exc:
@@ -645,11 +650,13 @@ class ServerCommands:
         except DnsError:
             return f"curl: (6) Could not resolve host: {host.strip('[]')}"
         except TcpRefusedError:
-            return f"curl: (7) Failed to connect to {host.strip('[]')} port {port}: Connection refused"
+            return (f"curl: (7) Failed to connect to {host.strip('[]')} port {port} after {since()} ms: "
+                    "Couldn't connect to server")
         except (TransportError, NetworkError) as exc:
             if isinstance(exc, (TcpTimeoutError, TcpUnreachableError, NetworkError)):
                 number = 28 if isinstance(exc, TcpTimeoutError) else 7
-                return f"curl: ({number}) Failed to connect to {host.strip('[]')} port {port}: {exc.message}"
+                return (f"curl: ({number}) Failed to connect to {host.strip('[]')} port {port} after {since()} ms: "
+                        + ("Connection timed out" if number == 28 else "Couldn't connect to server"))
             return f"curl: (52) {exc.message}"
         if "c" in options:
             rows = [value.partition(";")[0].partition("=") for name, value in answer.headers

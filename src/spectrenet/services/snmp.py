@@ -158,7 +158,8 @@ class Agent:
             asked = Snmp.decode(data)
         except PacketError:
             return
-        if asked.pdu not in (GET, GET_NEXT, GET_BULK, SET):
+        old = asked.version == 0
+        if asked.pdu not in (GET, GET_NEXT, SET) and (old or asked.pdu != GET_BULK):
             return
         right = self.communities.get(asked.community)
         if right is None:  # a wrong password gets no answer at all
@@ -197,7 +198,11 @@ class Agent:
         else:
             out = list(asked.bindings)
             error, index = self._set(asked, tree, right)
-        reply = Snmp(asked.community, RESPONSE, asked.ident, tuple(out), error, index)
+        if old:  # version 1 has fewer words for what is wrong, and no 64-bit counters
+            missing = next((n for n, (_, v) in enumerate(out, 1) if v.missing or v.kind == COUNTER64), 0)
+            error, index = (2, missing) if missing else ({6: 2, 17: 2, 7: 3, 10: 3}.get(error, error), index)
+            out = asked.bindings if error else out
+        reply = Snmp(asked.community, RESPONSE, asked.ident, tuple(out), error, index, asked.version)
         try:
             self.socket.answer(reply.encode(), src, sport)
         except NetworkError as exc:

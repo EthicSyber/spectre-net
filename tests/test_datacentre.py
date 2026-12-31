@@ -537,7 +537,7 @@ def test_clock_and_service_commands():
     assert "2027" in t.execute('date -s "2027-02-03 04:05:06"')
     s = srv.terminal()
     s.execute("systemctl stop nginx")
-    assert "refused" in t.execute("curl http://10.0.0.1/") and "inactive" in s.execute("systemctl status nginx")
+    assert "Couldn't connect" in t.execute("curl http://10.0.0.1/") and "inactive" in s.execute("systemctl status nginx")
     s.execute("systemctl start nginx")
     assert "srv" in t.execute("curl http://10.0.0.1/")
     assert "could not be found" in s.execute("systemctl start warp")

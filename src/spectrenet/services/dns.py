@@ -8,11 +8,13 @@ from ..addresses import IP, is_any, to_any, to_ip, to_ip6
 from ..errors import (SpectreError, ConfigurationError, DnsNotConfiguredError, DnsServerError,
                       DnsTimeoutError, NameNotFoundError, NetworkError, PacketError)
 from ..packets.dns import NOERROR, NXDOMAIN, SERVFAIL, TYPES, DnsMessage, DnsQuestion, DnsRecord
+from ..tcp import TcpConnection
 
 if TYPE_CHECKING:
     from ..devices import Device
 
 PORT = 53
+MOST = 1232  # bytes in one answer over UDP; most servers draw the line here, and longer ones need TCP
 TIMEOUT, ATTEMPTS = 2.0, 4
 FORWARD_TIMEOUT = 5.0
 
@@ -37,6 +39,7 @@ class DnsServer:
             for address in [addresses] if isinstance(addresses, str) else addresses:
                 self.add(name, address)
         self.socket = device.stack.udp_open(PORT, self._query)
+        device.stack.tcp.listen(PORT, self._accept)
 
     def add(self, name: str, value: str, type: str = "A", ttl: int = 300, *, ptr: bool = True) -> None:
         """Add a record. An address also gets its reverse (PTR) record unless ``ptr=False``.
@@ -70,6 +73,7 @@ class DnsServer:
 
     def close(self) -> None:
         self.socket.close()
+        self.device.stack.tcp.unlisten(PORT)
 
     def _find(self, name: str, type: str) -> list[DnsRecord]:
         return [r for r in self.records if r.name == name and r.type == type]
@@ -89,7 +93,29 @@ class DnsServer:
         known = found or any(r.name == name or r.name.endswith("." + name) for r in self.records)
         return (NOERROR if known else NXDOMAIN), found
 
-    def _query(self, data: bytes, src: IP, sport: int, iface: Any) -> None:
+    def _accept(self, conn: TcpConnection) -> None:
+        """The same over TCP, where every message starts with its length (RFC 7766)."""
+        buffer = bytearray()
+
+        def reply(message: DnsMessage) -> None:
+            raw = message.encode()
+            try:
+                conn.send(len(raw).to_bytes(2, "big") + raw)
+            except SpectreError:
+                pass  # the client has gone
+
+        def data(_: TcpConnection, chunk: bytes) -> None:
+            buffer.extend(chunk)
+            while len(buffer) >= 2 and len(buffer) >= 2 + (size := int.from_bytes(buffer[:2], "big")):
+                raw = bytes(buffer[2:2 + size])
+                del buffer[:2 + size]
+                self._query(raw, conn.remote[0], conn.remote[1], None, reply)
+        conn.on_data, conn.on_close = data, lambda c: c.close()
+
+    def _query(self, data: bytes, src: IP, sport: int, iface: Any,
+               reply: "Callable[[DnsMessage], None] | None" = None) -> None:
+        asked = self.socket.asked
+        reply = reply or (lambda message: self._send(message, src, sport, asked))
         try:
             query = DnsMessage.decode(data)
         except PacketError:
@@ -100,24 +126,26 @@ class DnsServer:
         self.device.emit("dns.query", client=src, query=query.question.name,
                          type=query.question.type, answers=len(answers))
         if code == NXDOMAIN and self.forwarder:
-            self._forward(query, src, sport, self.socket.asked)
+            self._forward(query, reply)
             return
-        self._send(replace(query, response=True, rcode=code, answers=tuple(answers),
-                           authoritative=True), src, sport, self.socket.asked)
+        reply(replace(query, response=True, rcode=code, answers=tuple(answers), authoritative=True))
 
     def _send(self, message: DnsMessage, dst: IP, port: int, asked: "IP | None") -> None:
         """Answer from the address that was asked, or the client would not believe it."""
         try:
             local = asked is not None and self.device.stack.is_local(asked)
-            self.socket.send(message.encode(), dst, port, src=asked if local else None)
+            raw = message.encode()
+            if len(raw) > MOST:
+                raw = replace(message, answers=(), truncated=True).encode()
+            self.socket.send(raw, dst, port, src=asked if local else None)
         except NetworkError as exc:
             self.device.emit("dns.failed", client=dst, reason=str(exc))
 
-    def _forward(self, query: DnsMessage, client: IP, port: int, asked: "IP | None") -> None:
+    def _forward(self, query: DnsMessage, answer: "Callable[[DnsMessage], None]") -> None:
         def finish(message: DnsMessage) -> None:
             timer.cancel()
             upstream.close()
-            self._send(message, client, port, asked)
+            answer(message)
 
         def reply(data: bytes, src: IP, *_: Any) -> None:
             try:

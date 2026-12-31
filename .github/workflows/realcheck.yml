@@ -1,0 +1,61 @@
+name: Real software
+
+# Compares the simulator with real programs: routers, switches, servers and the command lines of Linux and Windows.
+# docs/checked.md says what is compared with what. Start it by hand under Actions > Real software > Run workflow.
+# It also runs when the comparison itself changes. It publishes nothing.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "realcheck/**"
+      - ".github/workflows/realcheck.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install the real programs
+        run: |
+          printf '#!/bin/sh\nexit 101\n' | sudo tee /usr/sbin/policy-rc.d > /dev/null  # installed, but not started
+          sudo chmod +x /usr/sbin/policy-rc.d
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $(grep -v '^#' realcheck/programs.txt)
+          # the comparison starts these programs with settings of its own, which their security profiles do not expect
+          sudo aa-teardown || true
+          python -m pip install -e . pytest pytest-xdist
+      - name: Compare
+        run: sudo env "PATH=$PATH" python -m pytest -n 4 -rs realcheck
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install -e . pytest
+      - name: Compare
+        run: python -m pytest -rs realcheck/test_windows.py
+        env:
+          REALCHECK_OUTPUT: windows-output
+      - name: Keep what Windows printed
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-output
+          path: windows-output
+          retention-days: 14

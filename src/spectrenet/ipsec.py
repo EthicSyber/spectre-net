@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 IP_IN_IP, GRE = 4, 47
 AGAIN = (2.0, 4.0, 8.0, 16.0)  # seconds between tries of one message
 PAUSE = 10.0  # before beginning anew
+BOTH_CALLED = 3.0  # how long two routers that call each other at the same moment stick to the rule for that
 NAT_ALIVE = 20.0
 IKE_LIFE = 86400
 
@@ -504,8 +505,8 @@ class Ike:
                 again.put(again.firsts[1])
             return
         rival = next((s for s in self.sas if s.began and s.peer == ip and s.state == "INIT"), None)
-        if rival and rival.first > m.first:
-            return  # both called at once: the higher number goes on
+        if rival and rival.first > m.first and self.device.clock.now - rival.since < BOTH_CALLED:
+            return  # both called at once: the higher number goes on, unless its messages seem to get lost
         if not self.settings.profiles:
             return
         offers, key, nonce = m.get(SA), m.get(KE), m.get(NONCE)

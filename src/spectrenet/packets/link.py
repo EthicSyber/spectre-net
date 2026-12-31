@@ -43,7 +43,9 @@ class Ethernet:
         if kind == ETH_VLAN:
             tag, kind = struct.unpack("!HH", body[14:18])
             vlan, priority, start = tag & 0x0FFF, tag >> 13, 18
-            if not 1 <= vlan <= 4094:
+            if vlan == 0:
+                vlan = None  # only there for its priority, so this is an untagged frame (IEEE 802.1Q, 9.6)
+            elif vlan == 4095:
                 raise MalformedPacketError(f"Ethernet: VLAN {vlan} is out of range")
         return cls(Mac(body[:6]), Mac(body[6:12]), kind, body[start:], vlan, priority)
 

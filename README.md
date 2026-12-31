@@ -532,7 +532,9 @@ read, not to protect real data.
 
 Cameras and phones send made-up data, not pictures or sound.
 The Cisco-style terminals cover common commands, not all of IOS or ASA, and contain no Cisco software. Behaviour follows
-the published standards and has not been compared with real equipment.
+the published standards. The protocols and the Linux commands were compared with real software such as FRRouting,
+Open vSwitch, strongSwan and Ubuntu. What the vendors' own command lines print, and everything else that needs licensed
+software or real equipment, was not: [what is checked, and what is assumed](docs/checked.md) has the whole list.
 
 ## Where things are
 

@@ -62,6 +62,7 @@ class IPStack(RoutingTable):
         self.arp_timeout = arp_timeout
         self.arp_table: dict[tuple[Interface, IPv4Address], ArpEntry] = {}
         self._arp_waiting: dict[tuple[Interface, IPv4Address], tuple[list[IPv4], Timer]] = {}
+        self._arp_failed: dict[tuple[Interface, IPv4Address], float] = {}  # who did not answer, and when
         self._fragments: dict[tuple, tuple[dict[int, IPv4], Timer]] = {}
         self.udp_sockets: dict[int, UdpSocket] = {}
         self.icmp_listeners: list[Callable[[Any, Any], None]] = []
@@ -217,6 +218,7 @@ class IPStack(RoutingTable):
             self._arp_request(*key)
             return
         del self._arp_waiting[key]
+        self._arp_failed[key] = self.device.clock.now
         self.device.emit("arp.failed", interface=key[0].name, ip=key[1])
         for packet in waiting:
             self.drop(f"no ARP reply from {key[1]}", packet)
@@ -242,6 +244,7 @@ class IPStack(RoutingTable):
             old = self.arp_table.get(key)
             if not (old and old.static):
                 self.arp_table[key] = ArpEntry(arp.sender_mac, self.device.clock.now)
+                self._arp_failed.pop(key, None)
                 if not old or old.mac != arp.sender_mac:
                     self.device.emit("arp.learned", interface=iface.name, ip=arp.sender_ip,
                                      mac=arp.sender_mac)
@@ -254,7 +257,14 @@ class IPStack(RoutingTable):
             for packet in waiting:
                 iface.send(self.arp_table[key].mac, ETH_IPV4, packet.encode())
 
+    def arp_unanswered(self) -> dict[tuple[Interface, IPv4Address], bool]:
+        """Neighbours that were asked for and have not answered: True once we have given up on them."""
+        now = self.device.clock.now
+        self._arp_failed = {key: at for key, at in self._arp_failed.items() if now - at < 60}
+        return {**dict.fromkeys(self._arp_failed, True), **dict.fromkeys(self._arp_waiting, False)}
+
     def _forget(self, iface: Interface) -> None:
+        self._arp_failed = {key: at for key, at in self._arp_failed.items() if key[0] is not iface}
         for key in [k for k in self.arp_table if k[0] is iface]:
             del self.arp_table[key]
         for key in [k for k in self._arp_waiting if k[0] is iface]:

@@ -63,7 +63,7 @@
   start(0);
   function entry(list, f) {
     var li = document.createElement("li"), b = document.createElement("b"), s = document.createElement("span"), i = document.createElement("i");
-    b.textContent = f.kind; b.style.color = Wires.colour(f.kind);
+    b.textContent = f.kind; b.style.color = Wires.colour(f.kind, f.foe); if (f.foe) li.className = "foe";
     i.textContent = f.from + " \u2192 " + f.to + " ";
     s.appendChild(i); s.appendChild(document.createTextNode(f.text));
     li.appendChild(b); li.appendChild(s);

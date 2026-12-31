@@ -70,6 +70,7 @@ PAGES = [
     ]),
     ("Guides", [
         ("python", "README.md#Use it from Python", "Use it from Python"),
+        ("security", "docs/security.md", "Red ghosts"),
         ("games", "docs/games.md", "In a game"),
         ("realism", "README.md#What behaves like the real thing", "What behaves like the real thing"),
         ("limits", "README.md#What is not modelled", "What is not modelled"),
@@ -102,7 +103,8 @@ HARDWARE_NAMES = {"Layer3Switch": "Layer 3 switch", "HomeRouter": "Home router",
                   "MediaConverter": "Media converter", "PowerInjector": "Power injector", "Microwave": "Microwave oven"}
 SCENES = [("Ping a server", [("pc1", "ping -c 2 www.office.lab")]), ("Open a web page", [("pc3", "curl http://www.office.lab/")]),
           ("Trace a route", [("pc2", "tracert -d www.office.lab")]),
-          ("Ping with a cable cut", [("", "unplug sw1 core"), ("", "wait 60"), ("pc1", "ping -c 2 www.office.lab")])]
+          ("Ping with a cable cut", [("", "unplug sw1 core"), ("", "wait 60"), ("pc1", "ping -c 2 www.office.lab")]),
+          ("Fool a computer", [("", "haunt gateway")], "haunted")]
 EXAMPLE = """from spectrenet import Network, PC, Switch
 
 net = Network(seed=1)
@@ -648,7 +650,7 @@ def home_page() -> str:
     devices = "".join(f'<li><canvas data-kind="{kind}" data-tone="{"v" if kind in violet else "c"}" aria-hidden="true"></canvas>'
                       f"<b>{HARDWARE_NAMES.get(name, name)}</b><span>{text}</span></li>" for name, kind, text in rack)
     labs = "".join(f'<li><a href="play.html#{name}"><b>{name}</b><span>{html.escape((make.__doc__ or "").strip().splitlines()[0])}</span>'
-                   f"<em>Open it</em></a></li>" for name, make in LABS.items())
+                   f"<em>Open it</em></a></li>" for name, make in play.LABS.items())
     body = fill((SITE_SRC / "home.html").read_text(encoding="utf-8"), version=VERSION, devices=devices, labs=labs,
                 device_count=str(len(rack)), example=code_block(EXAMPLE, "python") + code_block(screen.getvalue().rstrip(), "output"))
     return shell("spectre-net: see what moves through the wire", TAGLINE, "index.html", "home", "", body,
@@ -657,8 +659,8 @@ def home_page() -> str:
 
 def scenes() -> str:
     out = []
-    for name, steps in SCENES:
-        took = play.record("office", steps)
+    for name, steps, *lab in SCENES:
+        took = play.record(*(lab or ["office"]), steps)
         frames = [f for f in took["frames"] if f[3] not in ("STP", "CDP", "LLDP", "NDP")]
         out.append({"name": name, "line": took["line"], "net": took["net"], "frames": frames})
     return "window.SPECTRE_SCENES=" + json.dumps(out, separators=(",", ":")) + ";\n"
@@ -746,7 +748,7 @@ def build(out: Path, runtime: bool = False) -> list[str]:
     shutil.copytree(SITE_SRC / "img", out / "assets" / "img")
     for name in ("icon.png", "social-preview.jpg"):
         shutil.copy(ROOT / "assets" / name, out / "assets" / "img" / name)
-    for name in ("ui.js", "worker.js", "play.py"):
+    for name in ("ui.js", "worker.js", "play.py", "ghosts.py"):
         shutil.copy(SITE_SRC / "play" / name, lab / name)
     (lab / "spectrenet.json").write_text(package_json(), encoding="utf-8")
     (lab / "runtime" / "NOTICE.txt").write_text(RUNTIME_NOTICE, encoding="utf-8")
@@ -794,7 +796,7 @@ def build(out: Path, runtime: bool = False) -> list[str]:
                 continue
             slug = path.removesuffix(".html") if path else page.slug
             if path == "play.html":
-                if frag and frag not in LABS:
+                if frag and frag not in play.LABS:
                     broken.append(f"{page.source}: {target} (no such lab)")
             elif path and not (out / path).exists():
                 broken.append(f"{page.source}: {target} (no such page)")

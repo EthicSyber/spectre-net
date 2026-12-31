@@ -45,9 +45,13 @@ import spectrenet  # noqa: E402
 from spectrenet import Network, SpectreError  # noqa: E402
 from spectrenet.__main__ import HELP, Shell  # noqa: E402
 from spectrenet.capture import describe  # noqa: E402
-from spectrenet.labs import LABS  # noqa: E402
+from spectrenet.labs import LABS as SAMPLES  # noqa: E402
 from spectrenet.terminal import CiscoTerminal, HostTerminal  # noqa: E402
 from spectrenet.terminal.parser import complete as cisco_words  # noqa: E402
+
+from ghosts import HAUNTINGS, Ghosts, haunted, is_foe, FOES  # noqa: E402
+
+LABS = {**SAMPLES, "haunted": haunted}
 
 SHOWN, KEPT = 160, 4000  # frames drawn for one command, and frames remembered while it runs
 CHATTER = (b"\x01\x80\xc2", b"\x01\x00\x0c", b"\x01\x00\x5e", b"\x33\x33\x00")  # spanning tree, CDP, LLDP, hellos
@@ -71,6 +75,8 @@ PLACES: dict[str, dict[str, tuple[float, float]]] = {
     "branches": {"server": (6, 12), "pc1": (6, 44), "lan": (24, 28), "dmz": (24, 76), "www": (6, 76), "gw1": (45, 28),
                  "gw2": (45, 76), "isp1": (68, 28), "isp2": (68, 76), "br1": (86, 12), "pc2": (95, 42),
                  "visitor": (92, 76)},
+    "haunted": {"pc1": (6, 14), "wraith": (6, 50), "pc2": (6, 88), "sw1": (30, 32), "sw2": (30, 88), "r1": (52, 32),
+                "server": (52, 88), "internet": (74, 32), "customer": (94, 14), "phantom": (94, 62)},
     "wireless": {"core": (50, 88), "wlc1": (68, 95), "server": (30, 95), "www": (90, 95)},
 }
 KINDS = {"layer3switch": "switch3", "unmanaged": "switch", "homerouter": "home", "wlc": "controller"}
@@ -88,6 +94,7 @@ class Tap:
         self.notes: list[Any] = []
         self.count = 0
         self.lost: set[int] = set()
+        self.deaf = False  # while something happens that is not worth showing
         net.on("*", self._hear)
 
     @property
@@ -95,6 +102,8 @@ class Tap:
         return self._net()  # type: ignore[return-value]
 
     def _hear(self, event: Any) -> None:
+        if self.deaf:
+            return
         if event.name == "frame.sent":
             self.count += 1
             if len(self.frames) < KEPT:
@@ -106,6 +115,14 @@ class Tap:
                     break
         if event.name not in QUIET and len(self.notes) < 5000:
             self.notes.append(event)
+
+    @contextlib.contextmanager
+    def hush(self) -> Any:
+        self.deaf, before = True, self.deaf
+        try:
+            yield
+        finally:
+            self.deaf = before
 
     def clear(self) -> None:
         self.frames, self.notes, self.count, self.lost = [], [], 0, set()
@@ -158,15 +175,16 @@ def _label(raw: bytes) -> tuple[str, str]:
 
 def frames_json(tap: Tap) -> list[list]:
     """Up to SHOWN frames: the ones worth watching first, then the background chatter if there is room."""
-    busy = [i for i, f in enumerate(tap.frames) if f[3][:3] not in CHATTER]
-    calm = [i for i, f in enumerate(tap.frames) if f[3][:3] in CHATTER]
+    foes = {i for i, f in enumerate(tap.frames) if is_foe(tap.net, NET["lab"], f[1], f[3])} if NET["lab"] in FOES else set()
+    busy = [i for i, f in enumerate(tap.frames) if f[3][:3] not in CHATTER or i in foes]
+    calm = [i for i, f in enumerate(tap.frames) if f[3][:3] in CHATTER and i not in foes]
     chosen = sorted(busy[:SHOWN] + calm[:max(0, min(40, SHOWN - len(busy)))])
     out = []
     for i in chosen:
         time, device, interface, raw = tap.frames[i]
         kind, text = _label(raw)
         for end in _ends(tap.net, device, interface, raw):
-            out.append([round(time, 7), device, end, kind, text, 1 if i in tap.lost else 0])
+            out.append([round(time, 7), device, end, kind, text, 1 if i in tap.lost else 0, 1 if i in foes else 0])
     return out
 
 
@@ -234,7 +252,8 @@ def picture(net: Network, lab: str) -> dict[str, Any]:
             kind = "server"
         address = next((str(i.address) for i in device.stack.interfaces if i.address), "")
         x, y = spots[device.name]
-        nodes.append({"id": device.name, "kind": kind, "x": x, "y": y, "on": bool(device.powered), "ip": address})
+        nodes.append({"id": device.name, "kind": kind, "x": x, "y": y, "on": bool(device.powered), "ip": address,
+                      "foe": device.name in FOES.get(lab, ())})
     links = []
     for link in net.links:
         live = link.plugged and link.a.is_up and link.b.is_up
@@ -264,6 +283,10 @@ def _by(*words: str) -> bool:
     return bool(here) and here.device.name in words
 
 
+def _held(ghost: str) -> Callable[[str, str], bool]:
+    return lambda line, out: line.split()[:2] == ["haunt", ghost] and ghost in NET["shell"].held
+
+
 def _cut(line: str, out: str) -> bool:
     net = NET["net"]
     return not net.link("sw1", "core").plugged and _by("pc1") and " 0% packet loss" in out and "10.0.99.10" in out
@@ -291,6 +314,8 @@ CHALLENGES = [
      "power gw1 off, wait 60, use pc1, curl http://news.example.net/", _took_over),
     ("wireless", "Walk through walls", "Carry the laptop across the floor until it moves on to another access point.",
      "walk laptop 26 8, then walk laptop 44 12", _heard("wifi.roamed", device="laptop")),
+    *(("haunted", h.title, f"{h.task} Let it loose with haunt {h.name}, before and after.", h.hint, _held(h.name))
+      for h in HAUNTINGS.values()),
 ]
 
 
@@ -330,11 +355,13 @@ TOURS: dict[str, list[tuple[str, list[tuple[str, str]]]]] = {
                  ("Networks in range", [("laptop", "nmcli dev wifi")]),
                  ("A wrong password, then the right one", [("", "leave phone1"), ("", "join phone1 Guest wrong-password"),
                                                            ("", "join phone1 Guest welcome-in")])],
+    "haunted": [("Who haunts this office?", [("", "haunt")])]
+    + [(f"Let loose: {h.title.lower()}", [("", f"haunt {h.name}")]) for h in HAUNTINGS.values()],
 }
 
 
 def challenges() -> list[dict[str, str]]:
-    return [{"lab": lab, "title": title, "task": task, "hint": hint}
+    return [{"lab": lab, "title": title, "task": task, "hint": hint, "foe": lab == "haunted"}
             for lab, title, task, hint, _ in CHALLENGES if lab in LABS]
 
 
@@ -374,7 +401,8 @@ def _files() -> list[str]:
 
 
 def _enter(net: Network, lab: str) -> None:
-    NET.update(net=net, lab=lab, shell=Shell(net), tap=TAPS[net])
+    tap = TAPS[net]
+    NET.update(net=net, lab=lab, shell=Ghosts(net, tap.hush) if lab == "haunted" else Shell(net), tap=tap)
     NS["net"] = net
 
 
@@ -442,7 +470,9 @@ def complete(line: str) -> str:
     here = shell.current
     if here is None:
         words = sorted({row.split()[0] for row in HELP.splitlines()[1:] if row[:2] == "  " and row[2] != " "}) \
-            if not head else list(NET["net"].devices)
+            if not head else list(HAUNTINGS) if head == "haunt" else list(NET["net"].devices)
+        if not head and NET["lab"] == "haunted":
+            words = sorted([*words, "haunt"])
     elif isinstance(here, CiscoTerminal):
         try:
             words = [w for w, _ in cisco_words(here._every_command()[here.mode], line) if w[0].islower()]

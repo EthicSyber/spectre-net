@@ -297,13 +297,15 @@ tbody tr:hover td { background: rgba(34, 230, 255, 0.04); }
 .map { position: relative; flex: 1; min-height: 240px; }
 .map-says { display: flex; justify-content: space-between; gap: 12px; align-items: center; border-block: 1px solid var(--line); padding: 6px 10px 6px 16px; font-size: 0.88rem; color: var(--muted); min-height: 48px; }
 .map-box .log { flex: 0 0 168px; }
-.play-more { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 34px; margin-top: 34px; }
+.play-more { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 34px 44px; margin-top: 34px; }
+.play-more .wide { grid-column: 1 / -1; } .play-more .red { color: #ff6b78; } .pile-says { margin: 0 0 14px; color: var(--muted); }
+.log .foe span, .log .foe i { color: #ff9aa3; } .screen .dare { color: #ffd76b; white-space: pre-wrap; width: auto; }
 .play-more h2, .play-notes h2 { font-size: 1.4rem; color: #fff; margin: 0 0 12px; }
 .play-more h2 small { font: 500 0.95rem var(--sans); color: var(--muted); margin-left: 8px; }
 .challenges { list-style: none; margin: 0; padding: 0; } .challenges li { border-top: 1px solid var(--line); padding: 14px 0; display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 4px 12px; }
 .challenges canvas { width: 34px; height: 34px; grid-row: 1 / span 2; } .challenges b { font: 600 1.1rem var(--head); color: #fff; } .challenges p { margin: 0; color: var(--muted); font-size: 0.96rem; }
 .challenges .small { grid-row: 1 / span 2; grid-column: 3; align-self: start; } .challenges details { grid-column: 2; color: var(--muted); font-size: 0.92rem; } .challenges summary { cursor: pointer; color: var(--violet); padding: 4px 0; } .challenges li.solved b { color: #5ff5c8; }
-.tries { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; } .tries button { width: 100%; text-align: left; font: 0.97rem/1.35 var(--sans); min-height: 44px; padding: 10px 14px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line); color: var(--text); cursor: pointer; }
+.tries { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; } .tries button { text-align: left; font: 0.97rem/1.35 var(--sans); min-height: 44px; padding: 10px 14px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line); color: var(--text); cursor: pointer; }
 .tries button:hover:not(:disabled) { border-color: var(--cyan); color: #fff; } .tries button:disabled { opacity: 0.55; cursor: default; }
 .play-notes { margin-top: 44px; border-top: 1px solid var(--line); padding-top: 26px; } .play-notes .uses { margin-top: 0; }
 

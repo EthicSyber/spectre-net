@@ -40,7 +40,7 @@
   // ---- the frames of the last command ----
   function entry(f) {
     var li = document.createElement("li"), b = document.createElement("b"), s = document.createElement("span"), i = document.createElement("i");
-    b.textContent = f.kind; b.style.color = Wires.colour(f.kind);
+    b.textContent = f.kind; b.style.color = Wires.colour(f.kind, f.foe); if (f.foe) li.className = "foe";
     i.textContent = f.from + " \u2192 " + f.to + (f.lost ? " (lost) " : " ");
     s.appendChild(i); s.appendChild(document.createTextNode(f.text));
     li.appendChild(b); li.appendChild(s);
@@ -77,13 +77,14 @@
   }
   function fail(text) { tell("Not available", "failed"); bar.style.width = "0"; write(text, "err"); setBusy(true); }
 
-  function open(name, first) {
+  function open(name, first, dare) {
     lab = name; python = false; setBusy(true); tell("Switching " + name + " on...", "loading");
     return ask({ type: "open", lab: name }).then(function (m) {
       if (m.error) { fail(m.error); return; }
       out.textContent = ""; log.textContent = "";
       var about = info.labs.filter(function (l) { return l.name === name; })[0];
-      write(about.text + " It has been on for a minute.\nType help for the lab commands, or click a device. Tab completes, the up arrow repeats.\n", "note");
+      write(about.text + " It has been on for a minute.\nType help for the lab commands, or click a device. Tab completes, the up arrow repeats.\n" + (name === "haunted" ? "Red ghosts are up to no good. Type haunt to see who is here.\n" : ""), "note");
+      if (dare) write("Challenge: " + dare.title + "\n" + dare.task + "\n", "dare");
       done(m.answer); says.textContent = "Run a command to send some spectres.";
       labs(); tries(); bar.style.width = "0";
       if (!first || document.activeElement === document.body) input.focus({ preventScroll: true });
@@ -201,22 +202,26 @@
     write("Challenge solved: " + c.title, "win"); challenges();
   }
   function challenges() {
-    var box = $("challenges"), n = 0, d = Math.min(window.devicePixelRatio || 1, 2);
+    pile($("challenges"), $("score"), info.challenges.filter(function (c) { return !c.foe; }));
+    pile($("ghosts"), $("caught"), info.challenges.filter(function (c) { return c.foe; }));
+  }
+  function pile(box, score, list) {
+    var n = 0, d = Math.min(window.devicePixelRatio || 1, 2);
     box.textContent = "";
-    info.challenges.forEach(function (c) {
+    list.forEach(function (c) {
       var li = document.createElement("li"), ok = solved[c.title];
       if (ok) { n += 1; li.className = "solved"; }
       li.innerHTML = '<canvas aria-hidden="true"></canvas><b></b><button type="button" class="small"></button><p></p><details><summary>Hint</summary><span></span></details>';
-      li.querySelector("b").textContent = c.title + (ok ? " (solved)" : "");
+      li.querySelector("b").textContent = c.title + (ok ? (c.foe ? " (stopped)" : " (solved)") : "");
       li.querySelector("p").textContent = c.task;
       li.querySelector("details span").textContent = c.hint;
       var b = li.querySelector("button"); b.textContent = "Open " + c.lab;
-      b.addEventListener("click", function () { if (!busy) { document.querySelector(".play-grid").scrollIntoView({ block: "nearest" }); open(c.lab); } });
+      b.addEventListener("click", function () { if (!busy) { document.querySelector(".play-grid").scrollIntoView({ block: "nearest" }); open(c.lab, false, c); } });
       var cv = li.querySelector("canvas"); cv.width = cv.height = 34 * d;
-      var g = cv.getContext("2d"); g.scale(d, d); Wires.spectre(g, 17, 16, 9, ok ? "#5ff5c8" : "#6d769a", 0, 0, 1, false);
+      var g = cv.getContext("2d"); g.scale(d, d); Wires.spectre(g, 17, 16, 9, ok ? "#5ff5c8" : c.foe ? Wires.colour("", true) : "#6d769a", 0, 0, 1, false);
       box.appendChild(li);
     });
-    $("score").textContent = n + " of " + info.challenges.length + " solved";
+    score.textContent = n + " of " + list.length + (list[0] && list[0].foe ? " stopped" : " solved");
   }
 
   var asked = location.hash.slice(1);

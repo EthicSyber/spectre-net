@@ -4,12 +4,12 @@
 (function () {
   "use strict";
   var still = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  var CYAN = "#22e6ff", VIOLET = "#a78bfa", ICE = "#dff9ff";
+  var CYAN = "#22e6ff", VIOLET = "#a78bfa", ICE = "#dff9ff", RED = "#ff3d4f", LOST = "#8f9ac0";
   var COLOURS = {
     ARP: "#b48cff", DNS: "#ff9df5", ICMP: CYAN, ICMP6: CYAN, HTTP: "#ffffff", TCP: "#7cc4ff", UDP: "#7cc4ff",
     DHCP: "#5ff5c8", NDP: "#8f7bff", STP: "#5a6f96", CDP: "#5a6f96", LLDP: "#5a6f96", LACP: "#5a6f96",
-    OSPF: "#ffb86b", BGP: "#ffd76b", HSRP: "#e0a3ff", VRRP: "#e0a3ff", GRE: "#ff8fb1", SIP: "#5ff5c8",
-    RTP: "#9dffb0", CAPWAP: "#8ab4ff", RADIUS: "#ff8fb1", TFTP: "#5ff5c8"
+    OSPF: "#ffb86b", BGP: "#ffd76b", HSRP: "#e0a3ff", VRRP: "#e0a3ff", GRE: "#d3f58a", SIP: "#5ff5c8",
+    RTP: "#9dffb0", CAPWAP: "#8ab4ff", RADIUS: "#d3f58a", TFTP: "#5ff5c8"
   };
   function colour(kind) { return COLOURS[kind] || "#9fb8da"; }
   function rgba(hex, a) {
@@ -103,6 +103,10 @@
       c.lineWidth = 0.14; c.beginPath();
       [-0.4, 0.4].forEach(function (e) { path(c, [e - 0.17, -0.3, e + 0.17, 0.04]); path(c, [e + 0.17, -0.3, e - 0.17, 0.04]); });
       c.stroke();
+    } else if (col === RED) {  // up to no good
+      c.beginPath();
+      [-1, 1].forEach(function (s) { path(c, [s * 0.62 + look, -0.42, s * 0.14 + look, -0.1, s * 0.2 + look, 0.08, s * 0.54 + look, 0.04], true); });
+      c.fill();
     } else {
       c.beginPath(); c.ellipse(-0.36 + look, -0.13, 0.17, 0.23, 0, 0, 7); c.ellipse(0.36 + look, -0.13, 0.17, 0.23, 0, 0, 7); c.fill();
     }
@@ -204,7 +208,7 @@
       free[way] = start + 150;
       at[f[2]] = start + hop;
       end = Math.max(end, start + hop);
-      plan.push({ from: f[1], to: f[2], kind: f[3], text: f[4], lost: f[5], start: start });
+      plan.push({ from: f[1], to: f[2], kind: f[3], text: f[4], lost: f[5], foe: f[6], start: start });
     });
     var rate = Math.max(1, end / (this.o.longest || 15000)), now = performance.now();
     plan.forEach(function (p) { p.start = now + p.start / rate; p.span = Math.max(150, hop / rate); });
@@ -267,7 +271,7 @@
     // icons sit on a dark patch so that wires end at their edge
     this.nodes.forEach(function (n) {
       var p = self.at(n, t), pulse = self.pulses[n.id], k = pulse ? Math.max(0, 1 - (t - pulse.t) / 700) : 0;
-      var line = !n.on ? "#46516e" : n.tone === "violet" || /^(pc|laptop|phone|smartphone|printer|camera)$/.test(n.kind) && !n.tone ? "#b9a5ff" : "#6fe6fb";
+      var line = !n.on ? "#46516e" : n.foe ? RED : n.tone === "violet" || /^(pc|laptop|phone|smartphone|printer|camera)$/.test(n.kind) && !n.tone ? "#b9a5ff" : "#6fe6fb";
       if (!n.dot) {
         c.fillStyle = "#04050d"; c.beginPath(); c.arc(p[0], p[1], size * 0.56, 0, 7); c.fill();
       }
@@ -299,11 +303,11 @@
       if (t < f.start) { waiting.push(f); return; }
       var k = (t - f.start) / f.span;
       if (!f.told) { f.told = true; if (self.o.onframe) self.o.onframe(f); }
-      if (k >= 1) { if (!f.lost) self.pulses[f.to] = { t: t, col: colour(f.kind) }; return; }
+      if (k >= 1) { if (!f.lost) self.pulses[f.to] = { t: t, col: f.foe ? RED : colour(f.kind) }; return; }
       waiting.push(f);
       var dull = /^(STP|CDP|LLDP|LACP)$/.test(f.kind);
       f.link = f.link || self.links.filter(function (l) { return l.a === f.from && l.b === f.to || l.a === f.to && l.b === f.from; })[0];
-      self.fly(f, k, t, colour(f.kind), Math.max(8, size * (dull ? 0.17 : 0.27)), f.lost);
+      self.fly(f, k, t, f.foe ? RED : colour(f.kind), Math.max(8, size * (f.foe ? 0.32 : dull ? 0.17 : 0.27)), f.lost);
     });
     if (this.flights.length && !waiting.length && this.done) { var d = this.done; this.done = null; this.flights = []; d(); }
     else this.flights = waiting;
@@ -321,11 +325,11 @@
     var g = c.createLinearGradient(tx, ty, x, y);
     g.addColorStop(0, rgba(col, 0)); g.addColorStop(1, rgba(col, 0.9 * alpha));
     c.strokeStyle = g; c.lineWidth = 3; c.beginPath(); path(c, [tx, ty, x, y]); c.stroke();
-    spectre(c, x, lost ? y - Math.max(0, k - 0.5) * r * 4 : y, r, lost ? "#ff6e96" : col, t, Math.abs(b[0] - a[0]) < 8 ? 0 : b[0] > a[0] ? 1 : -1, alpha, lost);
+    spectre(c, x, lost ? y - Math.max(0, k - 0.5) * r * 4 : y, r, lost && col !== RED ? LOST : col, t, Math.abs(b[0] - a[0]) < 8 ? 0 : b[0] > a[0] ? 1 : -1, alpha, lost);
   };
   var FONT = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
 
-  Wires.colour = colour;
+  Wires.colour = function (kind, foe) { return foe ? RED : colour(kind); };
   Wires.icon = icon;
   Wires.spectre = spectre;
   Wires.still = still;

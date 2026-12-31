@@ -9,9 +9,10 @@ const ready = (async () => {
   send({ type: "status", text: "Loading Python...", part: 0.12 });
   py = await loadPyodide({ indexURL: new URL("./runtime/", import.meta.url).href });
   send({ type: "status", text: "Switching the lab on...", part: 0.75 });
-  const [pack, play] = await Promise.all([
+  const [pack, play, ghosts] = await Promise.all([
     fetch(new URL("./spectrenet.json", import.meta.url)).then((r) => r.json()),
     fetch(new URL("./play.py", import.meta.url)).then((r) => r.text()),
+    fetch(new URL("./ghosts.py", import.meta.url)).then((r) => r.text()),
   ]);
   const root = "/lib/spectre-lab";
   for (const [name, text] of Object.entries(pack)) {
@@ -19,6 +20,7 @@ const ready = (async () => {
     py.FS.writeFile(`${root}/${name}`, text);
   }
   py.FS.writeFile(`${root}/spectre_play.py`, play);
+  py.FS.writeFile(`${root}/ghosts.py`, ghosts);
   py.runPython(`import sys; sys.path.insert(0, "${root}")`);
   P = py.pyimport("spectre_play");
   P.home("/home/lab");

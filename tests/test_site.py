@@ -14,6 +14,14 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _at(switch: str) -> list:
+    return [(switch, "enable"), (switch, "configure terminal")]
+
+
+SNOOP = [*_at("sw1"), ("sw1", "ip dhcp snooping"), ("sw1", "ip dhcp snooping vlan 10"), ("sw1", "interface g0/8"),
+         ("sw1", "ip dhcp snooping trust")]
 SOLUTIONS = {
     "First contact": [("pc1", "ping www.office.lab")],
     "Cut the wire": [("", "unplug sw1 core"), ("", "wait 60"), ("pc1", "ping www.office.lab")],
@@ -21,6 +29,18 @@ SOLUTIONS = {
     "A door in the wall": [("", "forward home 8080 pc1 80"), ("web", "curl http://203.0.113.100:8080/")],
     "An uninvited guest": [("", "disconnect pc1 sw1"), ("", "connect laptop sw1:g0/3"), ("", "wait 5")],
     "Lose a whole router": [("", "power gw1 off"), ("", "wait 60"), ("pc1", "curl http://news.example.net/")],
+    "The false gateway": [*SNOOP, ("sw1", "end"), ("pc1", "dhclient"), ("pc2", "ipconfig /renew"), *_at("sw1"),
+                          ("sw1", "ip arp inspection vlan 10"), ("sw1", "interface g0/8"), ("sw1", "ip arp inspection trust")],
+    "The generous stranger": SNOOP,
+    "The hungry ghost": [*_at("sw1"), ("sw1", "interface g0/3"), ("sw1", "switchport mode access"),
+                         ("sw1", "switchport port-security")],
+    "The false king": [*_at("sw1"), ("sw1", "interface g0/3"), ("sw1", "spanning-tree bpduguard enable")],
+    "Knocking on every door": [*_at("r1"), ("r1", "ip access-list extended OUTSIDE"), ("r1", "permit tcp any any established"),
+                               ("r1", "permit tcp any host 192.0.2.5 eq 80"), ("r1", "interface g0/2"),
+                               ("r1", "ip access-group OUTSIDE in")],
+    "The borrowed face": [*_at("r1"), ("r1", "ip access-list extended OUTSIDE"), ("r1", "deny ip 10.0.0.0 0.255.255.255 any"),
+                          ("r1", "permit ip any any"), ("r1", "interface g0/2"), ("r1", "ip access-group OUTSIDE in")],
+    "The sleeper": [*_at("sw2"), ("sw2", "interface g0/1"), ("sw2", "shutdown")],
     "Walk through walls": [("", "walk laptop 26 8"), ("", "walk laptop 44 12")],
 }
 WRONG = ("Invalid input", "Incomplete command", "not found", "needs different words", "Something went wrong", "Lab commands:",
@@ -80,7 +100,15 @@ def _main(what: str, folder: str) -> None:
         for i, challenge in enumerate(play.challenges()):
             opened = json.loads(play.open_lab(challenge["lab"]))
             assert opened["frames"] == [] and opened["solved"] == []
+            ghost = challenge["foe"] and next(h.name for h in play.HAUNTINGS.values() if h.title == challenge["title"])
+            if ghost:
+                answer = _play(play, [("", f"haunt {ghost}")])  # it gets through as long as nobody does anything
+                assert "The ghost got through" in answer["out"] and answer["solved"] == [], answer["out"]
+                assert any(f[6] for f in answer["frames"]) and len(play.TAPS[play.NET["net"]].frames) == 0
             answer = _play(play, SOLUTIONS[challenge["title"]])
+            if ghost:
+                answer = _play(play, [("", f"haunt {ghost}")])
+                assert "everybody can still work" in answer["out"], answer["out"]
             assert i in answer["solved"], challenge["title"]
     elif what == "tours":
         for lab, tours in json.loads(play.info())["tours"].items():

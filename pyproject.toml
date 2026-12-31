@@ -36,6 +36,7 @@ dev = ["pytest>=7"]
 
 [project.urls]
 Homepage = "https://github.com/EthicSyber/spectre-net"
+Documentation = "https://ethicsyber.github.io/spectre-net/"
 Issues = "https://github.com/EthicSyber/spectre-net/issues"
 
 [project.scripts]

@@ -7,6 +7,8 @@
 
 # spectre-net
 
+**[Website](https://ethicsyber.github.io/spectre-net/)** | **[Try it in your browser](https://ethicsyber.github.io/spectre-net/play.html)** | **[API](https://ethicsyber.github.io/spectre-net/api.html)**
+
 spectre-net is a lightweight network simulator for Python. Build networks from simulated PCs, switches, routers and
 other devices that exchange real packets, without touching your actual network. Use it in games, teaching tools,
 network planning, or any project that needs a network that behaves like a real one.

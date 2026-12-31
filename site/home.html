@@ -1,0 +1,99 @@
+<main id="main">
+
+<section class="hero">
+  <div class="hero-wires" aria-hidden="true"><canvas></canvas></div>
+  <div class="floor" aria-hidden="true"></div>
+  <div class="hero-text">
+    <img class="hero-logo" src="assets/img/logo.webp" alt="spectre-net" width="885" height="385">
+    <h1>See what moves through the wire</h1>
+    <p class="lede">A network simulator in pure Python. Its switches, routers, firewalls and PCs trade real packets, and never touch your actual network.</p>
+    <p class="cta">
+      <a class="btn btn-primary" href="play.html">Open the lab terminal</a>
+      <a class="btn" href="quickstart.html">Get started</a>
+      <a class="btn" href="api.html">API reference</a>
+    </p>
+    <div class="install" role="group" aria-label="Install command">
+      <span class="prompt" aria-hidden="true">$</span><code>pip install spectre-net</code>
+      <button class="copy" type="button" data-copy="pip install spectre-net" aria-label="Copy install command">Copy</button>
+    </div>
+    <p class="facts">Version {{version}}, no dependencies, Python 3.10 or newer, MIT licence</p>
+  </div>
+</section>
+
+<section class="band lit">
+  <header>
+    <h2>Every spectre here is a real frame</h2>
+    <p>This is traffic the simulator produced when this page was built, in its sample office. Pick what happens, and read along as each frame crosses its cable. The switches' own background chatter is left out.</p>
+  </header>
+  <div class="picks" id="scenes" role="group" aria-label="What happens"></div>
+  <div class="watch">
+    <div class="stage"><canvas id="scene" role="img" aria-label="Map of the sample office: three PCs, three switches, a router and a server"></canvas></div>
+    <div class="told">
+      <p class="told-line" id="scene-line"></p>
+      <ol class="log" id="scene-log" tabindex="0" aria-label="Frames"></ol>
+    </div>
+  </div>
+</section>
+
+<section class="band">
+  <div class="build">
+    <div>
+{{example}}
+    </div>
+    <div>
+      <h2>Build it in Python, then sit down at it</h2>
+      <p>A network is a few lines of code. Every device can be used from Python or from its own command line: Cisco-style on switches and routers, Linux or Windows on PCs.</p>
+      <ul>
+        <li><b>Simulated time.</b> A minute passes in an instant, and the same seed always gives the same run.</li>
+        <li><b>Real bytes.</b> Every frame is built and read byte by byte, so Wireshark opens your recordings.</li>
+        <li><b>Events for everything.</b> The engine never prints. Your code listens, and decides what to show.</li>
+        <li><b>Faults on demand.</b> Pull cables, lose packets, switch routers off, and watch it recover.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band lit">
+  <header>
+    <h2>{{device_count}} kinds of hardware</h2>
+    <p>Each one behaves by the published standards, quirks included.</p>
+  </header>
+  <ul class="rack">{{devices}}</ul>
+</section>
+
+<section class="band">
+  <header>
+    <h2>Haunt one of these first</h2>
+    <p>Ready-made networks, each with something to break. They open in the browser, or with <code>spectre-net NAME</code> on your computer.</p>
+  </header>
+  <ul class="labs">{{labs}}</ul>
+</section>
+
+<section class="band lit">
+  <header><h2>What people need a fake network for</h2></header>
+  <div class="uses">
+    <div><h3>Games</h3><p>Give players a network that answers like a real one. Events drive the animation, and saves are one JSON file.</p><a href="games.html">In a game</a></div>
+    <div><h3>Teaching</h3><p>Show ARP, spanning tree or a Wi-Fi login happening, then let the class cut a cable and explain what follows.</p><a href="labs.html">Labs to try</a></div>
+    <div><h3>Planning</h3><p>Try the configuration before the change window: failover, access lists, address translation, voice priority.</p><a href="python.html">Use it from Python</a></div>
+  </div>
+</section>
+
+<section class="band">
+  <header><h2>Documentation</h2></header>
+  <div class="shelf">
+    <a class="card" href="quickstart.html"><h3>Quick start</h3><p>Install it, use the sample office, then build your own network.</p></a>
+    <a class="card" href="api.html"><h3>Library API</h3><p>Every class and method, generated from the code.</p></a>
+    <a class="card" href="events.html"><h3>Events</h3><p>Everything the engine reports, with the fields each event carries.</p></a>
+    <a class="card" href="commands.html"><h3>Commands</h3><p>What you can type at the lab prompt, on PCs and on network gear.</p></a>
+    <a class="card" href="errors.html"><h3>Errors</h3><p>One tree under <code>SpectreError</code>, with a code and a hint on each.</p></a>
+    <a class="card" href="limits.html"><h3>What is not modelled</h3><p>The gaps, listed plainly.</p></a>
+  </div>
+</section>
+
+<section class="band lit final">
+  <h2>The office is already switched on</h2>
+  <p>Three PCs, three switches, a router and a server are waiting in your browser. Nothing to install.</p>
+  <p class="cta"><a class="btn btn-primary" href="play.html">Open the lab terminal</a><a class="btn" href="https://github.com/EthicSyber/spectre-net">Read the code</a></p>
+</section>
+
+</main>

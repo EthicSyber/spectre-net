@@ -1,0 +1,46 @@
+<main id="main" class="play">
+
+<section class="play-head">
+  <h1>Lab terminal</h1>
+  <p>The real spectre-net {{version}}, running in this tab. Type a command, and watch its packets cross the wires. Click a device to sit down at it.</p>
+</section>
+
+<div class="picks" id="labs" role="group" aria-label="Choose a lab"></div>
+
+<section class="play-grid">
+  <div class="term" id="term" aria-label="Terminal">
+    <div class="term-bar">
+      <span class="term-status" data-state="loading" role="status"><span>Starting...</span></span>
+      <button type="button" class="small" id="python" aria-pressed="false" title="Write Python against this lab instead">Python</button>
+      <button type="button" class="small" id="clear">Clear</button>
+      <button type="button" class="small" id="restart">Restart</button>
+    </div>
+    <div class="progress" aria-hidden="true"><i></i></div>
+    <div class="screen" id="screen">
+      <div id="out" aria-live="polite"></div>
+      <div class="row"><label for="line" id="prompt">lab&gt; </label><textarea id="line" rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off"></textarea></div>
+    </div>
+  </div>
+  <div class="map-box">
+    <div class="map"><canvas id="map" role="img" aria-label="Map of the lab"></canvas></div>
+    <div class="map-says"><span id="says">Run a command to send some spectres.</span><button type="button" class="small" id="replay" hidden>Replay</button></div>
+    <ol class="log" id="log" tabindex="0" aria-label="Frames sent by the last command"></ol>
+  </div>
+</section>
+
+<section class="play-more">
+  <div><h2>Challenges <small id="score"></small></h2><ol class="challenges" id="challenges"></ol></div>
+  <div><h2>Try these in <span id="labname">the office</span></h2><ul class="tries" id="tries"></ul></div>
+</section>
+
+<section class="play-notes">
+  <h2>What runs here</h2>
+  <div class="uses">
+    <div><h3>The whole package</h3><p>Every device, protocol and command, the same code as <code>pip install spectre-net</code>. The <b>Python</b> button gives you the library, with the open lab as <code>net</code>. Assign your own network to <code>net</code> and it appears on the map.</p></div>
+    <div><h3>In this tab only</h3><p>Nothing you type leaves your browser, and simulated packets never reach a real network. The first visit downloads about 13 MB, mostly Python, which the browser keeps.</p></div>
+    <div><h3>Keep what you make</h3><p><code>capture lab.pcap</code> and <code>save lab.json</code> offer their files as downloads. A saved lab opens on your computer with <code>spectre-net lab.json</code>.</p></div>
+  </div>
+  <p class="facts">Python in the browser is the open-source Pyodide project (MPL 2.0), served from this site: <a href="assets/play/runtime/NOTICE.txt">notice</a>.</p>
+</section>
+
+</main>

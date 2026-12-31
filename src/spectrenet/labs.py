@@ -409,4 +409,179 @@ def phones(seed: int = 0) -> Network:
     return net
 
 
-LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones}
+def branches(seed: int = 0) -> Network:
+    """A head office with two gateways and two internet providers, and a branch joined to it by tunnels.
+
+    HSRP and VRRP share the gateway addresses, OSPF runs inside and over the
+    tunnels, BGP talks to the providers, and one DHCP server serves both sites.
+    IPv6 runs next to IPv4 on the office networks.
+    """
+    net = Network(seed)
+    gw1, gw2 = net.add(Router("gw1", 3)), net.add(Router("gw2", 3))
+    isp1, isp2 = net.add(Router("isp1", 3)), net.add(Router("isp2", 3))
+    br1 = net.add(Router("br1", 2))
+    lan, dmz = net.add(Switch("lan", 6)), net.add(Switch("dmz", 4))
+    server = net.add(PC("server", "10.10.0.10/24", "10.10.0.1", dns="10.10.0.10", ip6="2001:db8:10::10/64"))
+    pc1 = net.add(PC("pc1", dns="10.10.0.10"))
+    pc2 = net.add(PC("pc2", dns="10.10.0.10"))
+    www = net.add(PC("www", "203.0.113.10/24", "203.0.113.1", ipv6=False))
+    visitor = net.add(PC("visitor", "100.64.0.10/24", "100.64.0.1", ipv6=False))
+
+    server.serve_dns({"www.example.com": "203.0.113.10", "server.example.com": "10.10.0.10",
+                      "news.example.net": "100.64.0.10"}).add("server.example.com", "2001:db8:10::10", "AAAA")
+    server.serve_dhcp("10.10.0.0/24", router="10.10.0.1", dns="10.10.0.10",
+                      exclude=[("10.10.0.1", "10.10.0.99")])
+    server.serve_dhcp("10.20.0.0/24", router="10.20.0.1", dns="10.10.0.10", name="branch")
+    server.serve_http({"/": "Head office intranet"})
+    www.serve_http({"/": "Welcome to Example Ltd"})
+    visitor.serve_http({"/": "News of the day"})
+    pc1.set_ip("eth0", "dhcp")
+    pc2.set_ip("eth0", "dhcp")
+
+    for switch in (lan, dmz):
+        switch.configure(f"""
+            spanning-tree mode rapid-pvst
+            interface range g0/3 - {len(switch.ports) - 1}
+             spanning-tree portfast""")
+    for n, gateway, priority, provider, outside, far in (
+            (1, gw1, 110, 64601, "198.51.100.2", "198.51.100.1"),
+            (2, gw2, 100, 64602, "198.51.100.10", "198.51.100.9")):
+        gateway.configure(f"""
+            ipv6 unicast-routing
+            interface Loopback0
+             ip address 10.255.0.{n} 255.255.255.255
+            interface g0/0
+             description Office network
+             ip address 10.10.0.{n + 1} 255.255.255.0
+             ipv6 address 2001:db8:10::{n}/64
+             ip nat inside
+             standby 1 ip 10.10.0.1
+             standby 1 priority {priority}
+             standby 1 preempt
+             standby 1 track g0/1 20
+             no shutdown
+            interface g0/1
+             description To the provider
+             ip address {outside} 255.255.255.252
+             ip nat outside
+             no shutdown
+            interface g0/2
+             description Public servers
+             ip address 203.0.113.{n + 1} 255.255.255.0
+             vrrp 1 ip 203.0.113.1
+             vrrp 1 priority {priority}
+             no shutdown
+            interface Tunnel0
+             description To the branch
+             ip address 10.254.{n}.1 255.255.255.252
+             ipv6 address 2001:db8:fe:{n}::1/64
+             keepalive 5 3
+             tunnel source g0/1
+             tunnel destination 198.51.100.6
+            track 1 interface g0/1 line-protocol
+            interface g0/2
+             vrrp 1 track 1 decrement 20
+            router ospf 1
+             router-id 10.255.0.{n}
+             passive-interface g0/2
+             network 10.0.0.0 0.255.255.255 area 0
+             network 203.0.113.0 0.0.0.255 area 0
+            router bgp 65010
+             network 203.0.113.0 mask 255.255.255.0
+             neighbor 10.255.0.{3 - n} remote-as 65010
+             neighbor 10.255.0.{3 - n} update-source Loopback0
+             neighbor 10.255.0.{3 - n} next-hop-self
+             neighbor {far} remote-as {provider}
+             neighbor {far} prefix-list OURS out
+            ip prefix-list OURS permit 203.0.113.0/24
+            access-list 1 permit 10.10.0.0 0.0.0.255
+            ip nat inside source list 1 interface g0/1 overload
+            ipv6 route 2001:db8:20::/64 Tunnel0 2001:db8:fe:{n}::2""")
+    gw1.configure("""
+        route-map FIRST permit 10
+         set local-preference 200
+        router bgp 65010
+         neighbor 198.51.100.1 route-map FIRST in""")
+    gw2.configure("""
+        route-map LONGER permit 10
+         set as-path prepend 65010 65010
+        router bgp 65010
+         neighbor 198.51.100.9 route-map LONGER out""")
+    isp1.configure("""
+        interface g0/0
+         ip address 198.51.100.1 255.255.255.252
+         no shutdown
+        interface g0/1
+         ip address 198.51.100.5 255.255.255.252
+         no shutdown
+        interface g0/2
+         ip address 192.0.2.1 255.255.255.252
+         no shutdown
+        router bgp 64601
+         redistribute connected
+         neighbor 198.51.100.2 remote-as 65010
+         neighbor 198.51.100.2 default-originate
+         neighbor 192.0.2.2 remote-as 64602""")
+    isp2.configure("""
+        interface g0/0
+         ip address 198.51.100.9 255.255.255.252
+         no shutdown
+        interface g0/1
+         ip address 100.64.0.1 255.255.255.0
+         no shutdown
+        interface g0/2
+         ip address 192.0.2.2 255.255.255.252
+         no shutdown
+        router bgp 64602
+         redistribute connected
+         neighbor 198.51.100.10 remote-as 65010
+         neighbor 198.51.100.10 default-originate
+         neighbor 192.0.2.1 remote-as 64601""")
+    br1.configure("""
+        ipv6 unicast-routing
+        interface g0/0
+         ip address 198.51.100.6 255.255.255.252
+         ip nat outside
+         no shutdown
+        interface g0/1
+         ip address 10.20.0.1 255.255.255.0
+         ipv6 address 2001:db8:20::1/64
+         ip helper-address 10.10.0.10
+         ip nat inside
+         no shutdown
+        interface Tunnel1
+         ip address 10.254.1.2 255.255.255.252
+         ipv6 address 2001:db8:fe:1::2/64
+         keepalive 5 3
+         tunnel source g0/0
+         tunnel destination 198.51.100.2
+        interface Tunnel2
+         ip address 10.254.2.2 255.255.255.252
+         ipv6 address 2001:db8:fe:2::2/64
+         keepalive 5 3
+         tunnel source g0/0
+         tunnel destination 198.51.100.10
+         ip ospf cost 2000
+        router ospf 1
+         passive-interface g0/1
+         network 10.0.0.0 0.255.255.255 area 0
+        ip route 0.0.0.0 0.0.0.0 198.51.100.5
+        access-list 1 permit 10.20.0.0 0.0.0.255
+        ip nat inside source list 1 interface g0/0 overload
+        ipv6 route 2001:db8:10::/64 Tunnel1 2001:db8:fe:1::1
+        ipv6 route 2001:db8:10::/64 Tunnel2 2001:db8:fe:2::1 5""")
+
+    for port, name in enumerate(("gw1:g0/0", "gw2:g0/0", "server", "pc1"), 1):
+        net.connect(f"lan:g0/{port}", name)
+    for port, name in enumerate(("gw1:g0/2", "gw2:g0/2", "www"), 1):
+        net.connect(f"dmz:g0/{port}", name)
+    net.connect("gw1:g0/1", "isp1:g0/0", latency=0.002)
+    net.connect("gw2:g0/1", "isp2:g0/0", latency=0.002)
+    net.connect("br1:g0/0", "isp1:g0/1", latency=0.005)
+    net.connect("isp1:g0/2", "isp2:g0/2", latency=0.010)
+    net.connect("isp2:g0/1", "visitor")
+    net.connect("br1:g0/1", "pc2")
+    return net
+
+
+LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones, "branches": branches}

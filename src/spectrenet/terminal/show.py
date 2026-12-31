@@ -8,9 +8,11 @@ from ..addresses import Mac
 from ..errors import TerminalError
 from ..packets.discovery import CAPABILITIES
 from ..flows import PROTOCOLS, Endpoint
-from ..interfaces import Interface, Loopback, Port, PortChannel, SubInterface, Svi
+from ..interfaces import Interface, Loopback, Null, Port, PortChannel, SubInterface, Svi
+from ..tunnels import Tunnel
 from .base import table
 from .running_config import vlan_ranges
+from .show_routing import tunnel_lines
 
 if TYPE_CHECKING:
     from ..devices import CiscoDevice
@@ -49,13 +51,13 @@ def _status(iface: Interface) -> tuple[str, str]:
         return "administratively down", "down"
     if isinstance(iface, Port) and iface.err_disabled:
         return "down", "down (err-disabled)"
-    if isinstance(iface, Svi) or isinstance(iface, Loopback):
+    if isinstance(iface, (Svi, Loopback, Tunnel)):
         return "up", "up" if iface.is_up else "down"
     return ("up", "up") if iface.is_up else ("down", "down")
 
 
 def _ordered(d: "CiscoDevice") -> list[Interface]:
-    return sorted(d.interfaces.values(), key=lambda i: not isinstance(i, Svi))
+    return sorted((i for i in d.interfaces.values() if not isinstance(i, Null)), key=lambda i: not isinstance(i, Svi))
 
 
 def _some(d: "CiscoDevice", name: str | None) -> list[Interface]:
@@ -79,6 +81,13 @@ def ip_interface(d: "CiscoDevice", name: str | None = None) -> str:
         if i.address:
             out += [f"  Internet address is {i.address}", "  Broadcast address is 255.255.255.255",
                     f"  MTU is {i.mtu} bytes"]
+            if len(i.helpers) > 1:
+                out += [
+                    "  Helper addresses are " + str(i.helpers[0]),
+                    *(f"                       {h}" for h in i.helpers[1:]),
+                ]
+            else:
+                out.append(f"  Helper address is {i.helpers[0] if i.helpers else 'not set'}")
             if d.kind != "switch":
                 out += [f"  Outgoing access list is {i.access_out or 'not set'}",
                         f"  Inbound  access list is {i.access_in or 'not set'}"]
@@ -88,6 +97,8 @@ def ip_interface(d: "CiscoDevice", name: str | None = None) -> str:
 
 
 def _hardware(i: Interface) -> str:
+    if isinstance(i, (Loopback, Null, Tunnel)):
+        return "Unknown" if isinstance(i, Null) else type(i).__name__
     return "EtherSVI" if isinstance(i, Svi) else "EtherChannel" if isinstance(i, PortChannel) else "Gigabit Ethernet"
 
 
@@ -100,14 +111,15 @@ def interfaces(d: "CiscoDevice", name: str | None = None) -> str:
                 " (notconnect)" if i.admin_up and i.switched else " (disabled)" if i.switched else ""
             protocol = "down (monitoring)" if i.monitoring and i.is_up else protocol
         out.append(f"{i.name} is {status}, line protocol is {protocol}")
-        if not isinstance(i, Loopback):
-            out.append(f"  Hardware is {_hardware(i)}, "
-                       f"address is {i.mac.cisco} (bia {i.mac.cisco})")
+        out.append(f"  Hardware is {_hardware(i)}"
+                   + (f", address is {i.mac.cisco} (bia {i.mac.cisco})" if i.has_neighbours else ""))
         if i.description:
             out.append(f"  Description: {i.description}")
         if i.address:
             out.append(f"  Internet address is {i.address}")
         out.append(f"  MTU {i.mtu} bytes, BW {i.bandwidth // 1000} Kbit/sec")
+        if isinstance(i, Tunnel):
+            out += tunnel_lines(i)
         if isinstance(i, PortChannel) and i.bundled:
             out.append("  Members in this channel: " + " ".join(m.port.short for m in i.bundled))
         if isinstance(i, SubInterface) and i.vlan:
@@ -124,12 +136,28 @@ def interfaces(d: "CiscoDevice", name: str | None = None) -> str:
 def interfaces_status(d: "CiscoDevice") -> str:
     rows = [("Port", "Name", "Status", "Vlan", "Duplex", "Speed", "Type")]
     for p in [*d.ports, *d.bridge.channels.all]:
-        state = ("monitoring" if p.monitoring and p.is_up else "err-disabled" if p.err_disabled else "disabled" if not p.admin_up
-                 else "connected" if p.is_up else "notconnect")
+        state = (
+            "monitoring"
+            if p.monitoring and p.is_up
+            else (
+                "err-disabled"
+                if p.err_disabled
+                else "disabled" if not p.admin_up else "connected" if p.is_up else "notconnect"
+            )
+        )
         vlan = "routed" if not p.switched else "trunk" if p.mode == "trunk" else p.access_vlan
         speed = str(p.speed // 1_000_000)
-        rows.append((p.short, p.description[:18], state, vlan, "a-half" if p.is_up and p.half_duplex else "a-full" if p.is_up else "auto",
-                     f"a-{speed}" if p.is_up else "auto", "10/100/1000BaseTX" if p.physical else ""))
+        rows.append(
+            (
+                p.short,
+                p.description[:18],
+                state,
+                vlan,
+                "a-half" if p.is_up and p.half_duplex else "a-full" if p.is_up else "auto",
+                f"a-{speed}" if p.is_up else "auto",
+                "10/100/1000BaseTX" if p.physical else "",
+            )
+        )
     return table(rows, (10, 19, 13, 11, 7, 7, 18))
 
 
@@ -177,60 +205,13 @@ def mac_table(d: "CiscoDevice") -> str:
 
 def arp(d: "CiscoDevice") -> str:
     rows = [("Protocol", "Address", "Age (min)", "Hardware Addr", "Type", "Interface")]
-    entries = [(i.ip, "-", i.mac, i.name) for i in d.stack.interfaces if i.is_up and not isinstance(i, Loopback)]
+    entries = [(i.ip, "-", i.mac, i.name) for i in d.stack.interfaces if i.is_up and i.has_neighbours]
+    entries += [(ip, "-", mac, i.name) for i in d.stack.interfaces for mac, ip in i.virtual.items()]
     entries += [(ip, int((d.clock.now - e.updated) // 60), e.mac, i.name)
                 for (i, ip), e in d.stack.arp_table.items() if d.clock.now - e.updated <= d.arp_timeout]
     rows += [("Internet", ip, f"{age:>9}", mac.cisco, "ARPA", name)
              for ip, age, mac, name in sorted(entries, key=lambda e: e[0])]
     return table(rows, (10, 16, 12, 16, 7, 20))
-
-
-def ip_route(d: "CiscoDevice") -> str:
-    if not d.stack.forwarding:
-        rows = [f"Default gateway is {d.gateway or 'not set'}", "",
-                "Host               Gateway           Last Use    Total Uses  Interface",
-                "ICMP redirect cache is empty"]
-        return "\n".join(rows)
-    routes = d.stack.routes()
-    default = next((r for r in routes if r.network.prefixlen == 0), None)
-    out = ["Codes: L - local, C - connected, S - static, R - RIP, M - mobile, B - BGP",
-           "       D - EIGRP, EX - EIGRP external, O - OSPF, IA - OSPF inter area",
-           "       * - candidate default", ""]
-    if default:
-        via = default.next_hop or "0.0.0.0"
-        out += [f"Gateway of last resort is {via} to network 0.0.0.0", ""]
-    else:
-        out += ["Gateway of last resort is not set", ""]
-    lines: dict = {}
-    for r in routes:
-        if r.source == "C":
-            text = [f"C        {r.network} is directly connected, {r.interface.name}"]
-            if r.network.prefixlen < 32:
-                text.append(f"L        {r.interface.ip}/32 is directly connected, {r.interface.name}")
-        else:
-            star = "*" if r.network.prefixlen == 0 else " "
-            how = f"[{r.distance}/0] via {r.next_hop}" if r.next_hop else "is directly connected"
-            how += f", {r.interface.name}" if r.interface else ""
-            text = [f"S{star}    {'   ' if not star.strip() else ''}{r.network} {how}"]
-        lines.setdefault(_major(r.network), []).append((r.network.prefixlen, text))
-    for major, group in lines.items():
-        entries = [t for _, text in group for t in text]
-        if major is None:
-            out += entries
-            continue
-        masks = {p for p, _ in group} | ({32} if len(entries) > len(group) else set())
-        kind = f"is variably subnetted, {len(entries)} subnets, {len(masks)} masks" if len(masks) > 1 \
-            else f"is subnetted, {len(entries)} subnets"
-        width = major.prefixlen if len(masks) > 1 else masks.copy().pop()
-        out += [f"      {major.network_address}/{width} {kind}", *entries]
-    return "\n".join(out)
-
-
-def _major(network):  # noqa: ANN001, ANN202 - IPv4Network
-    """The classful network a route is listed under, or None when it is not a subnet of one."""
-    first = int(network.network_address) >> 24
-    size = 8 if first < 128 else 16 if first < 192 else 24
-    return network.supernet(new_prefix=size) if network.prefixlen >= size and network.prefixlen else None
 
 
 def hosts(d: "CiscoDevice") -> str:
@@ -239,6 +220,7 @@ def hosts(d: "CiscoDevice") -> str:
     out = [f"Default domain is {r.domain or 'not set'}", f"Name servers are {servers}", "",
            "Host                      Flags      Age Type   Address(es)"]
     out += [f"{name:<26}(perm, OK)  0   IP    {ip}" for name, ip in r.hosts.items()]
+    out += [f"{name:<26}(perm, OK)  0   IPv6  {str(ip).upper()}" for name, ip in r.hosts6.items()]
     return "\n".join(out)
 
 

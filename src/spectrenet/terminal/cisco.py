@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import re
+import warnings
 from datetime import timedelta
 from ipaddress import IPv4Address, IPv4Network
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..access_lists import AccessList, Rule, is_number
 from ..addresses import to_ip
-from ..errors import (AmbiguousCommandError, SpectreError, DnsError, IncompleteCommandError,
+from ..errors import (AmbiguousCommandError, ConfigurationError, SpectreError, DnsError, IncompleteCommandError,
                       InterfaceError, InvalidInputError, NetworkError, TerminalError, UnknownInterfaceError)
 from ..channels import BALANCE
 from ..interfaces import Interface, Port, SubInterface, full_name, short_name
@@ -18,7 +19,7 @@ from ..port_security import VIOLATIONS, PortSecurity
 from ..services.dhcp import DhcpPool
 from ..snooping import ArpList
 from ..tools import Ping, Traceroute
-from . import messages, ports, show, voice
+from . import ipv6, messages, ports, routing, show, show_routing, voice
 from .base import Terminal
 from .parser import Command, complete, match
 from .rules import expected, parse_rule
@@ -71,6 +72,8 @@ class CiscoTerminal(Terminal):
         self.access_list: AccessList | None = None
         self.arp_list: ArpList | None = None
         self.voice: Any = None  # the line or phone being configured
+        self.step: Any = None  # the part of a route map being configured
+        self.debugging: set[str] = set()
         self._line = ""
         self._log: list[str] = []
         self._offs: list[Callable[[], None]] = []
@@ -91,7 +94,8 @@ class CiscoTerminal(Terminal):
                   "dhcp": "(dhcp-config)#", "stdacl": "(config-std-nacl)#", "extacl": "(config-ext-nacl)#",
                   "arpacl": "(config-arp-nacl)#", "voip": "(conf-voi-serv)#", "voipsip": "(conf-serv-sip)#",
                   "vglobal": "(config-register-global)#", "vdn": "(config-register-dn)#",
-                  "vpool": "(config-register-pool)#"}[self.mode]
+                  "vpool": "(config-register-pool)#", "ospf": "(config-router)#",
+                  "bgp": "(config-router)#", "routemap": "(config-route-map)#", "track": "(config-track)#"}[self.mode]
         return self.device.hostname + suffix
 
     def _logged(self, event: "Event") -> None:
@@ -100,7 +104,7 @@ class CiscoTerminal(Terminal):
         name = getattr(event, "interface", "")
         if event.name in ("link.up", "link.down"):
             state = event.name[5:]
-            if name.startswith(("Vlan", "Loopback", "Port-channel")) or "." in name:
+            if name.startswith(("Vlan", "Loopback", "Port-channel", "Tunnel", "Null")) or "." in name:
                 lines = [f"%LINEPROTO-5-UPDOWN: Line protocol on Interface {name}, changed state to {state}"]
             elif state == "down" and not event.admin_up:
                 lines = [f"%LINK-5-CHANGED: Interface {name}, changed state to administratively down",
@@ -151,12 +155,21 @@ class CiscoTerminal(Terminal):
             lines = [f"%SPANTREE-2-BLOCK_DISPUTE: Blocking {short_name(name)} on VLAN{event.vlan:04d}. "
                      "The neighbour does not hear this switch."]
         elif event.name != "stp.native_mismatch":
-            lines = messages.lines(event)
+            lines = messages.lines(event, self.debugging)
         else:
             lines = [f"%SPANTREE-2-RECV_PVID_ERR: Received BPDU with inconsistent peer vlan id {event.remote} "
                      f"on {name} VLAN{event.local}."]
         self._log += [f"*{show.clock_text(event.time)}: {line}" for line in lines]
         del self._log[:-200]
+
+    def debug(self, what: str, on: bool) -> str:
+        """Extra console messages. An empty name means all of them."""
+        if on:
+            self.debugging.add(what)
+        else:
+            self.debugging -= {what} if what else set(self.debugging)
+        name = {"ospf": "OSPF adjacency"}.get(what, "All possible")
+        return f"{name} debugging is {'on' if on else 'off'}" if what else "All possible debugging has been turned off"
 
     # --- running lines -----------------------------------------------------
     def execute(self, line: str) -> str:
@@ -173,8 +186,12 @@ class CiscoTerminal(Terminal):
     def _error(self, line: str, error: SpectreError, prompt: str) -> str:
         return error_text(line, error, prompt)
 
-    def configure(self, commands: str) -> None:
-        """Run configuration lines, raising on the first one that fails."""
+    def configure(self, commands: str, saved: bool = False) -> None:
+        """Run configuration lines, raising on the first one that fails.
+
+        With ``saved`` a line that conflicts with another is left out, as at a real power-up: a
+        shared address, say, whose interface moved to another network after it was given.
+        """
         self.mode = "config"
         for number, line in enumerate(commands.splitlines(), 1):
             text = line.strip()
@@ -187,6 +204,11 @@ class CiscoTerminal(Terminal):
             except TerminalError as exc:
                 why = exc.message if type(exc) is TerminalError else type(exc).__doc__
                 raise type(exc)(f"Line {number}: {text!r}: {why}") from exc
+            except ConfigurationError as exc:
+                if not saved or text.startswith("interface "):
+                    raise
+                warnings.warn(f"{self.device.name}: left out {text!r}: {exc.message}", stacklevel=3)
+                continue
             if out.startswith("%") and "Warning" not in out and "Creating" not in out:
                 raise TerminalError(f"Line {number}: {text!r}: {out.lstrip('% ')}")
         self.mode = "exec"
@@ -239,7 +261,12 @@ class CiscoTerminal(Terminal):
     def _every_command(self) -> dict[str, list[Command]]:
         """The tables below, with those from the other files added."""
         tables = self._commands()
-        for more in (ports.commands(self, parse_vlans), voice.commands(self)):
+        for more in (
+            ports.commands(self, parse_vlans),
+            voice.commands(self),
+            ipv6.commands(self),
+            routing.commands(self),
+        ):
             for mode, table in more.items():
                 tables[mode] = [*tables.get(mode, []), *table]
         return tables
@@ -253,6 +280,8 @@ class CiscoTerminal(Terminal):
         both = [
             Command("ping <word>", self._ping), Command("ping <word> repeat <count>", lambda t, n: self._ping(t, n)),
             Command("ping <word> size <size>", lambda t, s: self._ping(t, 5, s)),
+            Command("ping <word> source <iface>", lambda t, i: self._ping(t, source=self._own_address(i))),
+            Command("ping <word> source <ip>", lambda t, ip: self._ping(t, source=ip)),
             Command("traceroute <word>", self._traceroute),
             Command("exit", self._logout), Command("logout", self._logout), Command("enable", lambda: self._go("exec")),
             Command("show version", shown(show.version)), Command("show clock", shown(show.clock)),
@@ -272,7 +301,7 @@ class CiscoTerminal(Terminal):
             Command("show lldp", lambda: show.discovery(d, "LLDP")),
             Command("show lldp neighbors", shown(show.lldp_neighbors)),
             Command("show lldp neighbors detail", lambda: show.neighbor_detail(d, "LLDP")),
-            Command("show ip route", shown(show.ip_route)), Command("show hosts", shown(show.hosts)),
+            Command("show ip route", shown(show_routing.ip_route)), Command("show hosts", shown(show.hosts)),
             Command("show access-lists", shown(show.access_lists), ROUTED),
             Command("show access-lists <word>", shown(show.access_lists), ROUTED),
             Command("show ip access-lists", shown(show.access_lists), ROUTED),
@@ -316,15 +345,24 @@ class CiscoTerminal(Terminal):
                                   ("sticky", ("sticky",)), ("configured", ("configured",)))),
         ]
         config = [
-            Command("end", lambda: self._go("exec")), Command("exit", lambda: self._go("exec")),
+            Command("end", lambda: self._go("exec")),
+            Command("exit", lambda: self._go("exec")),
             Command("hostname <word>", self._hostname),
-            *(command for name in ("CDP", "LLDP") for command in (
-                Command(f"{name.lower()} run", lambda name=name: d.discovery.set_running(name, True)),
-                Command(f"no {name.lower()} run", lambda name=name: d.discovery.set_running(name, False)),
-                Command(f"{name.lower()} timer <seconds>",
-                        lambda n, name=name: d.discovery.every.__setitem__(name, n)),
-                Command(f"{name.lower()} holdtime <holdtime>",
-                        lambda n, name=name: d.discovery.hold.__setitem__(name, n)))),
+            *(
+                command
+                for name in ("CDP", "LLDP")
+                for command in (
+                    Command(f"{name.lower()} run", lambda name=name: d.discovery.set_running(name, True)),
+                    Command(f"no {name.lower()} run", lambda name=name: d.discovery.set_running(name, False)),
+                    Command(
+                        f"{name.lower()} timer <seconds>", lambda n, name=name: d.discovery.every.__setitem__(name, n)
+                    ),
+                    Command(
+                        f"{name.lower()} holdtime <holdtime>",
+                        lambda n, name=name: d.discovery.hold.__setitem__(name, n),
+                    ),
+                )
+            ),
             Command("interface <iface>", self._interface),
             Command("interface vlan <vlan>", lambda n: self._interface(f"Vlan{n}"), SWITCHES),
             Command("interface loopback <loop>", lambda n: self._interface(f"Loopback{n}")),
@@ -336,7 +374,11 @@ class CiscoTerminal(Terminal):
             Command("ip route <ip> <mask> <ip> <distance>", self._route, ROUTED),
             Command("ip route <ip> <mask> <iface>", self._route_out, ROUTED),
             Command("ip route <ip> <mask> <iface> <ip>", self._route_out, ROUTED),
-            Command("ip route <ip> <mask> <iface> <distance>", lambda n, m, i, dist: self._route_out(n, m, i, None, dist), ROUTED),
+            Command(
+                "ip route <ip> <mask> <iface> <distance>",
+                lambda n, m, i, dist: self._route_out(n, m, i, None, dist),
+                ROUTED,
+            ),
             Command("ip route <ip> <mask> <iface> <ip> <distance>", self._route_out, ROUTED),
             Command("no ip route <ip> <mask>", self._no_route, ROUTED),
             Command("no ip route <ip> <mask> <ip>", self._no_route, ROUTED),
@@ -355,13 +397,18 @@ class CiscoTerminal(Terminal):
             Command("no ip dhcp relay information trust-all", lambda: self._trust_agents(False), ROUTED),
             Command("ip dhcp excluded-address <ip>", self._exclude, ROUTED),
             Command("ip dhcp excluded-address <ip> <ip>", self._exclude, ROUTED),
-            *self._access_list_commands(), *self._nat_commands(),
+            *self._access_list_commands(),
+            *self._nat_commands(),
             Command("vlan <vlan>", self._vlan, SWITCHES),
             Command("no vlan <vlan>", lambda v: d.bridge.remove_vlan(v), SWITCHES),
             Command("interface port-channel <group>", lambda n: self._interface(f"Port-channel{n}"), SWITCHES),
             Command("no interface port-channel <group>", lambda n: d.remove_interface(f"Port-channel{n}"), SWITCHES),
-            *(Command(f"port-channel load-balance {how}", lambda how=how: d.bridge.channels.set_balance(how), SWITCHES)
-              for how in BALANCE),
+            *(
+                Command(
+                    f"port-channel load-balance {how}", lambda how=how: d.bridge.channels.set_balance(how), SWITCHES
+                )
+                for how in BALANCE
+            ),
             Command("no port-channel load-balance", lambda: d.bridge.channels.set_balance("src-mac"), SWITCHES),
             Command("lacp system-priority <lacpprio>", lambda n: d.bridge.channels.set_system_priority(n), SWITCHES),
             Command("no lacp system-priority", lambda: d.bridge.channels.set_system_priority(32768), SWITCHES),
@@ -370,8 +417,9 @@ class CiscoTerminal(Terminal):
             Command("no spanning-tree mode", lambda: d.bridge.stp.set_mode("pvst"), SWITCHES),
             Command("spanning-tree vlan <vlan>", lambda v: d.bridge.stp.set_enabled(v, True), SWITCHES),
             Command("no spanning-tree vlan <vlan>", lambda v: d.bridge.stp.set_enabled(v, False), SWITCHES),
-            Command("spanning-tree vlan <vlan> priority <priority>",
-                    lambda v, p: d.bridge.stp.set_priority(v, p), SWITCHES),
+            Command(
+                "spanning-tree vlan <vlan> priority <priority>", lambda v, p: d.bridge.stp.set_priority(v, p), SWITCHES
+            ),
             Command("spanning-tree vlan <vlan> root primary", lambda v: self._stp_root(v, 24576), SWITCHES),
             Command("spanning-tree vlan <vlan> root secondary", lambda v: self._stp_root(v, 28672), SWITCHES),
         ]
@@ -394,57 +442,86 @@ class CiscoTerminal(Terminal):
             *(Command(f"{no}ip nat {side}", lambda on=not no, side=side: self._nat_side(side, on), "router")
               for side in ("inside", "outside") for no in ("", "no ")),
         ]
-        switchport = [Command(p, h, SWITCHES) for p, h in (
-            ("switchport", lambda: self._switchport(True)), ("no switchport", lambda: self._switchport(False)),
-            ("switchport mode access", lambda: self._mode("access")),
-            ("switchport mode trunk", lambda: self._mode("trunk")),
-            ("no switchport mode", lambda: self._mode("access")),
-            ("switchport access vlan <vlan>", self._access_vlan),
-            ("no switchport access vlan", lambda: self._access_vlan(1)),
-            ("switchport trunk encapsulation dot1q", lambda: None),
-            ("switchport trunk native vlan <vlan>", lambda v: self._port_set("native_vlan", v)),
-            ("no switchport trunk native vlan", lambda: self._port_set("native_vlan", 1)),
-            ("switchport trunk allowed vlan <word>", self._allowed),
-            ("switchport trunk allowed vlan add <word>", lambda t: self._allowed(t, "add")),
-            ("switchport trunk allowed vlan remove <word>", lambda t: self._allowed(t, "remove")),
-            ("no switchport trunk allowed vlan", lambda: self._port_set("allowed_vlans", None)),
-            ("spanning-tree portfast", lambda: self._portfast(True)),
-            ("no spanning-tree portfast", lambda: self._portfast(False)),
-            ("spanning-tree bpduguard enable", lambda: self._port_set("bpduguard", True)),
-            ("no spanning-tree bpduguard", lambda: self._port_set("bpduguard", False)),
-            ("spanning-tree cost <cost>", lambda n: self._stp_port("stp_cost", n)),
-            ("no spanning-tree cost", lambda: self._stp_port("stp_cost", None)),
-            ("spanning-tree port-priority <portprio>", self._port_priority),
-            *((f"channel-group <group> mode {mode}", lambda n, mode=mode: self._channel_group(n, mode))
-              for mode in ("active", "passive", "on")),
-            ("no channel-group", lambda: self._each_cable(d.bridge.channels.leave)),
-            ("lacp port-priority <lacpprio>",
-             lambda n: self._each_cable(lambda p: d.bridge.channels.set_port_priority(p, n))),
-            ("no lacp port-priority",
-             lambda: self._each_cable(lambda p: d.bridge.channels.set_port_priority(p, 32768))),
-            ("switchport port-security", lambda: self._secure(lambda s: s.set_enabled(True))),
-            ("no switchport port-security", lambda: self._secure(lambda s: s.set_enabled(False))),
-            ("switchport port-security maximum <securemax>", lambda n: self._secure(lambda s: s.set_maximum(n))),
-            ("no switchport port-security maximum", lambda: self._secure(lambda s: s.set_maximum(1))),
-            *((f"switchport port-security violation {mode}",
-               lambda mode=mode: self._secure(lambda s: s.set_violation(mode))) for mode in VIOLATIONS),
-            ("no switchport port-security violation", lambda: self._secure(lambda s: s.set_violation("shutdown"))),
-            ("switchport port-security mac-address <mac>", lambda m: self._secure(lambda s: s.allow(m))),
-            ("no switchport port-security mac-address <mac>", lambda m: self._secure(lambda s: s.forget(m))),
-            ("switchport port-security mac-address sticky", lambda: self._secure(lambda s: s.set_sticky(True))),
-            ("no switchport port-security mac-address sticky", lambda: self._secure(lambda s: s.set_sticky(False))),
-            *((f"switchport port-security mac-address {sticky}<mac>{end}",
-               lambda m, kind=sticky.strip() or "configured", on=bool(end): self._secure(lambda s: s.allow(m, kind, on)))
-              for sticky, end in (("sticky ", ""), ("sticky ", " vlan voice"), ("", " vlan voice"))),
-            ("no switchport port-security mac-address sticky <mac>", lambda m: self._secure(lambda s: s.forget(m))),
-            ("switchport port-security aging time <aging>",
-             lambda n: self._secure(lambda s: setattr(s, "aging_minutes", n))),
-            ("no switchport port-security aging time",
-             lambda: self._secure(lambda s: setattr(s, "aging_minutes", 0))),
-            *((f"switchport port-security aging type {kind}",
-               lambda kind=kind: self._secure(lambda s: setattr(s, "aging_type", kind)))
-              for kind in ("absolute", "inactivity")),
-        )]
+        switchport = [
+            Command(p, h, SWITCHES)
+            for p, h in (
+                ("switchport", lambda: self._switchport(True)),
+                ("no switchport", lambda: self._switchport(False)),
+                ("switchport mode access", lambda: self._mode("access")),
+                ("switchport mode trunk", lambda: self._mode("trunk")),
+                ("no switchport mode", lambda: self._mode("access")),
+                ("switchport access vlan <vlan>", self._access_vlan),
+                ("no switchport access vlan", lambda: self._access_vlan(1)),
+                ("switchport trunk encapsulation dot1q", lambda: None),
+                ("switchport trunk native vlan <vlan>", lambda v: self._port_set("native_vlan", v)),
+                ("no switchport trunk native vlan", lambda: self._port_set("native_vlan", 1)),
+                ("switchport trunk allowed vlan <word>", self._allowed),
+                ("switchport trunk allowed vlan add <word>", lambda t: self._allowed(t, "add")),
+                ("switchport trunk allowed vlan remove <word>", lambda t: self._allowed(t, "remove")),
+                ("no switchport trunk allowed vlan", lambda: self._port_set("allowed_vlans", None)),
+                ("spanning-tree portfast", lambda: self._portfast(True)),
+                ("no spanning-tree portfast", lambda: self._portfast(False)),
+                ("spanning-tree bpduguard enable", lambda: self._port_set("bpduguard", True)),
+                ("no spanning-tree bpduguard", lambda: self._port_set("bpduguard", False)),
+                ("spanning-tree cost <cost>", lambda n: self._stp_port("stp_cost", n)),
+                ("no spanning-tree cost", lambda: self._stp_port("stp_cost", None)),
+                ("spanning-tree port-priority <portprio>", self._port_priority),
+                *(
+                    (f"channel-group <group> mode {mode}", lambda n, mode=mode: self._channel_group(n, mode))
+                    for mode in ("active", "passive", "on")
+                ),
+                ("no channel-group", lambda: self._each_cable(d.bridge.channels.leave)),
+                (
+                    "lacp port-priority <lacpprio>",
+                    lambda n: self._each_cable(lambda p: d.bridge.channels.set_port_priority(p, n)),
+                ),
+                (
+                    "no lacp port-priority",
+                    lambda: self._each_cable(lambda p: d.bridge.channels.set_port_priority(p, 32768)),
+                ),
+                ("switchport port-security", lambda: self._secure(lambda s: s.set_enabled(True))),
+                ("no switchport port-security", lambda: self._secure(lambda s: s.set_enabled(False))),
+                ("switchport port-security maximum <securemax>", lambda n: self._secure(lambda s: s.set_maximum(n))),
+                ("no switchport port-security maximum", lambda: self._secure(lambda s: s.set_maximum(1))),
+                *(
+                    (
+                        f"switchport port-security violation {mode}",
+                        lambda mode=mode: self._secure(lambda s: s.set_violation(mode)),
+                    )
+                    for mode in VIOLATIONS
+                ),
+                ("no switchport port-security violation", lambda: self._secure(lambda s: s.set_violation("shutdown"))),
+                ("switchport port-security mac-address <mac>", lambda m: self._secure(lambda s: s.allow(m))),
+                ("no switchport port-security mac-address <mac>", lambda m: self._secure(lambda s: s.forget(m))),
+                ("switchport port-security mac-address sticky", lambda: self._secure(lambda s: s.set_sticky(True))),
+                ("no switchport port-security mac-address sticky", lambda: self._secure(lambda s: s.set_sticky(False))),
+                *(
+                    (
+                        f"switchport port-security mac-address {sticky}<mac>{end}",
+                        lambda m, kind=sticky.strip() or "configured", on=bool(end): self._secure(
+                            lambda s: s.allow(m, kind, on)
+                        ),
+                    )
+                    for sticky, end in (("sticky ", ""), ("sticky ", " vlan voice"), ("", " vlan voice"))
+                ),
+                ("no switchport port-security mac-address sticky <mac>", lambda m: self._secure(lambda s: s.forget(m))),
+                (
+                    "switchport port-security aging time <aging>",
+                    lambda n: self._secure(lambda s: setattr(s, "aging_minutes", n)),
+                ),
+                (
+                    "no switchport port-security aging time",
+                    lambda: self._secure(lambda s: setattr(s, "aging_minutes", 0)),
+                ),
+                *(
+                    (
+                        f"switchport port-security aging type {kind}",
+                        lambda kind=kind: self._secure(lambda s: setattr(s, "aging_type", kind)),
+                    )
+                    for kind in ("absolute", "inactivity")
+                ),
+            )
+        ]
         return {
             "user": both, "exec": privileged, "config": config,
             "if": basic + switchport, "range": basic + switchport,
@@ -552,17 +629,29 @@ class CiscoTerminal(Terminal):
         self.device.startup_config = self.device.running_config
         return "Building configuration...\n[OK]"
 
-    def _target(self, name: str) -> IPv4Address:
+    def _own_address(self, name: str) -> IPv4Address:
+        iface = self.device.interface(name)
+        if not iface.ip:
+            raise TerminalError("Invalid source interface - Interface has no IP address")
+        return iface.ip
+
+    def _target(self, name: str, version: int | None = None) -> Any:
         try:
-            return self.device.resolve(name)
+            return self.device.resolve(name, version)
         except DnsError:
             raise TerminalError("Unrecognized host or address, or protocol not running.") from None
 
-    def _ping(self, name: str, count: int = 5, size: int = 100) -> str:
-        ip, device = self._target(name), self.device
+    def _ping(self, name: str, count: int = 5, size: int = 100, *, version: int | None = None,
+              source: IPv4Address | None = None) -> str:
+        ip, device = self._target(name, version), self.device
+        if source and not device.stack.is_local(source):
+            raise TerminalError("Invalid source address- IP address not on any of our up interfaces")
+        shown = ipv6.upper(ip) if ip.version == 6 else ip
         head = ("Type escape sequence to abort.\n"
-                f"Sending {count}, {size}-byte ICMP Echos to {ip}, timeout is 2 seconds:\n")
-        ping = Ping(device, ip, count=count, size=size - 28, timeout=2, interval=None)
+                f"Sending {count}, {size}-byte ICMP Echos to {shown}, timeout is 2 seconds:\n"
+                + (f"Packet sent with a source address of {source}\n" if source else ""))
+        ping = Ping(device, ip, count=count, size=max(0, size - (48 if ip.version == 6 else 28)), timeout=2,
+                    interval=None, src=source)
         device.clock.run(until=lambda: ping.done)
         marks = {"ok": "!", "timeout": ".", "unreachable": "U", "ttl_expired": "&", "too_big": "M", "no_route": "."}
         line = "".join(marks[r.status] for r in ping.result.replies)
@@ -573,9 +662,12 @@ class CiscoTerminal(Terminal):
             tail += f", round-trip min/avg/max = {min(ms)}/{round(sum(ms) / len(ms))}/{max(ms)} ms"
         return head + "\n".join(line[i:i + 70] for i in range(0, len(line), 70)) + "\n" + tail
 
-    def _traceroute(self, name: str) -> str:
-        ip = self._target(name)
-        head = f"Type escape sequence to abort.\nTracing the route to {ip}\nVRF info: (vrf in name/id, vrf out name/id)"
+    def _traceroute(self, name: str, *, version: int | None = None) -> str:
+        ip = self._target(name, version)
+        shown = ipv6.upper(ip) if ip.version == 6 else ip
+        head = (
+            f"Type escape sequence to abort.\nTracing the route to {shown}\nVRF info: (vrf in name/id, vrf out name/id)"
+        )
         try:
             trace = Traceroute(self.device, ip, timeout=3)
         except NetworkError:
@@ -589,7 +681,7 @@ class CiscoTerminal(Terminal):
                     text += " * "
                     continue
                 if probe.source != last:
-                    text += f"{probe.source} "
+                    text += f"{ipv6.upper(probe.source)} "
                     last = probe.source
                 flag = "!A" if probe.flag == "!X" else probe.flag
                 text += f"{flag} " if flag else f"{max(1, round((probe.rtt or 0) * 1000))} msec "
@@ -632,7 +724,7 @@ class CiscoTerminal(Terminal):
 
     def _route_out(self, network: IPv4Address, prefix: int, name: str, via: IPv4Address | None = None,
                    distance: int = 1) -> None:
-        iface = self.device.interface(name)
+        iface = self.device.create_interface(name) if name == "Null0" else self.device.interface(name)
         self.device.stack.add_route(self._network(network, prefix), via, iface, distance)
 
     def _no_route(self, network: IPv4Address, prefix: int, via: IPv4Address | None = None) -> None:
@@ -645,7 +737,13 @@ class CiscoTerminal(Terminal):
         return network
 
     def _routing(self, on: bool) -> None:
-        self.device.stack.forwarding = on
+        d = self.device
+        d.stack.forwarding = on
+        if not on:  # the routing protocols go with it
+            for protocol in (d.ospf, d.bgp):
+                if protocol:
+                    protocol.close()
+            d.ospf = d.bgp = None
 
     def _server(self) -> Any:
         return self.device.dhcp_server or self.device.serve_dhcp()
@@ -852,4 +950,3 @@ class CiscoTerminal(Terminal):
         if value % 16:
             raise TerminalError("Port Priority in increments of 16 is required")
         self._stp_port("stp_priority", value)
-

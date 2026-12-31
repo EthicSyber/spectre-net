@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Interface
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable
 
 from .addresses import Mac
 from .errors import InterfaceError, VlanError
 from .packets import ETH_IPV4, Ethernet
 from .port_security import PortSecurity
 from .snooping import PortGuard
+from .stack6 import Settings
 
 if TYPE_CHECKING:
     from .channels import Member
     from .devices import Device
+    from .gateways import SharedGateway
     from .link import Link
 
 KINDS = {  # full name: (short name, bits per second, spanning tree cost)
@@ -25,6 +28,8 @@ KINDS = {  # full name: (short name, bits per second, spanning tree cost)
     "Port-channel": ("Po", 1_000_000_000, 4),
     "Vlan": ("Vl", 1_000_000_000, 4),
     "Loopback": ("Lo", 8_000_000_000, 4),
+    "Tunnel": ("Tu", 100_000, 4),
+    "Null": ("Nu", 8_000_000_000, 4),
 }
 _NAME = re.compile(r"([A-Za-z-]+)\s*(\d+(?:/\d+)*(?:\.\d+)?)")
 
@@ -52,8 +57,24 @@ def check_vlan(vlan: int) -> int:
     return vlan
 
 
+@dataclass
+class OspfSettings:
+    """What is configured under one interface for OSPF. None means the usual value."""
+
+    area: "IPv4Address | None" = None  # "ip ospf 1 area 0"
+    cost: int | None = None
+    priority: int = 1
+    hello: int | None = None
+    dead: int | None = None
+    network: str = ""  # "broadcast" or "point-to-point"
+    mtu_ignore: bool = False
+
+
 class Interface:
     """Anything that can hold an IP address."""
+
+    point_to_point = False  # True when there is only one possible receiver, so nobody asks for MAC addresses
+    has_neighbours = True  # False when nobody else could have the same address
 
     def __init__(self, device: "Device", name: str) -> None:
         self.device, self.name = device, name
@@ -61,6 +82,11 @@ class Interface:
         self.description = ""
         self.address: IPv4Interface | None = None
         self.mtu = 1500
+        self.v6 = Settings()
+        self.virtual: dict[Mac, IPv4Address] = {}  # shared gateway addresses this device answers for now
+        self.gateways: "dict[tuple[str, int], SharedGateway]" = {}  # HSRP and VRRP groups
+        self.helpers: list[IPv4Address] = []  # where to pass on DHCP requests
+        self.ospf = OspfSettings()
         self.access_in = self.access_out = ""  # access list names
         self.nat = ""  # "inside" or "outside"
         self.zone, self.level = "", 0  # its name and trust level on a firewall
@@ -81,6 +107,10 @@ class Interface:
         return self.address.ip if self.address else None
 
     @property
+    def shared(self) -> Iterable[IPv4Address]:
+        return self.virtual.values()
+
+    @property
     def short(self) -> str:
         return short_name(self.name)
 
@@ -98,7 +128,8 @@ class Interface:
             self.was_up = self.is_up
             self.device.interface_changed(self)
 
-    def send(self, dst: Mac, ethertype: int, payload: bytes) -> None:
+    def send(self, dst: Mac, ethertype: int, payload: bytes, src: Mac | None = None) -> None:
+        """``src`` is for shared gateway addresses, which have a MAC address of their own."""
         raise InterfaceError(f"{self.name} cannot send frames")
 
     def __str__(self) -> str:
@@ -189,9 +220,9 @@ class Port(Interface):
             return vlan in (self.access_vlan, self.voice_vlan)
         return self.allowed_vlans is None or vlan in self.allowed_vlans
 
-    def send(self, dst: Mac, ethertype: int, payload: bytes) -> None:
+    def send(self, dst: Mac, ethertype: int, payload: bytes, src: Mac | None = None) -> None:
         priority = payload[1] >> 5 if self.own_vlan and ethertype == ETH_IPV4 else 0
-        self.send_frame(Ethernet(dst, self.mac, ethertype, payload, self.own_vlan, priority))
+        self.send_frame(Ethernet(dst, src or self.mac, ethertype, payload, self.own_vlan, priority))
 
     def send_frame(self, frame: Ethernet) -> None:
         self.device.sending(self, frame)
@@ -281,9 +312,9 @@ class Svi(Interface):
     def is_up(self) -> bool:
         return super().is_up and self.device.bridge.vlan_active(self.vlan)
 
-    def send(self, dst: Mac, ethertype: int, payload: bytes) -> None:
+    def send(self, dst: Mac, ethertype: int, payload: bytes, src: Mac | None = None) -> None:
         self.counters["tx_packets"] += 1
-        frame = self.device.bridge.qos.mark(Ethernet(dst, self.mac, ethertype, payload))
+        frame = self.device.bridge.qos.mark(Ethernet(dst, src or self.mac, ethertype, payload))
         self.device.bridge.forward(None, self.vlan, frame)
 
 
@@ -303,13 +334,25 @@ class SubInterface(Interface):
     def is_up(self) -> bool:
         return super().is_up and self.parent.is_up and self.vlan is not None
 
-    def send(self, dst: Mac, ethertype: int, payload: bytes) -> None:
+    def send(self, dst: Mac, ethertype: int, payload: bytes, src: Mac | None = None) -> None:
         self.counters["tx_packets"] += 1
-        self.parent.send_frame(Ethernet(dst, self.mac, ethertype, payload, self.vlan))
+        self.parent.send_frame(Ethernet(dst, src or self.mac, ethertype, payload, self.vlan))
 
 
 class Loopback(Interface):
     """Always up, connected to nothing."""
 
-    def send(self, dst: Mac, ethertype: int, payload: bytes) -> None:
+    has_neighbours = False
+
+    def send(self, dst: Mac, ethertype: int, payload: bytes, src: Mac | None = None) -> None:
         self.device.emit("frame.dropped", interface=self.name, reason="loopback discards frames", raw=b"")
+
+
+class Null(Interface):
+    """Null0: a route to nowhere. Whatever is sent here is thrown away."""
+
+    point_to_point = True
+    has_neighbours = False
+
+    def send(self, dst: Mac, ethertype: int, payload: bytes, src: Mac | None = None) -> None:
+        self.counters["tx_discarded"] += 1

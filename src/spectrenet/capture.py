@@ -7,13 +7,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from .errors import PacketError
-from .packets import (ARP_REQUEST, ETH_ARP, ETH_IPV4, ICMP, TCP, UDP, Arp, DhcpMessage, DnsMessage,
-                      Ethernet, Icmp, IPv4, TcpSegment, UdpDatagram)
+from .packets import (ARP_REQUEST, ETH_ARP, ETH_IPV4, ETH_IPV6, ICMP, ICMP6, TCP, UDP, Arp, DhcpMessage, DnsMessage,
+                      Ethernet, Icmp, Icmp6, IPv4, IPv6, TcpSegment, UdpDatagram)
 from .packets.dhcp import KINDS
 from .packets.discovery import CDP_MAC, ETH_LLDP, decode_cdp, decode_lldp
+from .packets.ipv6 import NeighborMessage, RouterAdvert
+from .packets import bgp, ospf
+from .packets.bgp import BGP_PORT
+from .packets.gateways import HSRP_PORT, VRRP, HsrpMessage, VrrpMessage
 from .packets.sip import SIP_PORT, Rtp, SipMessage
 from .packets.lacp import COLLECTING, ETH_SLOW, SYNC, Lacpdu
 from .packets.stp import IEEE_MAC, PVST_MAC, Bpdu
+from .tunnels import GRE, GrePacket
 
 if TYPE_CHECKING:
     from .events import Event
@@ -52,22 +57,39 @@ def describe(raw: bytes) -> tuple[str, str]:
         if frame.ethertype == ETH_IPV4:
             protocol, text = _describe_ip(IPv4.decode(frame.payload))
             return protocol, tag + text
+        if frame.ethertype == ETH_IPV6:
+            protocol, text = _describe_ip(IPv6.decode(frame.payload))
+            return protocol, tag + text
         return "ETH", f"{tag}ethertype 0x{frame.ethertype:04x}"
     except PacketError as exc:
         return "BAD", str(exc)
 
 
-def _describe_ip(ip: IPv4) -> tuple[str, str]:
-    head = f"IP {ip.src} > {ip.dst}: "
+def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
+    name = "IP6" if ip.src.version == 6 else "IP"
+    head = f"{name} {ip.src} > {ip.dst}: "
     if ip.is_fragment:
-        return "IP", f"{head}fragment, offset {ip.offset}, length {len(ip.payload)}"
+        return name, f"{head}fragment, offset {ip.offset}, length {len(ip.payload)}"
     if ip.proto == ICMP:
         icmp = Icmp.decode(ip.payload)
         extra = f", id {icmp.ident}, seq {icmp.seq}" if icmp.type in (0, 8) else ""
         return "ICMP", f"{head}ICMP {icmp.text.lower()}{extra}, ttl {ip.ttl}, length {len(ip.payload)}"
+    if ip.proto == ICMP6:
+        icmp6 = Icmp6.decode(ip.payload, ip.src, ip.dst)
+        extra = f", id {icmp6.ident}, seq {icmp6.seq}" if icmp6.type in (128, 129) else ""
+        if icmp6.type in (Icmp6.NEIGHBOR_SOLICIT, Icmp6.NEIGHBOR_ADVERT):
+            message = NeighborMessage.read(icmp6)
+            what = f"{message.target} is-at {message.mac}" if message.advert else f"who has {message.target}"
+            return "NDP", f"{head}ICMP6, {icmp6.text.lower()}, {what}"
+        if icmp6.type == Icmp6.ROUTER_ADVERT:
+            advert = RouterAdvert.read(icmp6)
+            what = ", ".join(str(p.network) for p in advert.prefixes) or "no prefix"
+            return "NDP", f"{head}ICMP6, {icmp6.text.lower()}, {what}, lifetime {advert.lifetime}s"
+        kind = "NDP" if icmp6.type == Icmp6.ROUTER_SOLICIT else "ICMP6"
+        return kind, f"{head}ICMP6, {icmp6.text.lower()}{extra}, hlim {ip.ttl}, length {len(ip.payload)}"
     if ip.proto == UDP:
         udp = UdpDatagram.decode(ip.payload, ip.src, ip.dst)
-        head = f"IP {ip.src}.{udp.sport} > {ip.dst}.{udp.dport}: "
+        head = f"{name} {ip.src}.{udp.sport} > {ip.dst}.{udp.dport}: "
         try:
             if 53 in (udp.sport, udp.dport):
                 dns = DnsMessage.decode(udp.payload)
@@ -79,6 +101,11 @@ def _describe_ip(ip: IPv4) -> tuple[str, str]:
             if {udp.sport, udp.dport} <= {67, 68}:
                 dhcp = DhcpMessage.decode(udp.payload)
                 return "DHCP", f"{head}DHCP {KINDS[dhcp.kind].title()} from {dhcp.client_mac}, your IP {dhcp.your_ip}"
+            if udp.dport == HSRP_PORT:
+                hsrp = HsrpMessage.decode(udp.payload)
+                op = ("hello", "coup", "resign")[hsrp.op]
+                return "HSRP", (f"{head}HSRPv0-{op}, state={hsrp.state.lower()} group={hsrp.group} addr={hsrp.ip} "
+                                f"hellotime={hsrp.hello}s holdtime={hsrp.hold}s priority={hsrp.priority}")
             if SIP_PORT in (udp.sport, udp.dport):
                 return "SIP", f"{head}SIP: {SipMessage.decode(udp.payload).start}"
             if 69 in (udp.sport, udp.dport) and udp.payload[:2] == b"\0\1":
@@ -93,9 +120,61 @@ def _describe_ip(ip: IPv4) -> tuple[str, str]:
     if ip.proto == TCP:
         tcp = TcpSegment.decode(ip.payload, ip.src, ip.dst)
         ack = f", ack {tcp.ack}" if tcp.flags & tcp.ACK else ""
-        return "TCP", (f"IP {ip.src}.{tcp.sport} > {ip.dst}.{tcp.dport}: Flags [{tcp.flag_text}], "
+        if tcp.payload and BGP_PORT in (tcp.sport, tcp.dport):
+            return "BGP", f"{name} {ip.src}.{tcp.sport} > {ip.dst}.{tcp.dport}: BGP, {_describe_bgp(tcp.payload)}"
+        return "TCP", (f"{name} {ip.src}.{tcp.sport} > {ip.dst}.{tcp.dport}: Flags [{tcp.flag_text}], "
                        f"seq {tcp.seq}{ack}, win {tcp.window}, length {len(tcp.payload)}")
-    return "IP", f"{head}protocol {ip.proto}, length {len(ip.payload)}"
+    if ip.proto == ospf.OSPF:
+        packet = ospf.OspfPacket.decode(ip.payload)
+        return "OSPF", f"{head}OSPFv2, {_describe_ospf(packet.message)}, router {packet.router}, area {packet.area}"
+    if ip.proto == VRRP:
+        vrrp = VrrpMessage.decode(ip.payload)
+        return "VRRP", f"{head}VRRPv2, Advertisement, vrid {vrrp.group}, prio {vrrp.priority}, addrs {vrrp.ip}"
+    if ip.proto == GRE:
+        gre = GrePacket.decode(ip.payload)
+        kind = {ETH_IPV4: IPv4, ETH_IPV6: IPv6}.get(gre.proto)
+        inside = _describe_ip(kind.decode(gre.payload))[1] if kind else \
+            f"protocol 0x{gre.proto:04x}" if gre.proto else "keepalive"
+        return "GRE", f"{head}GREv0, length {len(ip.payload)}: {inside}"
+    return name, f"{head}protocol {ip.proto}, length {len(ip.payload)}"
+
+
+def _describe_ospf(message: "ospf.Message") -> str:
+    if isinstance(message, ospf.Hello):
+        return f"Hello, DR {message.dr}, BDR {message.bdr}, {len(message.neighbors)} neighbours"
+    if isinstance(message, ospf.Description):
+        marks = ", ".join(m for m, on in (("I", message.init), ("M", message.more), ("MS", message.master)) if on)
+        return f"Database Description, seq {message.seq}, flags [{marks or 'none'}], {len(message.headers)} headers"
+    if isinstance(message, ospf.Request):
+        return f"LS-Request, {len(message.keys)} wanted"
+    if isinstance(message, ospf.Update):
+        return "LS-Update, " + ", ".join(f"{ospf.LSA_NAMES[a.kind]} {a.id} from {a.router}" for a in message.lsas)
+    return f"LS-Ack, {len(message.headers)} headers"
+
+
+def _describe_bgp(data: bytes) -> str:
+    """The whole messages in one segment."""
+    out, buffer = [], bytearray(data)
+    try:
+        while (raw := bgp.split(buffer)) is not None:
+            message = bgp.decode(raw)
+            if isinstance(message, bgp.Update):
+                parts = [f"withdraw {', '.join(map(str, message.withdrawn))}"] if message.withdrawn else []
+                if message.networks:
+                    path = " ".join(map(str, message.attributes.path)) or "local"
+                    parts.append(
+                        f"{', '.join(map(str, message.networks))} by {message.attributes.next_hop} path {path}"
+                    )
+                out.append("Update, " + "; ".join(parts))
+            elif isinstance(message, bgp.Open):
+                out.append(f"Open, AS {message.asn}, hold {message.hold}s, id {message.id}")
+            elif isinstance(message, bgp.Notification):
+                out.append(f"Notification, {message.text}")
+            else:
+                out.append("Keepalive")
+    except PacketError:
+        pass
+    return " | ".join(out) or f"part of a message, length {len(data)}"
 
 
 @dataclass(frozen=True)

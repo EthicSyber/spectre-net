@@ -7,12 +7,12 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, replace
-from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Callable
 
+from .addresses import IP, endpoint, without_zone
 from .errors import (SpectreError, NetworkError, PortInUseError, TcpRefusedError, TcpResetError,
                      TcpStateError, TcpTimeoutError, TcpUnreachableError)
-from .packets import TCP, Icmp, IPv4, TcpSegment
+from .packets import TCP, Icmp, Icmp6, IPv4, IPv6, TcpSegment
 
 if TYPE_CHECKING:
     from .clock import Timer
@@ -44,10 +44,10 @@ class TcpConnection:
     react to events. Without ``on_data``, bytes collect in ``received``.
     """
 
-    def __init__(self, layer: "TcpLayer", local: tuple[IPv4Address, int],
-                 remote: tuple[IPv4Address, int], state: str) -> None:
+    def __init__(self, layer: "TcpLayer", local: tuple[IP, int],
+                 remote: tuple[IP, int], state: str, ttl: int | None = None, background: bool = False) -> None:
         self.layer, self.local, self.remote = layer, local, remote
-        self.state = state
+        self.state, self.ttl, self.background = state, ttl, background
         self.error: SpectreError | None = None
         self.received = bytearray()
         self.peer_closed = False
@@ -94,13 +94,13 @@ class TcpConnection:
     def _set_state(self, state: str) -> None:
         if state != self.state:
             old, self.state = self.state, state
-            self.layer.stack.device.emit("tcp.state", local=f"{self.local[0]}:{self.local[1]}",
-                                         remote=f"{self.remote[0]}:{self.remote[1]}", old=old, new=state)
+            self.layer.stack.device.emit("tcp.state", local=endpoint(*self.local),
+                                         remote=endpoint(*self.remote), old=old, new=state)
 
     def _emit(self, flags: int, seq: int, data: bytes = b"", mss: int | None = None) -> TcpSegment:
         segment = TcpSegment(self.local[1], self.remote[1], seq, self.rcv_nxt if flags & ACK else 0,
                              flags, WINDOW, data, mss)
-        self.layer.transmit(self.local[0], self.remote[0], segment)
+        self.layer.transmit(self.local[0], self.remote[0], segment, self.ttl)
         return segment
 
     def _send_tracked(self, flags: int, data: bytes = b"", mss: int | None = None) -> None:
@@ -129,13 +129,14 @@ class TcpConnection:
     def _arm(self) -> None:
         if self._timer:
             self._timer.cancel()
-        self._timer = self.layer.clock.after(self._rto, self._timeout) if self._unacked else None
+        self._timer = self.layer.clock.after(
+            self._rto, self._timeout, background=self.background) if self._unacked else None
 
     def _timeout(self) -> None:
         if not self._unacked:
             return
         if self._unacked[0].tries >= MAX_TRIES:
-            self._finish(TcpTimeoutError(f"{self.remote[0]}:{self.remote[1]} stopped answering"))
+            self._finish(TcpTimeoutError(f"{endpoint(*self.remote)} stopped answering"))
             return
         self._rto = min(self._rto * 2, 60.0)
         self._resend()
@@ -145,10 +146,10 @@ class TcpConnection:
         sent = self._unacked[0]
         sent.tries += 1
         self.retransmissions += 1
-        self.layer.stack.device.emit("tcp.retransmit", remote=f"{self.remote[0]}:{self.remote[1]}",
+        self.layer.stack.device.emit("tcp.retransmit", remote=endpoint(*self.remote),
                                      seq=sent.segment.seq, attempt=sent.tries)
         ack = self.rcv_nxt if sent.segment.flags & ACK else 0
-        self.layer.transmit(self.local[0], self.remote[0], replace(sent.segment, ack=ack))
+        self.layer.transmit(self.local[0], self.remote[0], replace(sent.segment, ack=ack), self.ttl)
 
     # --- receiving ---------------------------------------------------------
     def handle(self, seg: TcpSegment) -> None:
@@ -293,7 +294,7 @@ class TcpConnection:
             self._tell_closed()
 
     def __repr__(self) -> str:
-        return f"<TcpConnection {self.local[0]}:{self.local[1]} > {self.remote[0]}:{self.remote[1]} {self.state}>"
+        return f"<TcpConnection {endpoint(*self.local)} > {endpoint(*self.remote)} {self.state}>"
 
 
 class TcpLayer:
@@ -316,29 +317,32 @@ class TcpLayer:
     def unlisten(self, port: int) -> None:
         self.listeners.pop(port, None)
 
-    def connect(self, dst: IPv4Address, port: int) -> TcpConnection:
+    def connect(self, dst: IP, port: int, *, src: IP | None = None, ttl: int | None = None,
+                background: bool = False) -> TcpConnection:
         """Start connecting and return at once. Raises NetworkError if there is no route."""
-        src = self.stack.source_for(dst)
+        src = src or self.stack.source_for(dst)
         used = {local[1] for local, _ in self.connections} | set(self.listeners)
         local = (src, self.stack.ephemeral_port(used.__contains__))
-        conn = TcpConnection(self, local, (dst, port), "SYN_SENT")
+        conn = TcpConnection(self, local, (without_zone(dst), port), "SYN_SENT", ttl, background)
         self.connections[local, conn.remote] = conn
         conn._send_tracked(SYN, mss=self.mss_for(dst))
         return conn
 
-    def mss_for(self, dst: IPv4Address) -> int:
+    def mss_for(self, dst: IP) -> int:
         try:
+            if dst.version == 6:
+                return self.stack.v6.mtu_to(dst) - 60
             return 1460 if self.stack.is_local(dst) else self.stack.lookup(dst)[0].mtu - 40
         except NetworkError:
             return 536
 
-    def transmit(self, src: IPv4Address, dst: IPv4Address, segment: TcpSegment) -> None:
+    def transmit(self, src: IP, dst: IP, segment: TcpSegment, ttl: int | None = None) -> None:
         try:
-            self.stack.send(TCP, segment.encode(src, dst), dst, src=src)
+            self.stack.send(TCP, segment.encode(src, dst), dst, src=src, ttl=ttl)
         except NetworkError as exc:  # the route went away; retransmission may still save us
             self.stack.drop(str(exc), dst=dst)
 
-    def receive(self, packet: IPv4, seg: TcpSegment) -> None:
+    def receive(self, packet: "IPv4 | IPv6", seg: TcpSegment) -> None:
         local, remote = (packet.dst, seg.dport), (packet.src, seg.sport)
         conn = self.connections.get((local, remote))
         if conn and conn.state == "TIME_WAIT" and seg.flags & SYN:
@@ -364,14 +368,18 @@ class TcpLayer:
         if handler:
             handler(conn)
 
-    def receive_error(self, icmp: Icmp, original: IPv4) -> None:
+    def receive_error(self, icmp: "Icmp | Icmp6", original: "IPv4 | IPv6") -> None:
         ports = original.payload
         if len(ports) < 4:
             return
         key = ((original.src, int.from_bytes(ports[:2], "big")),
                (original.dst, int.from_bytes(ports[2:4], "big")))
         conn = self.connections.get(key)
-        if conn and conn.state == "SYN_SENT" and icmp.type == Icmp.UNREACHABLE:
+        if conn and isinstance(icmp, Icmp6) and icmp.type == Icmp6.TOO_BIG:
+            conn.mss = min(conn.mss, max(icmp.mtu, 1280) - 60)
+            if conn._unacked:
+                conn._resend()
+        elif conn and conn.state == "SYN_SENT" and icmp.type == type(icmp).UNREACHABLE:
             conn._finish(TcpUnreachableError(f"{original.dst}: {icmp.text}"))
 
     def reset(self) -> None:

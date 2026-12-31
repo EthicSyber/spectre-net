@@ -1,18 +1,21 @@
-"""Layer 3: ARP, the routing table, forwarding, fragmentation, ICMP and UDP."""
+"""Layer 3: ARP, forwarding, fragmentation, ICMP and UDP. IPv6 packets go to its partner in ``stack6``."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from typing import TYPE_CHECKING, Any, Callable
 
-from .addresses import BROADCAST_MAC, LIMITED_BROADCAST, UNSPECIFIED, Mac, to_host_interface
+from .addresses import (BROADCAST_MAC, IP, LIMITED_BROADCAST, UNSPECIFIED, Mac, group_mac, to_host_interface,
+                        without_zone)
 from .clock import Timer
 from .errors import (AddressOverlapError, MessageTooLongError, NetworkError, NoRouteError,
-                     NoSourceAddressError, PacketDecodeError, PacketError, PortInUseError, RouteError)
+                     NoSourceAddressError, PacketDecodeError, PacketError, PortInUseError)
 from .flows import Gate
-from .interfaces import Interface
-from .packets import (ARP_REPLY, ARP_REQUEST, ETH_ARP, ETH_IPV4, ICMP, TCP, UDP, Arp, Icmp, IPv4,
-                      TcpSegment, UdpDatagram)
+from .interfaces import Interface, Null
+from .packets import (ARP_REPLY, ARP_REQUEST, ETH_ARP, ETH_IPV4, ETH_IPV6, ICMP, TCP, UDP, Arp, Icmp, Icmp6, IPv4,
+                      IPv6, TcpSegment, UdpDatagram)
+from .routing import Route, RoutingTable
+from .stack6 import IPv6Stack
 from .tcp import TcpLayer
 
 if TYPE_CHECKING:
@@ -22,15 +25,6 @@ LOOPBACK_NET = IPv4Network("127.0.0.0/8")
 ARP_TRIES = 3
 ARP_INTERVAL = 1.0
 REASSEMBLY_TIMEOUT = 30.0
-
-
-@dataclass(frozen=True)
-class Route:
-    network: IPv4Network
-    source: str  # C connected, L local, S static, D from DHCP
-    next_hop: IPv4Address | None = None
-    interface: Interface | None = None
-    distance: int = 0
 
 
 @dataclass
@@ -46,32 +40,34 @@ class UdpSocket:
     def __init__(self, stack: "IPStack", port: int, handler: Callable, on_error: Callable | None) -> None:
         self.stack, self.port, self.handler, self.on_error = stack, port, handler, on_error
 
-    def send(self, data: bytes, dst: IPv4Address, dport: int, **options: Any) -> None:
+    def send(self, data: bytes, dst: IP, dport: int, **options: Any) -> None:
         self.stack.send_udp(self.port, data, dst, dport, **options)
 
     def close(self) -> None:
         self.stack.udp_sockets.pop(self.port, None)
 
 
-class IPStack:
+class IPStack(RoutingTable):
     def __init__(self, device: "Device", *, forwarding: bool, ttl: int, queue_while_arping: bool,
                  arp_timeout: float) -> None:
-        self.device = device
+        super().__init__(device)
         self.forwarding = forwarding
         self.ttl = ttl
         self.queue_while_arping = queue_while_arping
         self.arp_timeout = arp_timeout
-        self.static_routes: list[Route] = []
         self.arp_table: dict[tuple[Interface, IPv4Address], ArpEntry] = {}
         self._arp_waiting: dict[tuple[Interface, IPv4Address], tuple[list[IPv4], Timer]] = {}
         self._fragments: dict[tuple, tuple[dict[int, IPv4], Timer]] = {}
         self.udp_sockets: dict[int, UdpSocket] = {}
-        self.icmp_listeners: list[Callable[[Icmp, IPv4], None]] = []
+        self.icmp_listeners: list[Callable[[Any, Any], None]] = []
         self.tcp = TcpLayer(self)
         self._ident = 0
         self._ephemeral = 49151
         self.gate: Gate | None = None  # access lists, NAT or a firewall
         self.decrement_ttl = True
+        self.groups: set[IPv4Address] = set()  # the multicast groups it listens to
+        self.protocols: dict[int, Callable[[IPv4, "Interface | None"], None]] = {}  # besides ICMP, TCP and UDP
+        self.v6 = IPv6Stack(self)
 
     # --- addresses and routes ---------------------------------------------
     @property
@@ -91,78 +87,27 @@ class IPStack:
         iface.address = new
         if new and iface.is_up:
             self.announce(iface)
+        self.device.addresses_changed()
 
     def announce(self, iface: Interface) -> None:
         """Gratuitous ARP: tell neighbours, and find anyone else using this address."""
-        if iface.ip:
+        if iface.ip and not iface.point_to_point:
             iface.send(BROADCAST_MAC, ETH_ARP,
                        Arp(ARP_REQUEST, iface.mac, iface.ip, Mac(0), iface.ip).encode())
 
-    def is_local(self, ip: IPv4Address) -> bool:
-        return ip in LOOPBACK_NET or any(i.ip == ip for i in self.interfaces)
-
-    def add_route(self, network: IPv4Network, next_hop: IPv4Address | None = None,
-                  interface: Interface | None = None, distance: int = 1, source: str = "S") -> None:
-        if next_hop is None and interface is None:
-            raise RouteError("A route needs a next hop or an outgoing interface")
-        if next_hop is not None and self.is_local(next_hop):
-            raise RouteError(f"{next_hop} is this device's own address, so it cannot be the next hop")
-        if not 1 <= distance <= 255:
-            raise RouteError(f"Distance {distance} is not between 1 and 255")
-        self.static_routes = [r for r in self.static_routes
-                              if (r.network, r.next_hop, r.interface) != (network, next_hop, interface)]
-        self.static_routes.append(Route(network, source, next_hop, interface, distance))
-
-    def remove_route(self, network: IPv4Network, next_hop: IPv4Address | None = None,
-                     source: str | None = None) -> None:
-        keep = [r for r in self.static_routes if r.network != network
-                or next_hop not in (None, r.next_hop) or source not in (None, r.source)]
-        if len(keep) == len(self.static_routes):
-            raise RouteError(f"There is no such route to {network}")
-        self.static_routes = keep
+    def is_local(self, ip: IP) -> bool:
+        if ip.version == 6:
+            return self.v6.is_local(ip)
+        return ip in LOOPBACK_NET or any(i.ip == ip or ip in i.shared for i in self.device.interfaces.values())
 
     def connected(self) -> list[Route]:
         return [Route(i.address.network, "C", None, i) for i in self.interfaces if i.is_up]
 
-    def routes(self) -> list[Route]:
-        """The routes in use now: usable ones, at the best distance for each network."""
-        best: dict[IPv4Network, list[Route]] = {r.network: [r] for r in self.connected()}
-        for route in sorted(self.static_routes, key=lambda r: r.distance):
-            if not self._resolve(route) or route.distance >= 255:
-                continue
-            current = best.setdefault(route.network, [])
-            if not current or current[0].distance == route.distance:
-                current.append(route)
-        return sorted((r for group in best.values() for r in group),
-                      key=lambda r: (int(r.network.network_address), r.network.prefixlen))
-
-    def _resolve(self, route: Route, depth: int = 0) -> tuple[Interface, IPv4Address | None] | None:
-        """The interface and neighbour a route leads to, following next hops through other routes."""
-        if route.interface:
-            return (route.interface, route.next_hop) if route.interface.is_up else None
-        if route.next_hop is None or depth > 8:
-            return None
-        options = [r for r in self.connected() + self.static_routes
-                   if r is not route and route.next_hop in r.network and r.network.prefixlen > 0]
-        for option in sorted(options, key=lambda r: (-r.network.prefixlen, r.distance)):
-            if option.source == "C":
-                return option.interface, route.next_hop
-            found = self._resolve(option, depth + 1)
-            if found:
-                return found[0], found[1] or route.next_hop
-        return None
-
-    def lookup(self, dst: IPv4Address) -> tuple[Interface, IPv4Address]:
-        """Longest prefix match: the outgoing interface and the neighbour to send to."""
-        matches = [r for r in self.routes() if dst in r.network]
-        for route in sorted(matches, key=lambda r: (-r.network.prefixlen, r.distance)):
-            found = self._resolve(route)
-            if found:
-                return found[0], found[1] or dst
-        raise NoRouteError(f"{self.device.name} has no route to {dst}", device=self.device.name, dst=dst)
-
     # --- sending -----------------------------------------------------------
-    def source_for(self, dst: IPv4Address) -> IPv4Address:
+    def source_for(self, dst: IP) -> IP:
+        """The address this device would send from."""
+        if dst.version == 6:
+            return self.v6.source_for(dst)
         if self.is_local(dst):
             return dst
         iface = self.lookup(dst)[0]
@@ -170,17 +115,23 @@ class IPStack:
             raise NoSourceAddressError(f"{iface.name} has no IP address")
         return iface.ip
 
-    def send(self, proto: int, payload: bytes, dst: IPv4Address, *, src: IPv4Address | None = None,
+    def send(self, proto: int, payload: bytes, dst: IP, *, src: IP | None = None,
              ttl: int | None = None, dont_fragment: bool = False,
-             interface: Interface | None = None, dscp: int = 0) -> None:
-        """Send from this device. Raises NetworkError when it cannot leave at all."""
+             interface: Interface | None = None, dscp: int = 0, mac: Mac | None = None) -> None:
+        """Send from this device. Raises NetworkError when it cannot leave at all.
+
+        ``mac`` is another source MAC address for multicasts, as routers that share a gateway address need.
+        """
+        if dst.version == 6:
+            self.v6.send(proto, payload, dst, src=src, ttl=ttl, interface=interface, dscp=dscp)
+            return
         if len(payload) > 65515:
             raise MessageTooLongError(f"{len(payload)} bytes do not fit in one IPv4 packet")
         self._ident = (self._ident + 1) & 0xFFFF
         packet = IPv4(src or UNSPECIFIED, dst, proto, payload, self.ttl if ttl is None else ttl,
                       self._ident, dont_fragment, dscp=dscp)
         if interface is not None:  # broadcast out of a chosen interface, as DHCP needs
-            self._transmit(replace(packet, src=src or interface.ip or UNSPECIFIED), interface, dst)
+            self._transmit(replace(packet, src=src or interface.ip or UNSPECIFIED), interface, dst, mac)
         elif self.is_local(dst):
             self.device.clock.after(0.00001, self._deliver, replace(packet, src=src or dst), None)
         else:
@@ -194,12 +145,22 @@ class IPStack:
         except NetworkError as exc:
             self.drop(str(exc), dst=dst)
 
-    def _transmit(self, packet: IPv4, iface: Interface, hop: IPv4Address) -> None:
+    def _transmit(self, packet: IPv4, iface: Interface, hop: IPv4Address, mac: Mac | None = None) -> None:
+        if isinstance(iface, Null):
+            self.drop("routed to Null0", packet)
+            self.send_icmp_error(packet, Icmp(Icmp.UNREACHABLE, Icmp.HOST))
+            return
         if packet.size > iface.mtu and packet.dont_fragment:
             self.drop("too big and must not be fragmented", packet)
             self.send_icmp_error(packet, Icmp(Icmp.UNREACHABLE, Icmp.FRAG_NEEDED, 0, iface.mtu))
             return
         for part in packet.fragments(iface.mtu):
+            if iface.point_to_point:
+                iface.send(BROADCAST_MAC, ETH_IPV4, part.encode())
+                continue
+            if packet.dst.is_multicast:
+                iface.send(group_mac(packet.dst), ETH_IPV4, part.encode(), mac)
+                continue
             if packet.dst == LIMITED_BROADCAST or (
                     iface.address and iface.address.network.prefixlen < 31
                     and packet.dst == iface.address.network.broadcast_address):
@@ -261,7 +222,8 @@ class IPStack:
                 iface.send(arp.sender_mac, ETH_ARP, Arp(
                     ARP_REPLY, iface.mac, iface.ip, arp.sender_mac, arp.sender_ip).encode())
             return
-        for_us = arp.target_ip == iface.ip or (
+        shared = next((mac for mac, ip in iface.virtual.items() if ip == arp.target_ip), None)
+        for_us = arp.target_ip == iface.ip or shared is not None or (
             self.gate is not None and arp.target_ip != arp.sender_ip and self.gate.answers_for(arp.target_ip, iface))
         key = (iface, arp.sender_ip)
         if arp.sender_ip in iface.address.network and (
@@ -274,7 +236,7 @@ class IPStack:
                                      mac=arp.sender_mac)
         if for_us and arp.op == ARP_REQUEST:
             iface.send(arp.sender_mac, ETH_ARP, Arp(
-                ARP_REPLY, iface.mac, arp.target_ip, arp.sender_mac, arp.sender_ip).encode())
+                ARP_REPLY, shared or iface.mac, arp.target_ip, arp.sender_mac, arp.sender_ip).encode(), shared)
         if key in self._arp_waiting and key in self.arp_table:
             waiting, timer = self._arp_waiting.pop(key)
             timer.cancel()
@@ -295,6 +257,7 @@ class IPStack:
             self.announce(iface)
         else:
             self._forget(iface)
+        self.v6.interface_changed(iface)
 
     def reset(self) -> None:
         """Lose everything a power cut would lose."""
@@ -303,6 +266,7 @@ class IPStack:
         for _, timer in self._fragments.values():
             timer.cancel()
         self._fragments.clear()
+        self.v6.reset()
         self.tcp.reset()
         if self.gate:
             self.gate.reset()
@@ -315,6 +279,8 @@ class IPStack:
                 self._receive_arp(iface, payload)
             elif ethertype == ETH_IPV4:
                 self._receive_ip(iface, IPv4.decode(payload), broadcast)
+            elif ethertype == ETH_IPV6:
+                self.v6.receive(iface, IPv6.decode(payload))
         except PacketDecodeError as exc:
             self.drop(str(exc))
 
@@ -330,7 +296,7 @@ class IPStack:
             if allowed is None:
                 return
             to_all, packet = to_all and allowed.dst == packet.dst, allowed
-        if to_all or self.is_local(packet.dst):
+        if to_all or self.is_local(packet.dst) or packet.dst in self.groups:
             self._deliver(packet, iface)
         elif broadcast or packet.dst.is_multicast:
             self.drop("not for this device", packet)
@@ -365,11 +331,11 @@ class IPStack:
                          in_interface=came_in.name, out_interface=iface.name)
         self._transmit(packet, iface, hop)
 
-    def whole(self, packet: IPv4) -> IPv4 | None:
+    def whole(self, packet: Any) -> Any:
         """The packet itself, or the complete one once the last of its fragments is here."""
         return self._reassemble(packet) if packet.is_fragment else packet
 
-    def _reassemble(self, packet: IPv4) -> IPv4 | None:
+    def _reassemble(self, packet: Any) -> Any:
         key = (packet.src, packet.dst, packet.proto, packet.ident)
         if key not in self._fragments:
             self._fragments[key] = ({}, self.device.clock.after(
@@ -392,7 +358,7 @@ class IPStack:
         parts, _ = self._fragments.pop(key)
         self.drop("fragments went missing", next(iter(parts.values())))
 
-    def _deliver(self, packet: IPv4, iface: Interface | None) -> None:
+    def _deliver(self, packet: "IPv4 | IPv6", iface: Interface | None) -> None:
         if not self.device.powered:
             return
         whole = self.whole(packet)
@@ -406,6 +372,8 @@ class IPStack:
                 self._receive_udp(packet, iface)
             elif packet.proto == TCP:
                 self.tcp.receive(packet, TcpSegment.decode(packet.payload, packet.src, packet.dst))
+            elif packet.proto in self.protocols:
+                self.protocols[packet.proto](packet, iface)
         except PacketDecodeError as exc:
             self.drop(str(exc), packet)
 
@@ -435,13 +403,17 @@ class IPStack:
                 original = IPv4.decode(icmp.payload, quoted=True)
             except PacketError:
                 return
-            sport = int.from_bytes(original.payload[:2], "big")
-            if original.proto == UDP and sport in self.udp_sockets:
-                socket = self.udp_sockets[sport]
-                if socket.on_error:
-                    socket.on_error(icmp, packet.src)
-            elif original.proto == TCP:
-                self.tcp.receive_error(icmp, original)
+            self.error_for(icmp, original, packet.src)
+
+    def error_for(self, icmp: Any, original: Any, who: IP) -> None:
+        """Pass an ICMP error of either kind to the conversation it is about."""
+        sport = int.from_bytes(original.payload[:2], "big")
+        if original.proto == UDP and sport in self.udp_sockets:
+            socket = self.udp_sockets[sport]
+            if socket.on_error:
+                socket.on_error(icmp, who)
+        elif original.proto == TCP:
+            self.tcp.receive_error(icmp, original)
 
     # --- UDP ---------------------------------------------------------------
     def ephemeral_port(self, used: Callable[[int], bool]) -> int:
@@ -468,26 +440,31 @@ class IPStack:
         self.udp_sockets[port] = UdpSocket(self, port, handler, on_error)
         return self.udp_sockets[port]
 
-    def send_udp(self, sport: int, data: bytes, dst: IPv4Address, dport: int, *,
-                 src: IPv4Address | None = None, interface: Interface | None = None,
-                 ttl: int | None = None, dscp: int = 0) -> None:
+    def send_udp(self, sport: int, data: bytes, dst: IP, dport: int, *,
+                 src: IP | None = None, interface: Interface | None = None,
+                 ttl: int | None = None, dscp: int = 0, mac: Mac | None = None) -> None:
         if len(data) > 65507:
             raise MessageTooLongError(f"{len(data)} bytes do not fit in one UDP datagram")
         if src is None:
-            src = (interface.ip or UNSPECIFIED) if interface else self.source_for(dst)
-        self.send(UDP, UdpDatagram(sport, dport, data).encode(src, dst), dst, src=src, ttl=ttl,
-                  interface=interface, dscp=dscp)
+            src = (interface.ip or UNSPECIFIED) if interface and dst.version == 4 else self.source_for(dst)
+        self.send(UDP, UdpDatagram(sport, dport, data).encode(src, without_zone(dst)), dst, src=src, ttl=ttl,
+                  interface=interface, dscp=dscp, mac=mac)
 
-    def _receive_udp(self, packet: IPv4, iface: Interface | None) -> None:
+    def _receive_udp(self, packet: Any, iface: Interface | None) -> None:
         datagram = UdpDatagram.decode(packet.payload, packet.src, packet.dst)
+        if datagram.dport == 67 and self.device.relay_dhcp(datagram, packet, iface):
+            return
         socket = self.udp_sockets.get(datagram.dport)
         if socket:
             socket.handler(datagram.payload, packet.src, datagram.sport, iface)
         elif self.is_local(packet.dst):
             self.drop(f"nothing is listening on UDP port {datagram.dport}", packet)
-            self.send_icmp_error(packet, Icmp(Icmp.UNREACHABLE, Icmp.PORT), packet.dst)
+            if packet.dst.version == 6:
+                self.v6.send_error(packet, Icmp6(Icmp6.UNREACHABLE, Icmp6.PORT), packet.dst)
+            else:
+                self.send_icmp_error(packet, Icmp(Icmp.UNREACHABLE, Icmp.PORT), packet.dst)
 
-    def drop(self, reason: str, packet: IPv4 | None = None, dst: IPv4Address | None = None) -> None:
+    def drop(self, reason: str, packet: "IPv4 | IPv6 | None" = None, dst: IP | None = None) -> None:
         data: dict[str, Any] = {"reason": reason}
         if packet:
             data.update(src=packet.src, dst=packet.dst, proto=packet.proto, ttl=packet.ttl)

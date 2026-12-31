@@ -9,9 +9,10 @@ import re
 import shlex
 from typing import TYPE_CHECKING, Callable
 
-from ..addresses import Mac, is_ip, to_ip, to_network
+from ..addresses import Mac, endpoint, is_any, to_any_network, to_ip, to_ip6, to_network
 from ..errors import (SpectreError, DhcpError, DhcpTimeoutError, DnsError, DnsNotConfiguredError,
                       DnsServerError, DnsTimeoutError, NameNotFoundError, NetworkError, NoRouteError,
+                      NoSourceAddressError,
                       TcpRefusedError, TerminalError, TransportError, UnknownCommandError)
 from ..interfaces import Interface, Port
 from ..packets.dns import TYPES
@@ -62,15 +63,19 @@ class HostTerminal(Terminal):
 
     def __init__(self, device: "PC") -> None:
         super().__init__(device)
+        self._family: int | None = None  # 4 or 6 after "ip -4" or "ip -6"
         self.commands: dict[str, tuple[Callable[[list[str]], str], str]] = {
             "ping": (self._ping, "send echo requests to a host"),
+            "ping6": (lambda args: self._ping(["-6", *args]), "the same over IPv6"),
             "traceroute": (self._traceroute, "show the path to a host"),
             "tracert": (self._tracert, "the same, Windows style"),
-            "ip": (self._ip, "show or change addresses, links, routes and neighbours"),
+            "traceroute6": (lambda args: self._traceroute(["-6", *args]), "traceroute over IPv6"),
+            "ip": (self._ip, "show or change addresses, links, routes and neighbours (-6 for IPv6)"),
             "ifconfig": (self._ifconfig, "show or change interfaces"),
             "ipconfig": (self._ipconfig, "show interfaces, Windows style (/all /renew /release /flushdns)"),
             "dhclient": (self._dhclient, "get an address by DHCP (-r to release)"),
             "arp": (self._arp, "show the IP to MAC table (-a), or delete an entry (-d)"),
+            "netsh": (self._netsh, "netsh interface ipv6 show neighbors"),
             "route": (self._route, "show the routing table"),
             "netstat": (self._netstat, "show connections and listening ports (-r for routes)"),
             "ss": (self._netstat, "the same as netstat"),
@@ -130,9 +135,13 @@ class HostTerminal(Terminal):
             return f"{name}: {exc.message}"
 
     # --- reachability ------------------------------------------------------
-    def _lookup(self, name: str) -> object:
+    @staticmethod
+    def _version(opts: dict[str, str]) -> int | None:
+        return 6 if "6" in opts else 4 if "4" in opts else None
+
+    def _lookup(self, name: str, version: int | None = None) -> object:
         try:
-            return self.device.resolve(name)
+            return self.device.resolve(name, version)
         except NameNotFoundError:
             raise TerminalError(f"{name}: Name or service not known") from None
         except DnsError:
@@ -147,7 +156,8 @@ class HostTerminal(Terminal):
             args = [("-c" if a == "-n" else a) for a in args]
         elif "-n" in args:
             args = [a for a in args if a != "-n"]
-        opts, rest = _options(args, "csitWMI", "4")
+        opts, rest = _options([a for a in args if a not in ("-4", "-6")], "csitWMI", "")
+        opts.update({a[1]: "" for a in args if a in ("-4", "-6")})
         if len(rest) != 1:
             raise UsageError("usage error: Destination address required")
         count = _whole(opts.get("c", "4"), "ping", 1, 10000)
@@ -158,13 +168,15 @@ class HostTerminal(Terminal):
         except ValueError:
             raise UsageError(f"bad timing interval: '{opts['i']}'") from None
         wait = float(_whole(opts["W"], "ping", 1, 3600)) if "W" in opts else 10.0
-        target = self._lookup(rest[0])
+        target = self._lookup(rest[0], self._version(opts))
+        v6 = target.version == 6
         try:
             result = self.device.ping(target, count, size=size, ttl=ttl, interval=interval, timeout=wait,
                                       dont_fragment=opts.get("M") == "do")
-        except NoRouteError:
+        except (NoRouteError, NoSourceAddressError):
             return "ping: connect: Network is unreachable"
-        lines = [f"PING {rest[0]} ({target}) {size}({size + 28}) bytes of data."]
+        lines = [f"PING {rest[0]}({target}) {size} data bytes" if v6 else
+                 f"PING {rest[0]} ({target}) {size}({size + 28}) bytes of data."]
         for reply in result.replies:
             if reply.ok:
                 lines.append(f"{size + 8} bytes from {reply.source}: icmp_seq={reply.seq} ttl={reply.ttl} "
@@ -192,18 +204,21 @@ class HostTerminal(Terminal):
         return f"{ms:.3f}" if ms < 1 else f"{ms:.2f}" if ms < 10 else f"{ms:.1f}" if ms < 100 else f"{ms:.0f}"
 
     def _ping_windows(self, args: list[str]) -> str:
-        opts, rest = _options([a.lower() if a[:1] in "-/" else a for a in args], "nliwc", "tfa4")
+        opts, rest = _options(
+            [a.lower() if a[:1] in "-/" else a for a in args if a not in ("-4", "-6")], "nliwc", "tfa"
+        )
+        opts.update({a[1]: "" for a in args if a in ("-4", "-6")})
         if len(rest) != 1:
-            return "\nUsage: ping [-n count] [-l size] [-i TTL] [-w timeout] [-f] target_name"
+            return "\nUsage: ping [-n count] [-l size] [-i TTL] [-w timeout] [-f] [-4] [-6] target_name"
         count = _whole(opts.get("n", opts.get("c", "4")), "ping", 1, 10000)
         size = _whole(opts.get("l", "32"), "ping", 0, 65500)
         ttl = _whole(opts["i"], "ping", 1, 255) if "i" in opts else None
         wait = _whole(opts.get("w", "4000"), "ping", 1, 3600000) / 1000
         try:
-            target = self.device.resolve(rest[0])
+            target = self.device.resolve(rest[0], self._version(opts))
         except DnsError:
             return (f"Ping request could not find host {rest[0]}. Please check the name and try again.")
-        label = f"{rest[0]} [{target}]" if not is_ip(rest[0]) else str(target)
+        label = f"{rest[0]} [{target}]" if not is_any(rest[0]) else str(target)
         lines = ["", f"Pinging {label} with {size} bytes of data:"]
         try:
             replies = self.device.ping(target, count, size=size, ttl=ttl, timeout=wait, interval=1.0,
@@ -215,7 +230,8 @@ class HostTerminal(Terminal):
             if reply.ok:
                 ms = round((reply.rtt or 0) * 1000)
                 time = f"time={ms}ms" if ms else "time<1ms"
-                lines.append(f"Reply from {reply.source}: bytes={size} {time} TTL={reply.ttl}")
+                lines.append(f"Reply from {reply.source}: {time}" if target.version == 6 else
+                             f"Reply from {reply.source}: bytes={size} {time} TTL={reply.ttl}")
             elif reply.status == "too_big":
                 lines.append("Packet needs to be fragmented but DF set.")
             elif reply.status == "no_route":
@@ -251,11 +267,12 @@ class HostTerminal(Terminal):
         return names
 
     def _traceroute(self, args: list[str]) -> str:
-        opts, rest = _options(args, "mqw", "nI4")
+        opts, rest = _options([a for a in args if a not in ("-4", "-6")], "mqw", "nI")
+        opts.update({a[1]: "" for a in args if a in ("-4", "-6")})
         if len(rest) != 1:
             raise UsageError("Specify \"host\" missing argument.")
         hops = _whole(opts.get("m", "30"), "traceroute", 1, 255)
-        target = self._lookup(rest[0])
+        target = self._lookup(rest[0], self._version(opts))
         try:
             trace = self.device.traceroute(
                 target, max_hops=hops, probes=_whole(opts.get("q", "3"), "traceroute", 1, 10),
@@ -263,7 +280,9 @@ class HostTerminal(Terminal):
         except NetworkError:
             return "connect: Network is unreachable"
         names = {} if "n" in opts else self._trace_names(trace)
-        lines = [f"traceroute to {rest[0]} ({target}), {hops} hops max, 60 byte packets"]
+        lines = [
+            f"traceroute to {rest[0]} ({target}), {hops} hops max, {80 if target.version == 6 else 60} byte packets"
+        ]
         for hop in trace.hops:
             parts, last = [], None
             for probe in hop.probes:
@@ -279,15 +298,16 @@ class HostTerminal(Terminal):
         return "\n".join(lines)
 
     def _tracert(self, args: list[str]) -> str:
-        opts, rest = _options(args, "hw", "d4")
+        opts, rest = _options([a for a in args if a not in ("-4", "-6")], "hw", "d")
+        opts.update({a[1]: "" for a in args if a in ("-4", "-6")})
         if len(rest) != 1:
             return "\nUsage: tracert [-d] [-h maximum_hops] [-w timeout] target_name"
         hops = _whole(opts.get("h", "30"), "tracert", 1, 255)
         try:
-            target = self.device.resolve(rest[0])
+            target = self.device.resolve(rest[0], self._version(opts))
         except DnsError:
             return f"Unable to resolve target system name {rest[0]}."
-        label = f"{rest[0]} [{target}]" if not is_ip(rest[0]) else str(target)
+        label = f"{rest[0]} [{target}]" if not is_any(rest[0]) else str(target)
         lines = ["", f"Tracing route to {label}", f"over a maximum of {hops} hops:", ""]
         try:
             trace = self.device.traceroute(target, max_hops=hops, method="icmp",
@@ -312,13 +332,16 @@ class HostTerminal(Terminal):
         return [self.device.interface(n) for n in names] if names else list(self.device.interfaces.values())
 
     def _ip(self, args: list[str]) -> str:
-        args = [a for a in args if a not in ("-4", "-br", "-c")]
+        self._family = 6 if "-6" in args else 4 if "-4" in args else None
+        args = [a for a in args if a not in ("-4", "-6", "-br", "-c")]
         kinds = {"address": self._ip_addr, "link": self._ip_link, "route": self._ip_route,
                  "neighbour": self._ip_neigh, "neighbor": self._ip_neigh}
         words = [k for k in kinds if args and k.startswith(args[0])]
         if not words:
             if args:
-                raise UsageError(f'Object "{args[0]}" is unknown, try "ip address", "ip link", "ip route" or "ip neigh".')
+                raise UsageError(
+                    f'Object "{args[0]}" is unknown, try "ip address", "ip link", "ip route" or "ip neigh".'
+                )
             return "Usage: ip { address | link | route | neigh } [ COMMAND ]"
         rest = args[1:]
         if rest and rest[0] in ("show", "list", "sh", "ls"):
@@ -335,7 +358,11 @@ class HostTerminal(Terminal):
             if name is None or (args[0] != "flush" and len(args) < 4):
                 raise UsageError('"dev" argument is required, as in: ip addr add 10.0.1.10/24 dev eth0')
             iface = self.device.interface(name)
-            if args[0] == "add":
+            if args[0] != "flush" and ":" in args[1]:
+                (self.device.add_ip6 if args[0] == "add" else self.device.remove_ip6)(name, args[1])
+            elif args[0] == "flush" and self._family == 6:
+                self.device.stack.v6.remove_address(iface)
+            elif args[0] == "add":
                 if iface.address:
                     raise TerminalError(f"{name} already has {iface.address}; remove it first "
                                         "(one address per interface)")
@@ -351,7 +378,8 @@ class HostTerminal(Terminal):
             out += ["1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000",
                     "    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00"]
             if not link_only:
-                out += ["    inet 127.0.0.1/8 scope host lo", "       valid_lft forever preferred_lft forever"]
+                out += ["    inet 127.0.0.1/8 scope host lo", "       valid_lft forever preferred_lft forever",
+                        "    inet6 ::1/128 scope host", "       valid_lft forever preferred_lft forever"]
             if names:
                 return "\n".join(out)
         for number, i in enumerate(self.device.interfaces.values(), 2):
@@ -363,15 +391,31 @@ class HostTerminal(Terminal):
             out += [f"{number}: {i.name}: <{flags}> mtu {i.mtu} qdisc fq_codel state "
                     f"{'UP' if i.is_up else 'DOWN'} group default qlen 1000",
                     f"    link/ether {i.mac} brd ff:ff:ff:ff:ff:ff"]
-            if i.address and not link_only:
+            if i.address and not link_only and self._family != 6:
                 client = self.device.dhcp_clients.get(i.name)
                 dynamic = " dynamic" if client else ""
                 life = f"{max(0, round(client.expires - self.device.clock.now))}sec" if client else "forever"
-                out += [f"    inet {i.address} brd {i.address.network.broadcast_address} scope global{dynamic} {i.name}",
-                        f"       valid_lft {life} preferred_lft {life}"]
+                out += [
+                    f"    inet {i.address} brd {i.address.network.broadcast_address} scope global{dynamic} {i.name}",
+                    f"       valid_lft {life} preferred_lft {life}",
+                ]
+            if not link_only and self._family != 4:
+                out += self._inet6(i)
         if names and not out:
             raise TerminalError(f'Device "{names[0]}" does not exist.')
         return "\n".join(out)
+
+    def _inet6(self, iface: Interface) -> list[str]:
+        out, v6, now = [], self.device.stack.v6, self.device.clock.now
+        link = v6.links.get(iface)
+        for a in [*iface.v6.addresses, *([link] if link else [])]:
+            flags = {"tentative": " tentative", "duplicate": " tentative dadfailed"}.get(a.state, "")
+            flags = " dynamic" * (a.origin == "auto") + flags
+            lives = ["forever" if t is None else f"{max(0, round(t - now))}sec"
+                     for t in (a.valid_until, a.preferred_until)]
+            out += [f"    inet6 {a} scope {'link' if a.ip.is_link_local else 'global'}{flags}",
+                    f"       valid_lft {lives[0]} preferred_lft {lives[1]}"]
+        return out
 
     def _ip_link(self, args: list[str]) -> str:
         if args and args[0] == "set":
@@ -387,6 +431,8 @@ class HostTerminal(Terminal):
 
     def _ip_route(self, args: list[str]) -> str:
         stack = self.device.stack
+        if self._family == 6 or any(":" in a for a in args):
+            return self._ip6_route(args)
         if args and args[0] in ("add", "del", "delete", "replace"):
             if len(args) < 2:
                 raise UsageError("use: ip route add NETWORK via GATEWAY")
@@ -422,18 +468,82 @@ class HostTerminal(Terminal):
                 out.append(f"{where} via {r.next_hop} dev {found[0].name if found else '?'}{dhcp}")
         return "\n".join(out)
 
+    def _ip6_route(self, args: list[str]) -> str:
+        v6 = self.device.stack.v6
+        if args and args[0] in ("add", "del", "delete", "replace"):
+            if len(args) < 2:
+                raise UsageError("use: ip -6 route add NETWORK via GATEWAY [dev DEVICE]")
+            network = "::/0" if args[1] == "default" else args[1] if "/" in args[1] else args[1] + "/128"
+            via, dev = self._after(args, "via"), self._after(args, "dev")
+            if via and dev and "%" not in via and to_ip6(via).is_link_local:
+                via += f"%{dev}"
+            if args[0].startswith("del"):
+                self.device.remove_route(network, via)
+                return ""
+            if via is None:
+                raise UsageError("use: ip -6 route add NETWORK via GATEWAY [dev DEVICE]")
+            if any(r.network == to_any_network(network) for r in v6.static_routes):
+                if args[0] == "add":
+                    raise TerminalError("RTNETLINK answers: File exists")
+                self.device.remove_route(network)
+            self.device.add_route(network, via)
+            return ""
+        if args and args[0] == "get" and len(args) > 1:
+            ip = to_ip6(args[1])
+            iface, hop = v6.lookup(ip)
+            via = f" via {hop}" if hop != ip else ""
+            return f"{ip} from ::{via} dev {iface.name} src {v6.source_for(ip)} metric 1024"
+        out = []
+        for r in v6.routes():
+            if r.source == "C":
+                proto = "ra" if (r.interface, r.network) in v6.on_link else "kernel"
+                out.append(f"{r.network} dev {r.interface.name} proto {proto} metric 256")
+            else:
+                found = v6._resolve(r)
+                out.append(f"{'default' if r.network.prefixlen == 0 else r.network} via {r.next_hop} "
+                           f"dev {found[0].name if found else '?'}" + " proto ra" * (r.source == "RA") + " metric 1024")
+        out += [f"fe80::/64 dev {i.name} proto kernel metric 256" for i in v6.links]
+        return "\n".join(sorted(out, key=lambda line: line.startswith("default")))
+
+    def _neighbours6(self) -> list[tuple]:
+        now = self.device.clock.now
+        return [(i, ip, n, "PERMANENT" if n.static else "PROBE" if n.probes else "DELAY" if n.timer else
+                 "REACHABLE" if now - n.confirmed <= 30 else "STALE")
+                for (i, ip), n in self.device.stack.v6.neighbours.items()]
+
+    def _netsh(self, args: list[str]) -> str:
+        words = [a.lower() for a in args]
+        if len(words) != 4 or not all(full.startswith(w) and len(w) > 2 for w, full in zip(
+                words, ("interface", "ipv6", "show", "neighbors"))):
+            raise UsageError("use: netsh interface ipv6 show neighbors")
+        out = []
+        for number, i in enumerate(self.device.interfaces.values(), 1):
+            rows = [("Internet Address", "Physical Address", "Type"), ("-" * 44, "-" * 17, "-" * 11)]
+            rows += [(ip, n.mac.windows.lower(), state.capitalize() + (" (Router)" if n.router else ""))
+                     for j, ip, n, state in self._neighbours6() if j is i]
+            out += ["", f"Interface {number}: {self._adapter(i)}", "", table(rows, (46, 19, 20))]
+        return "\n".join(out)
+
     def _neighbours(self) -> list[tuple]:
         stack, now = self.device.stack, self.device.clock.now
-        return [(i, ip, e) for (i, ip), e in stack.arp_table.items() if e.static or now - e.updated <= stack.arp_timeout]
+        return [
+            (i, ip, e) for (i, ip), e in stack.arp_table.items() if e.static or now - e.updated <= stack.arp_timeout
+        ]
 
     def _ip_neigh(self, args: list[str]) -> str:
         if args and args[0] == "flush":
-            self.device.stack.arp_table.clear()
+            if self._family != 6:
+                self.device.stack.arp_table.clear()
+            if self._family != 4:
+                self.device.stack.v6.clear_neighbours()
             return ""
         now = self.device.clock.now
-        return "\n".join(f"{ip} dev {i.name} lladdr {e.mac} "
-                         f"{'PERMANENT' if e.static else 'REACHABLE' if now - e.updated < 30 else 'STALE'}"
-                         for i, ip, e in self._neighbours())
+        out = [f"{ip} dev {i.name} lladdr {e.mac} "
+               f"{'PERMANENT' if e.static else 'REACHABLE' if now - e.updated < 30 else 'STALE'}"
+               for i, ip, e in self._neighbours()] if self._family != 6 else []
+        out += [f"{ip} dev {i.name} lladdr {n.mac}" + " router" * n.router + f" {state}"
+                for i, ip, n, state in self._neighbours6()] if self._family != 4 else []
+        return "\n".join(out)
 
     def _ifconfig(self, args: list[str]) -> str:
         args = [a for a in args if a != "-a"]
@@ -457,6 +567,10 @@ class HostTerminal(Terminal):
             if i.address:
                 out.append(f"        inet {i.ip}  netmask {i.address.netmask}  "
                            f"broadcast {i.address.network.broadcast_address}")
+            v6 = self.device.stack.v6
+            for a in v6.usable(i) if i.is_up else []:
+                scope = "0x20<link>" if a.ip.is_link_local else "0x0<global>"
+                out.append(f"        inet6 {a.ip}  prefixlen {a.prefix}  scopeid {scope}")
             c = i.counters
             out += [f"        ether {i.mac}  txqueuelen 1000  (Ethernet)",
                     f"        RX packets {c['rx_packets']}  bytes {c['rx_bytes']}",
@@ -514,14 +628,21 @@ class HostTerminal(Terminal):
                         field("Physical Address", i.mac.windows), field("DHCP Enabled", "Yes" if client else "No")]
             if not i.is_up:
                 continue
+            v6 = d.stack.v6
+            for a in v6.usable(i):
+                out.append(field("Link-local IPv6 Address" if a.ip.is_link_local else "IPv6 Address", a.ip))
             if i.address:
                 out += [field("IPv4 Address", i.ip), field("Subnet Mask", i.address.netmask)]
             if what == "all" and client and client.lease:
                 out.append(field("DHCP Server", client.server))
-            out.append(field("Default Gateway", self._gateway_for(i)))
-            if what == "all" and d.resolver.servers:
-                out += [field("DNS Servers", d.resolver.servers[0]),
-                        *(" " * 39 + str(s) for s in d.resolver.servers[1:])]
+            gateways = [str(r.next_hop) for r in v6.routes() if r.network.prefixlen == 0 and r.next_hop
+                        and (v6._resolve(r) or [None])[0] is i]
+            gateways += [g for g in [self._gateway_for(i)] if g]
+            out.append(field("Default Gateway", gateways[0] if gateways else ""))
+            out += [" " * 39 + g for g in gateways[1:]]
+            servers = d.resolver.servers + v6.dns
+            if what == "all" and servers:
+                out += [field("DNS Servers", servers[0]), *(" " * 39 + str(s) for s in servers[1:])]
         return "\n".join(out)
 
     def _adapter(self, iface: Interface) -> str:
@@ -600,6 +721,9 @@ class HostTerminal(Terminal):
 
     def _route(self, args: list[str]) -> str:
         words = [a.lower() for a in args if a.lower() not in ("-n", "print", "-4")]
+        if "-6" in words:
+            self._family = 6
+            return self._ip6_route([])
         if words and words[0] in ("add", "del", "delete"):
             raise UsageError('use "ip route add NETWORK via GATEWAY" to change routes')
         stack = self.device.stack
@@ -624,7 +748,7 @@ class HostTerminal(Terminal):
             return self._route([])
         tcp = self.device.stack.tcp
         rows: list[tuple] = [("tcp", f"0.0.0.0:{port}", "0.0.0.0:*", "LISTEN") for port in sorted(tcp.listeners)]
-        rows += [("tcp", f"{c.local[0]}:{c.local[1]}", f"{c.remote[0]}:{c.remote[1]}", c.state)
+        rows += [("tcp6" if c.local[0].version == 6 else "tcp", endpoint(*c.local), endpoint(*c.remote), c.state)
                  for c in tcp.connections.values()]
         rows += [("udp", f"0.0.0.0:{port}", "0.0.0.0:*", "") for port in sorted(self.device.stack.udp_sockets)]
         if self.windows:
@@ -643,12 +767,13 @@ class HostTerminal(Terminal):
     def _server(self, name: str | None) -> str:
         if name:
             return str(self.device.resolve(name))
-        if not self.device.resolver.servers:
+        servers = self.device.resolver.servers + self.device.stack.v6.dns
+        if not servers:
             raise DnsNotConfiguredError("no DNS server is configured")
-        return str(self.device.resolver.servers[0])
+        return str(servers[0])
 
     def _nslookup(self, args: list[str]) -> str:
-        kind = "A"
+        kind = ""
         names = []
         for arg in args:
             found = re.fullmatch(r"[-/](?:query|type|q|querytype)=(\w+)", arg, re.IGNORECASE)
@@ -664,7 +789,8 @@ class HostTerminal(Terminal):
         except DnsNotConfiguredError:
             return "*** Default servers are not available" if self.windows else \
                 ";; communications error to 127.0.0.1#53: connection refused\n;; no servers could be reached"
-        reverse = is_ip(name)
+        reverse = is_any(name)
+        both, kind = not kind, kind or "A"
         if self.windows:
             head = f"Server:  UnKnown\nAddress:  {server}\n"
             try:
@@ -676,9 +802,14 @@ class HostTerminal(Terminal):
         asked = reverse_name(name) if reverse else name
         try:
             records = self.device.query(asked, "PTR" if reverse else kind, server)
+            if both and not reverse:
+                records += tuple(r for r in self.device.query(asked, "AAAA", server) if r.type == "AAAA")
         except DnsTimeoutError:
-            return "DNS request timed out.\n    timeout was 2 seconds.\n*** Request to UnKnown timed-out" \
-                if self.windows else f";; communications error to {server}#53: timed out\n;; no servers could be reached"
+            return (
+                "DNS request timed out.\n    timeout was 2 seconds.\n*** Request to UnKnown timed-out"
+                if self.windows
+                else f";; communications error to {server}#53: timed out\n;; no servers could be reached"
+            )
         except (NameNotFoundError, DnsServerError) as exc:
             code = "NXDOMAIN" if isinstance(exc, NameNotFoundError) else "SERVFAIL"
             return f"{head}\n*** UnKnown can't find {name}: Non-existent domain" if self.windows else \
@@ -688,9 +819,9 @@ class HostTerminal(Terminal):
         for r in records:
             if self.windows and r.type == "PTR":
                 out += [f"Name:    {r.value}", f"Address:  {name}"]
-            elif self.windows and r.type == "A":
+            elif self.windows and r.type in ("A", "AAAA"):
                 out += [f"Name:    {r.name}", f"Address:  {r.value}"]
-            elif r.type == "A":
+            elif r.type in ("A", "AAAA"):
                 out += [f"Name:\t{r.name}", f"Address: {r.value}"]
             else:
                 label = {"PTR": "name", "CNAME": "canonical name", "MX": "mail exchanger", "TXT": "text",
@@ -738,7 +869,7 @@ class HostTerminal(Terminal):
         if records:
             out.append(";; ANSWER SECTION:")
             for r in records:
-                value = f'"{r.value}"' if r.type == "TXT" else r.value + ("" if r.type == "A" else ".")
+                value = f'"{r.value}"' if r.type == "TXT" else r.value + ("" if r.type in ("A", "AAAA") else ".")
                 out.append(f"{r.name}.\t\t{r.ttl}\tIN\t{r.type}\t{value}")
             out.append("")
         return "\n".join([*out, f";; Query time: {round((self.device.clock.now - start) * 1000)} msec",
@@ -748,14 +879,21 @@ class HostTerminal(Terminal):
         if len(args) != 1:
             raise UsageError("use: host NAME or host ADDRESS")
         name = args[0]
-        asked, kind = (reverse_name(name), "PTR") if is_ip(name) else (name, "A")
+        asked, kind = (reverse_name(name), "PTR") if is_any(name) else (name, "A")
         try:
             records = self.device.query(asked, kind)
+            if kind == "A":
+                records += tuple(r for r in self.device.query(asked, "AAAA") if r.type == "AAAA")
         except NameNotFoundError:
             return f"Host {asked} not found: 3(NXDOMAIN)"
         except DnsError:
             return ";; communications error: timed out\n;; no servers could be reached"
-        verbs = {"A": "has address {}", "CNAME": "is an alias for {}.", "PTR": "domain name pointer {}."}
+        verbs = {
+            "A": "has address {}",
+            "AAAA": "has IPv6 address {}",
+            "CNAME": "is an alias for {}.",
+            "PTR": "domain name pointer {}.",
+        }
         return "\n".join(f"{r.name} {verbs.get(r.type, r.type + ' {}').format(r.value)}" for r in records) \
             or f"{name} has no {kind} record"
 
@@ -764,10 +902,10 @@ class HostTerminal(Terminal):
         urls = [a for a in args if not a.startswith("-")]
         if len(urls) != 1:
             return "curl: try 'curl http://host/path'"
-        found = re.fullmatch(r"(?:http://)?([^/:]+)(?::(\d+))?(/.*)?", urls[0])
+        found = re.fullmatch(r"(?:http://)?(\[[^]/]+\]|[^/:]+)(?::(\d+))?(/.*)?", urls[0])
         if not found:
             return "curl: (3) URL rejected: only http:// addresses are supported"
-        host, port = found.group(1), found.group(2) or "80"
+        host, port = found.group(1).strip("[]"), found.group(2) or "80"
         try:
             self.device.resolve(host)
         except DnsError:
@@ -825,7 +963,8 @@ class HostTerminal(Terminal):
         if not args:
             return self.device.hostname
         if args == ["-I"]:
-            return " ".join(str(i.ip) for i in self.device.stack.interfaces)
+            return " ".join(map(str, [*(i.ip for i in self.device.stack.interfaces),
+                                      *(ip for ip in self.device.ip6() if not ip.is_link_local)]))
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", args[0]):
             raise TerminalError("the specified hostname is invalid")
         self.device.hostname = args[0]
@@ -835,9 +974,16 @@ class HostTerminal(Terminal):
         path = args[0].replace("\\", "/").lower() if args else ""
         r = self.device.resolver
         if path.endswith("etc/hosts"):
-            return "\n".join(["127.0.0.1\tlocalhost", *(f"{ip}\t{name}" for name, ip in r.hosts.items())])
+            return "\n".join(
+                ["127.0.0.1\tlocalhost", *(f"{ip}\t{name}" for name, ip in [*r.hosts.items(), *r.hosts6.items()])]
+            )
         if path == "/etc/resolv.conf":
-            return "\n".join([*([f"search {r.domain}"] if r.domain else []), *(f"nameserver {s}" for s in r.servers)])
+            return "\n".join(
+                [
+                    *([f"search {r.domain}"] if r.domain else []),
+                    *(f"nameserver {s}" for s in r.servers + self.device.stack.v6.dns),
+                ]
+            )
         raise TerminalError(f"{args[0] if args else ''}: No such file or directory")
 
     def _uname(self, args: list[str]) -> str:

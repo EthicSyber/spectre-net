@@ -13,7 +13,7 @@ from ..firewall import TIMEOUTS, NetworkObject, Translate, connection_flags, dur
 from ..flows import PROTOCOLS, SYN
 from ..interfaces import Interface, Port, SubInterface
 from ..packets import ICMP, TCP, UDP, Icmp, IPv4, TcpSegment, UdpDatagram
-from . import show
+from . import show, show_routing
 from .base import table
 from .cisco import CiscoTerminal, error_text
 from .parser import Command
@@ -75,7 +75,7 @@ class FirewallTerminal(CiscoTerminal):
             Command("show arp", shown(arp)), Command("show nameif", shown(nameif)),
             Command("show interface", shown(interface)), Command("show interface <iface>", shown(interface)),
             Command("show interface ip brief", shown(show.ip_interface_brief)),
-            Command("show route", shown(show.ip_route)),
+            Command("show route", shown(show_routing.ip_route)),
             Command("show conn", shown(conn)), Command("show conn count", shown(conn_count)),
             Command("show xlate", shown(xlate)), Command("show nat", shown(nat)),
             Command("show access-list", shown(access_list)), Command("show access-list <word>", shown(access_list)),

@@ -27,7 +27,7 @@ NUMBERS = {"tcp": TCP, "udp": UDP}
 class Lan(Interface):
     """The router's own place on its built-in switch."""
 
-    def send(self, dst: Mac, ethertype: int, payload: bytes) -> None:
+    def send(self, dst: Mac, ethertype: int, payload: bytes, src: Mac | None = None) -> None:
         self.counters["tx_packets"] += 1
         self.device.switch(None, Ethernet(dst, self.mac, ethertype, payload))
 

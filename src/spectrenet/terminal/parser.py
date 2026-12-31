@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
 from typing import Any, Callable
 
 from ..addresses import Mac, is_ip, to_ip
 from ..access_lists import FIREWALL_TCP_PORTS, UDP_PORTS, is_number
-from ..errors import (InvalidMacError, AmbiguousCommandError, IncompleteCommandError, InvalidInputError)
+from ..errors import (InvalidMacError, AmbiguousCommandError, IncompleteCommandError, InvalidInputError,
+                      TerminalError)
 from ..interfaces import KINDS, full_name
 
 _KIND_WORDS = [k.lower() for k in KINDS]
@@ -74,6 +76,35 @@ def _zero(parse: Callable[[str], Any]) -> Callable[[str], Any]:
     return lambda text: parse("0.0.0.0" if text == "0" else text)
 
 
+def _wildcard(text: str) -> int:
+    """0.0.0.255 as a prefix length: OSPF writes masks the other way round."""
+    return _mask(str(IPv4Address(int(_ip(text)) ^ 0xFFFFFFFF)))
+
+
+def _area(text: str) -> IPv4Address:
+    return IPv4Address(_number(0, 4294967295)(text)) if text.isdigit() else _ip(text)
+
+
+def _cidr(text: str) -> IPv4Network:
+    if not re.fullmatch(r"[\d.]+/\d+", text):
+        raise ValueError
+    return IPv4Network(text)
+
+
+def _slash6(kind: Callable[..., Any], **options: Any) -> Callable[[str], Any]:
+    def parse(text: str) -> Any:
+        if "/" not in text or ":" not in text or "%" in text:
+            raise ValueError
+        return kind(text, **options)
+    return parse
+
+
+def _ip6(text: str) -> IPv6Address:
+    if ":" not in text or "%" in text:
+        raise ValueError
+    return IPv6Address(text)
+
+
 PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "ip": (_ip, "A.B.C.D"), "mask": (_mask, "A.B.C.D  mask"), "word": (str, "WORD"),
     "line": (str, "LINE"), "iface": (_interface, "Interface name"), "vlan": (_number(1, 4094), "<1-4094>"),
@@ -98,6 +129,17 @@ PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "pps": (_number(0, 10_000_000), "<0-10000000>  packets a second"), "tag": (_number(1, 720), "<1-720>  tag"),
     "button": (_number(1, 10), "<1-10>  button"),
     "size": (_number(36, 18024), "<36-18024>"),
+    "ip6": (_ip6, "X:X:X:X::X"), "net6": (_slash6(IPv6Interface), "X:X:X:X::X/<0-128>"),
+    "net6route": (_slash6(IPv6Network, strict=False), "X:X:X:X::X/<0-128>"),
+    "cidr": (_cidr, "A.B.C.D/nn"), "wildcard": (_wildcard, "A.B.C.D  wildcard bits"),
+    "area": (_area, "<0-4294967295>  area number or A.B.C.D"), "asn": (_number(1, 4294967295), "<1-4294967295>"),
+    "process": (_number(1, 65535), "<1-65535>"), "ospfcost": (_number(1, 65535), "<1-65535>  cost"),
+    "byte": (_number(0, 255), "<0-255>"), "vrid": (_number(1, 255), "<1-255>"), "rank": (_number(1, 254), "<1-254>"),
+    "trackid": (_number(1, 1000), "<1-1000>  track number"), "number": (_number(0, 4294967295), "<0-4294967295>"),
+    "weight": (_number(0, 65535), "<0-65535>  weight"), "paths": (_number(1, 32), "<1-32>"),
+    "seconds0": (_number(0, 65535), "<0-65535>  seconds"), "mbits": (_number(1, 4294967), "<1-4294967>  Mbit/s"),
+    "mtu6": (_number(1280, 1500), "<1280-1500>"), "rainterval": (_number(4, 1800), "<4-1800>  seconds"),
+    "ralifetime": (_number(0, 9000), "<0-9000>  seconds"),
 }
 
 
@@ -122,12 +164,15 @@ class Token:
     column: int
 
 
-def tokenize(line: str) -> list[Token]:
-    """Split into words, joining "gig 0/1" into one interface name."""
+def tokenize(line: str, virtual: bool = False) -> list[Token]:
+    """Split into words, joining "gig 0/1" into one interface name, and with ``virtual`` "tunnel 0" too."""
     tokens = [Token(m.group(), m.start()) for m in re.finditer(r"\S+", line)]
     out: list[Token] = []
     for token in tokens:
-        if out and re.fullmatch(r"\d+(/\d+)+(\.\d+)?", token.text) and out[-1].text.isalpha() \
+        if virtual and out and token.text.isdigit() and re.fullmatch(
+                r"lo(o(p(b(a(ck?)?)?)?)?)?|tu(n(n(el?)?)?)?|vl(an?)?|po(r(t(-channel)?)?)?", out[-1].text.lower()):
+            out[-1] = Token(out[-1].text + token.text, out[-1].column)
+        elif out and re.fullmatch(r"\d+(/\d+)+(\.\d+)?", token.text) and out[-1].text.isalpha() \
                 and any(w.startswith(out[-1].text.lower()) for w in _KIND_WORDS):
             out[-1] = Token(out[-1].text + token.text, out[-1].column)
         else:
@@ -165,6 +210,19 @@ def _narrow(candidates: list[tuple[Command, list[Any]]], token: Token, position:
 def match(commands: list[Command], line: str) -> tuple[Command, list[Any]]:
     """Find the command and its arguments. Raises a TerminalError when there is no single match."""
     tokens = tokenize(line)
+    try:
+        return _match(commands, line, tokens)
+    except (InvalidInputError, IncompleteCommandError):
+        joined = tokenize(line, virtual=True)
+        if len(joined) < len(tokens):
+            try:
+                return _match(commands, line, joined)
+            except TerminalError:
+                pass
+        raise
+
+
+def _match(commands: list[Command], line: str, tokens: list[Token]) -> tuple[Command, list[Any]]:
     candidates: list[tuple[Command, list[Any]]] = [(c, []) for c in commands]
     for position, token in enumerate(tokens):
         following = _narrow(candidates, token, position, line[token.column:].rstrip())

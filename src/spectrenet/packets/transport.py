@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
-from ipaddress import IPv4Address
 
+from ..addresses import IP
 from ..errors import ChecksumError, MalformedPacketError
 from ._util import need, pack
 from .internet import TCP, UDP, checksum
 
 
-def _pseudo(src: IPv4Address, dst: IPv4Address, proto: int, size: int) -> bytes:
+def _pseudo(src: IP, dst: IP, proto: int, size: int) -> bytes:
+    if src.version == 6:
+        return src.packed + dst.packed + pack("IPv6", "!II", size, proto)
     return src.packed + dst.packed + pack("IPv4", "!BBH", 0, proto, size)
 
 
@@ -20,14 +22,14 @@ class UdpDatagram:
     dport: int
     payload: bytes
 
-    def encode(self, src: IPv4Address, dst: IPv4Address) -> bytes:
+    def encode(self, src: IP, dst: IP) -> bytes:
         size = 8 + len(self.payload)
         head = pack("UDP", "!HHHH", self.sport, self.dport, size, 0)
         total = checksum(_pseudo(src, dst, UDP, size) + head + self.payload) or 0xFFFF
         return head[:6] + struct.pack("!H", total) + self.payload
 
     @classmethod
-    def decode(cls, data: bytes, src: IPv4Address, dst: IPv4Address) -> "UdpDatagram":
+    def decode(cls, data: bytes, src: IP, dst: IP) -> "UdpDatagram":
         need("UDP", data, 8)
         sport, dport, size, total = struct.unpack("!HHHH", data[:8])
         if size < 8:
@@ -62,7 +64,7 @@ class TcpSegment:
         names = ((2, "S"), (1, "F"), (4, "R"), (8, "P"), (16, "."))
         return "".join(letter for bit, letter in names if self.flags & bit)
 
-    def encode(self, src: IPv4Address, dst: IPv4Address) -> bytes:
+    def encode(self, src: IP, dst: IP) -> bytes:
         options = b"" if self.mss is None else pack("TCP", "!BBH", 2, 4, self.mss)
         head = pack("TCP", "!HHIIBBHHH", self.sport, self.dport, self.seq, self.ack,
                     (20 + len(options)) // 4 << 4, self.flags, self.window, 0, 0) + options
@@ -71,7 +73,7 @@ class TcpSegment:
         return data[:16] + struct.pack("!H", total) + data[18:]
 
     @classmethod
-    def decode(cls, data: bytes, src: IPv4Address, dst: IPv4Address) -> "TcpSegment":
+    def decode(cls, data: bytes, src: IP, dst: IP) -> "TcpSegment":
         need("TCP", data, 20)
         sport, dport, seq, ack, offset, flags, window = struct.unpack("!HHIIBBH", data[:16])
         header = (offset >> 4) * 4

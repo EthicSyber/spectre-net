@@ -15,6 +15,7 @@ class Appliance(PC):
     """Gets its address by DHCP unless given one, answers ping, and has a status page."""
 
     kind = "appliance"
+    ipv6 = False
     platform = ""
 
     def __init__(self, name: str, ip: str | None = "dhcp", gateway: str | None = None,

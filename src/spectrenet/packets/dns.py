@@ -1,14 +1,15 @@
-"""DNS messages (RFC 1035): A, CNAME, PTR, NS, MX and TXT records."""
+"""DNS messages (RFC 1035): A, AAAA, CNAME, PTR, NS, MX and TXT records."""
 from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from ipaddress import IPv6Address
 
-from ..addresses import to_ip
+from ..addresses import to_ip, to_ip6
 from ..errors import MalformedPacketError, PacketEncodeError
 from ._util import need, pack
 
-TYPES = {"A": 1, "NS": 2, "CNAME": 5, "PTR": 12, "MX": 15, "TXT": 16}
+TYPES = {"A": 1, "NS": 2, "CNAME": 5, "PTR": 12, "MX": 15, "TXT": 16, "AAAA": 28}
 TYPE_NAMES = {number: name for name, number in TYPES.items()}
 NOERROR, FORMERR, SERVFAIL, NXDOMAIN, REFUSED = 0, 1, 2, 3, 5
 
@@ -68,6 +69,8 @@ class DnsRecord:
     def _rdata(self) -> bytes:
         if self.type == "A":
             return to_ip(self.value).packed
+        if self.type == "AAAA":
+            return to_ip6(self.value).packed
         if self.type == "TXT":
             raw = self.value.encode()
             return b"".join(bytes([len(raw[i:i + 255])]) + raw[i:i + 255]
@@ -135,6 +138,10 @@ class DnsMessage:
             if size != 4:
                 raise MalformedPacketError("DNS: an A record must hold 4 bytes")
             return ".".join(map(str, data[pos:pos + 4]))
+        if kind == 28:
+            if size != 16:
+                raise MalformedPacketError("DNS: an AAAA record must hold 16 bytes")
+            return str(IPv6Address(data[pos:pos + 16]))
         if kind in (2, 5, 12):
             return _decode_name(data, pos)[0]
         if kind == 15:

@@ -1,7 +1,7 @@
 """DHCP: the server with its address pools, and the client."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from typing import TYPE_CHECKING, Callable
 
@@ -76,9 +76,11 @@ class DhcpServer:
         return sorted((b for b in self.bindings.values() if not b.offered and b.expires > now),
                       key=lambda b: b.ip)
 
-    def _pool_for(self, iface: "Interface | None", relay: IPv4Address) -> DhcpPool | None:
-        near = relay if relay != UNSPECIFIED else iface.ip if iface else None
-        return next((p for p in self.pools.values() if p.network and near and near in p.network), None)
+    def _pool_for(self, iface: "Interface | None", message: DhcpMessage) -> DhcpPool | None:
+        """By the relay that passed it on, the address being renewed, or the interface it came in on."""
+        places = [message.relay_ip] if message.relay_ip != UNSPECIFIED else [message.client_ip, iface and iface.ip]
+        return next((p for near in places for p in self.pools.values()
+                     if p.network and near and near in p.network), None)
 
     def _free(self, ip: IPv4Address, pool: DhcpPool, mac: Mac) -> bool:
         held = self.bindings.get(ip)
@@ -109,7 +111,7 @@ class DhcpServer:
                 del self.bindings[message.client_ip]
                 self.device.emit("dhcp.released", ip=message.client_ip, mac=mac)
             return
-        pool = self._pool_for(iface, message.relay_ip)
+        pool = self._pool_for(iface, message)
         if not pool or iface is None or iface.ip is None:
             return
         if message.kind == DISCOVER:
@@ -123,7 +125,9 @@ class DhcpServer:
                 self.bindings[ip] = Binding(ip, mac, now + 60, True, message.hostname)
             self._reply(OFFER, message, pool, iface, ip)
         elif message.kind == REQUEST:
-            if message.server_id and message.server_id != iface.ip:  # the client chose another server
+            if message.server_id and not self.device.stack.is_local(
+                message.server_id
+            ):  # the client chose another server
                 for old in [b for b in self.bindings.values() if b.mac == mac and b.offered]:
                     del self.bindings[old.ip]
                 return
@@ -136,12 +140,51 @@ class DhcpServer:
             self._reply(ACK, message, pool, iface, ip)
 
     def _reply(self, kind: int, to: DhcpMessage, pool: DhcpPool, iface: "Interface", ip: IPv4Address) -> None:
-        reply = DhcpMessage(kind, to.xid, to.client_mac, server_id=iface.ip, agent=to.agent)
+        reply = DhcpMessage(kind, to.xid, to.client_mac, server_id=iface.ip, agent=to.agent, relay_ip=to.relay_ip)
         if kind != NAK:
             reply = DhcpMessage(kind, to.xid, to.client_mac, your_ip=ip, server_id=iface.ip,
                                 netmask=pool.network.netmask, router=pool.router, dns=pool.dns,
-                                lease=pool.lease, domain=pool.domain, tftp=pool.tftp, agent=to.agent)
-        self.socket.send(reply.encode(), LIMITED_BROADCAST, CLIENT_PORT, interface=iface)
+                                lease=pool.lease, domain=pool.domain, tftp=pool.tftp, agent=to.agent,
+                                relay_ip=to.relay_ip)
+        try:
+            if to.relay_ip != UNSPECIFIED:
+                self.socket.send(reply.encode(), to.relay_ip, SERVER_PORT)
+            elif to.client_ip != UNSPECIFIED and kind != NAK:  # it can already be reached
+                self.socket.send(reply.encode(), to.client_ip, CLIENT_PORT)
+            else:
+                self.socket.send(reply.encode(), LIMITED_BROADCAST, CLIENT_PORT, interface=iface)
+        except NetworkError as exc:
+            self.device.stack.drop(str(exc), dst=to.relay_ip)
+
+
+def relay(device: "Device", data: bytes, iface: "Interface | None") -> bool:
+    """Carry DHCP messages between a network without a server and a server elsewhere ("ip helper-address").
+
+    True when the message was an answer for us to hand on, so nobody else needs to see it.
+    """
+    try:
+        message = DhcpMessage.decode(data)
+    except PacketError:
+        return False
+    stack = device.stack
+    if message.kind in (OFFER, ACK, NAK):
+        out = next((i for i in stack.interfaces if i.ip == message.relay_ip), None)
+        if not out:
+            return False
+        device.emit(
+            "dhcp.relayed", interface=out.name, mac=message.client_mac, kind=message.kind, dst=LIMITED_BROADCAST
+        )
+        stack.send_udp(SERVER_PORT, data, LIMITED_BROADCAST, CLIENT_PORT, interface=out)
+        return True
+    if iface is None or iface.ip is None or message.relay_ip != UNSPECIFIED or message.client_ip != UNSPECIFIED:
+        return False
+    for server in iface.helpers:
+        device.emit("dhcp.relayed", interface=iface.name, mac=message.client_mac, kind=message.kind, dst=server)
+        try:
+            stack.send_udp(SERVER_PORT, replace(message, relay_ip=iface.ip).encode(), server, SERVER_PORT, src=iface.ip)
+        except NetworkError as exc:
+            stack.drop(str(exc), dst=server)
+    return False
 
 
 class DhcpClient:
@@ -305,5 +348,3 @@ class DhcpClient:
         waiting, self._waiting = self._waiting, []
         for done in waiting:
             done(error)
-
-

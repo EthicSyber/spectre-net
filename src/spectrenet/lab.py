@@ -18,6 +18,7 @@ from .devices import PC, CiscoDevice, Device, Switch
 from .errors import SpectreError, ConfigurationError
 from .firewall import Firewall
 from .home import HomeRouter
+from .interfaces import Interface
 from .link import Link
 from .network import Network
 from .phones import Phone
@@ -54,15 +55,35 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
             data["startup_config"] = device.startup_config
     elif isinstance(device, PC):
         data.update(
-            hostname=device.hostname, os=device.os,
-            interfaces={i.name: {"address": "dhcp" if i.name in device.dhcp_clients
-                                 else str(i.address) if i.address else None, "up": i.admin_up}
-                        for i in device.interfaces.values()},
-            routes=[{"network": str(r.network), "via": str(r.next_hop), "distance": r.distance}
-                    for r in device.stack.static_routes if r.source == "S" and r.next_hop],
+            hostname=device.hostname,
+            os=device.os,
+            interfaces={
+                i.name: {
+                    "address": "dhcp" if i.name in device.dhcp_clients else str(i.address) if i.address else None,
+                    "up": i.admin_up,
+                    "ipv6": _ipv6(i),
+                }
+                for i in device.interfaces.values()
+            },
+            routes=[
+                {"network": str(r.network), "via": str(r.next_hop), "distance": r.distance}
+                for r in device.stack.static_routes
+                if r.source == "S" and r.next_hop
+            ]
+            + [
+                {
+                    "network": str(r.network),
+                    "via": str(r.next_hop) + (f"%{r.interface.name}" if r.interface else ""),
+                    "distance": r.distance,
+                }
+                for r in device.stack.v6.static_routes
+                if r.next_hop
+            ],
             dns=[] if device.resolver.from_dhcp else [str(s) for s in device.resolver.servers],
             domain=device.resolver.domain,
-            hosts={name: str(ip) for name, ip in device.resolver.hosts.items()})
+            hosts={name: str(ip) for name, ip in device.resolver.hosts.items()},
+            hosts6={name: str(ip) for name, ip in device.resolver.hosts6.items()},
+        )
         if device.dhcp_server:
             data["dhcp_server"] = {
                 "pools": [{"name": p.name, "network": str(p.network),
@@ -85,6 +106,13 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
     if device.http_servers and not isinstance(device, (Appliance, HomeRouter)):
         data["http_servers"] = {str(port): s.pages for port, s in device.http_servers.items()}
     return data
+
+
+def _ipv6(iface: Interface) -> dict[str, Any]:
+    v6 = iface.v6
+    return {"auto": v6.autoconf, "enabled": v6.enabled,
+            "addresses": [f"{v6.link_local}/64"] * bool(v6.link_local)
+            + [str(a) for a in v6.addresses if a.origin != "auto"]}
 
 
 def network_from_dict(data: dict[str, Any]) -> Network:
@@ -131,11 +159,18 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
             device.interface(name).admin_up = settings["up"]
             if settings["address"]:
                 device.set_ip(name, settings["address"])
+            if "ipv6" in settings:  # labs from before 0.6.0 lack it, and get what a new PC has
+                iface, saved = device.interface(name), settings["ipv6"]
+                iface.v6.autoconf, iface.v6.enabled = saved["auto"], saved["enabled"]
+                for address in saved["addresses"]:
+                    device.add_ip6(name, address)
         for route in data["routes"]:
             device.add_route(route["network"], route["via"], route["distance"])
         device.set_dns(*data["dns"])
         device.resolver.domain = data["domain"]
         for name, ip in data["hosts"].items():
+            device.resolver.add_host(name, ip)
+        for name, ip in data.get("hosts6", {}).items():
             device.resolver.add_host(name, ip)
         if "dhcp_server" in data:
             server = device.serve_dhcp(exclude=data["dhcp_server"]["excluded"])
@@ -144,7 +179,7 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
     else:
         extra = {"poe": data["poe"]} if data.get("poe") else {}
         device = kind(data["name"], data["ports"], **extra)
-        device.configure(data["config"])
+        device.configure(data["config"], saved=True)
         device.startup_config = data.get("startup_config")
     if "dns_server" in data:
         server = device.serve_dns(forwarder=data["dns_server"]["forwarder"])

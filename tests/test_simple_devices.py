@@ -270,8 +270,9 @@ def test_too_many_cameras_for_a_hub():
     other, full = [], []
     net["pc"].stack.udp_open(6000, lambda data, *_: other.append(len(data) * 8))
     net.on("frame.dropped", lambda e: full.append(e) if "queue is full" in e.reason else None)
+    start = net.now
     crowded = net["pc"].watch("10.0.0.5", 4)
-    assert crowded.bits_per_second + sum(other) / 4 < 10_000_000
+    assert crowded.bits_per_second * 4 + sum(other) < 10_000_000 * (net.now - start)
     assert full and net["hub"].collisions > 100
 
 
@@ -333,7 +334,9 @@ def test_lldp_is_off_until_asked_and_says_goodbye():
     net["core"].configure("lldp run")
     net["sw1"].configure("lldp run")
     net.run(1)
-    assert ["sw1", "Gi0/2", "120", "B", "Gi0/5"] in [x.split() for x in cli(net["core"], "show lldp neighbors").splitlines()]
+    assert ["sw1", "Gi0/2", "120", "B", "Gi0/5"] in [
+        x.split() for x in cli(net["core"], "show lldp neighbors").splitlines()
+    ]
     assert net["sw1"].base_mac.cisco in cli(net["core"], "show lldp neighbors detail")
     net["sw1"].configure("no lldp run")
     net.run(1)
@@ -423,7 +426,9 @@ def network_loop(net):
         return x
 
     for c in net.links:
-        if all(p.is_up and (not isinstance(p.device, Switch) or p.device.bridge.stp.forwarding(p, 1)) for p in (c.a, c.b)):
+        if all(
+            p.is_up and (not isinstance(p.device, Switch) or p.device.bridge.stp.forwarding(p, 1)) for p in (c.a, c.b)
+        ):
             a, b = find(c.a.device.name), find(c.b.device.name)
             if a == b:
                 return True

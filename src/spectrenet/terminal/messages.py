@@ -10,14 +10,57 @@ if TYPE_CHECKING:
     from ..events import Event
 
 EVENTS = ("power.*", "snooping.dropped", "arp.refused", "guard.rate", "storm.detected", "port.recovering",
-          "voice.registered", "voice.unregistered")
+          "voice.registered", "voice.unregistered", "ospf.neighbor", "ospf.duplicate_id", "ospf.mismatch",
+          "bgp.neighbor", "bgp.notification", "gateway.*", "tunnel.recursion", "ipv6.duplicate")
 
 
 def _shut(port: str, cause: str) -> str:
     return f"%PM-4-ERR_DISABLE: {cause} error detected on {port}, putting {port} in err-disable state"
 
 
-def lines(event: "Event") -> list[str]:
+def _routing(event: "Event", debugging: "set[str] | frozenset[str]") -> list[str]:
+    name = getattr(event, "interface", "")
+    if event.name == "ospf.neighbor":
+        text = (f"Process {event.process}, Nbr {event.id} on {name} from {event.old} to {event.new}, {event.reason}")
+        if "FULL" in (event.old, event.new) or event.new == "DOWN" and event.old not in ("INIT", "DOWN"):
+            return [f"%OSPF-5-ADJCHG: {text}"]
+        return [f"OSPF-{event.process} ADJ   {short_name(name)}: {event.id} from {event.old} to {event.new}, "
+                f"{event.reason}"] if "ospf" in debugging else []
+    if event.name == "ospf.duplicate_id":
+        return [
+            f"%OSPF-4-DUP_RTRID_NBR: OSPF detected duplicate router-id {event.id} from {event.ip} on interface {name}"
+        ]
+    if event.name == "ospf.mismatch":
+        return [f"OSPF HELLO {short_name(name)}: Mismatched parameters from {event.ip}: {event.reason}"] \
+            if "ospf" in debugging else []
+    if event.name == "bgp.neighbor":
+        return [f"%BGP-5-ADJCHANGE: neighbor {event.neighbor} {'Up' if event.up else 'Down ' + event.reason}"]
+    if event.name == "bgp.notification":
+        if (event.code, event.subcode) == (6, 7):  # both sides called at once; nothing is wrong
+            return []
+        way = "sent to" if event.sent else "received from"
+        return [
+            f"%BGP-3-NOTIFICATION: {way} neighbor {event.neighbor} {event.code}/{event.subcode} ({event.text}) 0 bytes"
+        ]
+    if event.name == "gateway.state":
+        if event.protocol == "VRRP":
+            return [f"%VRRP-6-STATECHANGE: {short_name(name)} Grp {event.group} state {event.old} -> {event.new}"]
+        if {event.old, event.new} & {"Active", "Standby"}:
+            return [f"%HSRP-5-STATECHANGE: {name} Grp {event.group} state {event.old} -> {event.new}"]
+        return []
+    if event.name == "gateway.mismatch":
+        if event.protocol == "HSRP":
+            return [f"%HSRP-4-DIFFVIP1: {name} Grp {event.group} active routers virtual IP address {event.theirs} is "
+                    f"different to the locally configured address {event.ours}"]
+        return []
+    if event.name == "tunnel.recursion":
+        return [f"%TUN-5-RECURDOWN: {name} temporarily disabled due to recursive routing"]
+    return [f"%IPV6_ND-4-DUPLICATE: Duplicate address {str(event.ip).upper()} on {name}"]
+
+
+def lines(event: "Event", debugging: "set[str] | frozenset[str]" = frozenset()) -> list[str]:
+    if event.name.split(".")[0] in ("ospf", "bgp", "gateway", "tunnel", "ipv6"):
+        return _routing(event, debugging)
     name = getattr(event, "interface", "")
     port = short_name(name)
     if event.name == "power.granted":

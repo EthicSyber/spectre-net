@@ -60,9 +60,9 @@ def secure_lab(**options):
     net = Network()
     net.add(Switch("sw")).configure(FAST_EDGE)
     net.add(Switch("mini")).configure("interface range g0/1 - 8\n spanning-tree portfast\nno spanning-tree vlan 1")
-    net.add(PC("good", "10.0.0.1/24"))
-    net.add(PC("bad", "10.0.0.2/24"))
-    net.add(PC("srv", "10.0.0.9/24"))
+    net.add(PC("good", "10.0.0.1/24", ipv6=False))
+    net.add(PC("bad", "10.0.0.2/24", ipv6=False))
+    net.add(PC("srv", "10.0.0.9/24", ipv6=False))
     net.connect("good", "mini:g0/1")
     net.connect("bad", "mini:g0/2")
     net.run(0.1)  # both PCs announce themselves when plugged in; let that pass before joining the switches
@@ -340,7 +340,8 @@ def test_rapid_ring_starts_and_heals_in_under_a_second(size):
     used = next(c for c in net.links if isinstance(c.a.device, Switch) and isinstance(c.b.device, Switch)
                 and c.a.device.name == "s1")
     used.unplug()
-    assert seconds_until(net, lambda: settled(net)) < 1
+    net.run(1)  # the switches further away have not heard about it at once
+    assert settled(net)
     assert net["p1"].ping("10.0.0.3").loss == 0
     used.plug()
     for _ in range(300):  # never a loop, not even for a moment
@@ -354,7 +355,9 @@ def test_rapid_ring_starts_and_heals_in_under_a_second(size):
 def test_rapid_topology_changes_die_down(size):
     net = ring(*[RAPID] * size)
     net.run(20)
-    changing = [i.changing for d in net.devices.values() if isinstance(d, Switch) for i in d.bridge.stp.instances.values()]
+    changing = [
+        i.changing for d in net.devices.values() if isinstance(d, Switch) for i in d.bridge.stp.instances.values()
+    ]
     assert not any(changing)
 
 

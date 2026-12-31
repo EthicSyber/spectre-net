@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Any, Callable
 
-from ..addresses import is_ip, to_ip
+from ..addresses import IP, is_any, to_any, to_ip, to_ip6
 from ..errors import (SpectreError, ConfigurationError, DnsNotConfiguredError, DnsServerError,
                       DnsTimeoutError, NameNotFoundError, NetworkError, PacketError)
 from ..packets.dns import NOERROR, NXDOMAIN, SERVFAIL, TYPES, DnsMessage, DnsQuestion, DnsRecord
@@ -22,28 +21,36 @@ def clean(name: str) -> str:
     return name.strip().rstrip(".").lower()
 
 
-def reverse_name(ip: IPv4Address | str) -> str:
-    return to_ip(ip).reverse_pointer
+def reverse_name(ip: IP | str) -> str:
+    return to_any(ip).reverse_pointer
 
 
 class DnsServer:
     """Answers for its own records and can pass everything else to ``forwarder``."""
 
-    def __init__(self, device: "Device", records: dict[str, str] | None = None,
+    def __init__(self, device: "Device", records: "dict[str, str | list[str]] | None" = None,
                  forwarder: str | None = None) -> None:
         self.device = device
         self.records: list[DnsRecord] = []
-        self.forwarder = to_ip(forwarder) if forwarder else None
-        for name, address in (records or {}).items():
-            self.add(name, address)
+        self.forwarder = to_any(forwarder) if forwarder else None
+        for name, addresses in (records or {}).items():
+            for address in [addresses] if isinstance(addresses, str) else addresses:
+                self.add(name, address)
         self.socket = device.stack.udp_open(PORT, self._query)
 
     def add(self, name: str, value: str, type: str = "A", ttl: int = 300, *, ptr: bool = True) -> None:
-        """Add a record. An A record also gets its reverse (PTR) record unless ``ptr=False``."""
-        type = type.upper()
+        """Add a record. An address also gets its reverse (PTR) record unless ``ptr=False``.
+
+        An IPv6 address makes it an AAAA record.
+        """
+        type = "AAAA" if type.upper() == "A" and ":" in value else type.upper()
         if type not in TYPES:
             raise ConfigurationError(f"DNS record type {type!r} is not supported")
-        value = str(to_ip(value)) if type == "A" else value if type == "TXT" else clean(value)
+        value = (
+            str(to_ip(value))
+            if type == "A"
+            else str(to_ip6(value)) if type == "AAAA" else value if type == "TXT" else clean(value)
+        )
         record = DnsRecord(clean(name), type, value, ttl)
         record.encode()  # fail now rather than when someone asks
         others = [r for r in self.records if r.name == record.name]
@@ -51,7 +58,7 @@ class DnsServer:
             raise ConfigurationError(f"{name}: a CNAME cannot share a name with other records")
         if record not in self.records:
             self.records.append(record)
-        if type == "A" and ptr and not self._find(reverse_name(value), "PTR"):
+        if type in ("A", "AAAA") and ptr and not self._find(reverse_name(value), "PTR"):
             self.records.append(DnsRecord(reverse_name(value), "PTR", record.name, ttl))
 
     def remove(self, name: str, type: str | None = None) -> None:
@@ -59,7 +66,7 @@ class DnsServer:
         gone = [r for r in self.records if r.name == name and type in (None, r.type)]
         self.records = [r for r in self.records if r not in gone and not (
             r.type == "PTR" and r.value == name and any(reverse_name(g.value) == r.name
-                                                       for g in gone if g.type == "A"))]
+                                                       for g in gone if g.type in ("A", "AAAA")))]
 
     def close(self) -> None:
         self.socket.close()
@@ -82,7 +89,7 @@ class DnsServer:
         known = found or any(r.name == name or r.name.endswith("." + name) for r in self.records)
         return (NOERROR if known else NXDOMAIN), found
 
-    def _query(self, data: bytes, src: IPv4Address, sport: int, iface: Any) -> None:
+    def _query(self, data: bytes, src: IP, sport: int, iface: Any) -> None:
         try:
             query = DnsMessage.decode(data)
         except PacketError:
@@ -98,19 +105,19 @@ class DnsServer:
         self._send(replace(query, response=True, rcode=code, answers=tuple(answers),
                            authoritative=True), src, sport)
 
-    def _send(self, message: DnsMessage, dst: IPv4Address, port: int) -> None:
+    def _send(self, message: DnsMessage, dst: IP, port: int) -> None:
         try:
             self.socket.send(message.encode(), dst, port)
         except NetworkError as exc:
             self.device.emit("dns.failed", client=dst, reason=str(exc))
 
-    def _forward(self, query: DnsMessage, client: IPv4Address, port: int) -> None:
+    def _forward(self, query: DnsMessage, client: IP, port: int) -> None:
         def finish(message: DnsMessage) -> None:
             timer.cancel()
             upstream.close()
             self._send(message, client, port)
 
-        def reply(data: bytes, src: IPv4Address, *_: Any) -> None:
+        def reply(data: bytes, src: IP, *_: Any) -> None:
             try:
                 message = DnsMessage.decode(data)
             except PacketError:
@@ -135,16 +142,17 @@ class Resolver:
 
     def __init__(self, device: "Device") -> None:
         self.device = device
-        self.servers: list[IPv4Address] = []
+        self.servers: list[IP] = []
         self.from_dhcp = False
         self.domain = ""
-        self.hosts: dict[str, IPv4Address] = {}
+        self.hosts: dict[str, IP] = {}
+        self.hosts6: dict[str, IP] = {}
         self.cache: dict[tuple[str, str], tuple[float, DnsMessage]] = {}
 
     def add_host(self, name: str, ip: str) -> None:
-        self.hosts[clean(name)] = to_ip(ip)
+        (self.hosts6 if ":" in ip else self.hosts)[clean(name)] = to_any(ip)
 
-    def query(self, name: str, type: str, callback: Callback, server: IPv4Address | None = None) -> None:
+    def query(self, name: str, type: str, callback: Callback, server: IP | None = None) -> None:
         """Ask for one record type. ``callback(message, error)`` always runs, maybe at once."""
         name, type = clean(name), type.upper()
         cached = self.cache.get((name, type))
@@ -153,7 +161,7 @@ class Resolver:
                 callback(cached[1], None)
                 return
             del self.cache[name, type]
-        servers = [server] if server else list(self.servers)
+        servers = [server] if server else self.servers + self.device.stack.v6.dns
         if not servers:
             callback(None, DnsNotConfiguredError(f"Cannot look up {name}: no DNS server is configured"))
             return
@@ -186,7 +194,7 @@ class Resolver:
             except NetworkError:
                 attempt()
 
-        def reply(data: bytes, src: IPv4Address, *_: Any) -> None:
+        def reply(data: bytes, src: IP, *_: Any) -> None:
             try:
                 message = DnsMessage.decode(data)
             except PacketError:
@@ -203,28 +211,47 @@ class Resolver:
         socket = self.device.stack.udp_open(0, reply, lambda *_: attempt())
         attempt()
 
-    def resolve(self, name: str, callback: Callable[[list[IPv4Address], SpectreError | None], None]) -> None:
-        """Name to addresses, trying the search domain for short names."""
-        if is_ip(name):
-            callback([to_ip(name)], None)
+    def resolve(self, name: str, callback: Callable[[list[IP], SpectreError | None], None],
+                version: int | None = None) -> None:
+        """Name to addresses, trying the search domain for short names.
+
+        ``version`` asks for one kind of address. Without it, a device that can reach
+        the IPv6 internet asks for both and puts IPv6 first.
+        """
+        if is_any(name):
+            if version in (None, to_any(name).version):
+                callback([to_any(name)], None)
+            else:
+                callback([], NameNotFoundError(f"{name} is not an IPv{version} address", name=name))
             return
         key = clean(name)
-        if key in self.hosts:
-            callback([self.hosts[key]], None)
+        known = [table[key] for v, table in ((6, self.hosts6), (4, self.hosts)) if key in table and version in (None, v)
+                 and (v == 4 or version == 6 or key not in self.hosts or self.device.stack.v6.is_global)]
+        if known:
+            callback(known, None)
             return
         if key == "localhost" or key == self.device.hostname.lower():
-            own = [i.ip for i in self.device.stack.interfaces]
-            callback([to_ip("127.0.0.1")] if key == "localhost" or not own else own[:1], None)
+            own: list[IP] = self.device.ip6() if version == 6 else [i.ip for i in self.device.stack.interfaces]
+            home = to_any("::1" if version == 6 else "127.0.0.1")
+            callback([home] if key == "localhost" or not own else own[:1], None)
             return
+        if version is None and self.device.stack.v6.is_global:
+            def both(first: list[IP], _: SpectreError | None) -> None:
+                self._search(key, "A", lambda rest, error: callback(first + rest, None if first else error))
+            self._search(key, "AAAA", both)
+        else:
+            self._search(key, "AAAA" if version == 6 else "A", callback)
+
+    def _search(self, key: str, type: str, callback: Callable[[list[IP], SpectreError | None], None]) -> None:
         names = [f"{key}.{self.domain}", key] if self.domain and "." not in key else [key]
 
         def got(message: DnsMessage | None, error: SpectreError | None) -> None:
-            found = [to_ip(r.value) for r in message.answers if r.type == "A"] if message and not error else []
+            found = [to_any(r.value) for r in message.answers if r.type == type] if message and not error else []
             if found:
                 callback(found, None)
             elif names and (error is None or isinstance(error, NameNotFoundError)):
-                self.query(names.pop(0), "A", got)
+                self.query(names.pop(0), type, got)
             else:
-                callback([], error or NameNotFoundError(f"{name} has no address", name=name))
+                callback([], error or NameNotFoundError(f"{key} has no address", name=key))
 
-        self.query(names.pop(0), "A", got)
+        self.query(names.pop(0), type, got)

@@ -201,14 +201,15 @@ class Bridge:
     def _deliver(self, vlan: int, frame: Ethernet) -> None:
         """Hand a frame to the switch itself, if it is for its interface in this VLAN."""
         svi = self.device.interfaces.get(f"Vlan{vlan}")
-        if svi and svi.is_up and (frame.dst.is_group or frame.dst == svi.mac):
+        if svi and svi.is_up and (frame.dst.is_group or frame.dst == svi.mac or frame.dst in svi.virtual):
             svi.counters["rx_packets"] += 1
             self.device.stack.receive(svi, frame.ethertype, frame.payload, broadcast=frame.dst.is_group)
 
     def _send_on(self, came_in: Port | None, vlan: int, frame: Ethernet,
                  allowed: "Callable[[Port], bool] | None" = None) -> None:
         """Out of the port where the receiver lives, or all of them if nobody knows."""
-        if came_in is not None and frame.dst == self.device.base_mac:
+        svi = self.device.interfaces.get(f"Vlan{vlan}")
+        if came_in is not None and (frame.dst == self.device.base_mac or svi and frame.dst in svi.virtual):
             return
         known = None if frame.dst.is_group else self.lookup(vlan, frame.dst)
         for port in [known] if known else self.ports:

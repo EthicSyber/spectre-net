@@ -4,13 +4,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Iterable
 
 from ..flows import PROTOCOLS
-from ..interfaces import Interface, Port, PortChannel, SubInterface, Svi
+from ..interfaces import Interface, Null, Port, PortChannel, SubInterface, Svi
 from ..nat import TIMEOUTS
 from ..power import MOST
 from ..qos import COS_TO_DSCP
 from ..recovery import CAUSES
 from ..snooping import ARP_RATE
 from ..storm import TRAFFIC
+from ..tunnels import Tunnel
 
 if TYPE_CHECKING:
     from ..devices import CiscoDevice
@@ -28,6 +29,7 @@ def vlan_ranges(vlans: Iterable[int]) -> str:
 
 
 def running_config(device: "CiscoDevice") -> str:
+    from . import ipv6, routing
     lines = ["!", "version 15.2", "!", f"hostname {device.hostname}", "!"]
     bridge = getattr(device, "bridge", None)
     if device.kind == "layer3switch" and device.stack.forwarding:
@@ -39,6 +41,9 @@ def running_config(device: "CiscoDevice") -> str:
     if device.resolver.servers and not device.resolver.from_dhcp:
         lines.append("ip name-server " + " ".join(map(str, device.resolver.servers)))
     lines += [f"ip host {name} {ip}" for name, ip in device.resolver.hosts.items()]
+    lines += [f"ipv6 host {name} {ipv6.upper(ip)}" for name, ip in device.resolver.hosts6.items()]
+    if device.stack.v6.forwarding:
+        lines.append("ipv6 unicast-routing")
     server = device.dhcp_server
     if server:
         if server.trust_agents:
@@ -91,8 +96,13 @@ def running_config(device: "CiscoDevice") -> str:
         from .voice import running
         lines += running(device)
     lines.append("!")
-    # port-channels come first, so that loading this never copies their settings onto the cables
-    for iface in sorted(device.interfaces.values(), key=lambda i: not isinstance(i, PortChannel)):
+    # port-channels come first, so that loading this never copies their settings onto the cables;
+    # tunnels come last, because they name the interface they start from
+    for iface in sorted(
+        device.interfaces.values(), key=lambda i: 2 if isinstance(i, Tunnel) else 1 - isinstance(i, PortChannel)
+    ):
+        if isinstance(iface, Null):
+            continue
         lines += [f"interface {iface.name}", *(" " + line for line in _interface(device, iface)), "!"]
     for route in device.stack.static_routes:
         if route.source != "S":
@@ -103,6 +113,9 @@ def running_config(device: "CiscoDevice") -> str:
         via = " ".join(str(v) for v in (route.interface and route.interface.name, route.next_hop) if v)
         lines.append(f"ip route {route.network.network_address} {route.network.netmask} {via}"
                      + (f" {route.distance}" if route.distance != 1 else ""))
+    lines += ipv6.running_routes(device)
+    lines += [f"track {n} interface {name} line-protocol" for n, name in sorted(device.gateways.tracked.items())]
+    lines += routing.running(device)
     if bridge:
         lines += _late(device)
     return "\n".join([*lines, *_nat(device), *_access_lists(device), "!", "end"])
@@ -141,6 +154,7 @@ def _access_lists(device: "CiscoDevice") -> list[str]:
 
 
 def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
+    from . import ipv6, routing
     out = []
     if iface.description:
         out.append(f"description {iface.description}")
@@ -179,6 +193,7 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
             out.append(f"ip address {iface.ip} {iface.address.netmask}")
         else:
             out.append("no ip address")
+        out += ipv6.running_interface(iface) + routing.running_interface(iface)
         out += [f"ip access-group {name} {way}" for name, way in ((iface.access_in, "in"), (iface.access_out, "out"))
                 if name]
         if iface.nat:
@@ -194,7 +209,7 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
         out.append(f"lacp port-priority {iface.lacp_priority}")
     if isinstance(iface, Port) and iface.member:
         out.append(f"channel-group {iface.member.channel.number} mode {iface.member.mode}")
-    if iface.mtu != 1500:
+    if iface.mtu != (1476 if isinstance(iface, Tunnel) else 1500):
         out.append(f"ip mtu {iface.mtu}")
     default_down = isinstance(iface, Port) and device.kind == "router" or isinstance(iface, Svi) and iface.vlan == 1
     if not iface.admin_up:

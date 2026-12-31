@@ -2,33 +2,40 @@
 from __future__ import annotations
 
 import re
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from .access_lists import AccessList
-from .addresses import Mac, to_ip, to_network
+from .addresses import IP, UNSPECIFIED6, Mac, endpoint, to_any, to_any_network, to_ip
 from .bridge import Bridge
 from .channels import MAX_CHANNELS
 from .clock import Clock
 from .discovery import Discovery
 from .errors import (SpectreError, ConfigurationError, DeviceNotAttachedError, DnsError, InterfaceError,
-                     NameNotFoundError, NoFreeInterfaceError, PacketDecodeError, PacketError,
-                     TcpTimeoutError, UnknownInterfaceError)
-from .interfaces import Interface, Loopback, Port, PortChannel, SubInterface, Svi, full_name
-from .packets import DhcpMessage, DnsRecord, Ethernet
+                     NameNotFoundError, NetworkError, NoFreeInterfaceError, PacketDecodeError, PacketError,
+                     TcpTimeoutError, TransportError, UnknownInterfaceError)
+from .interfaces import Interface, Loopback, Null, Port, PortChannel, SubInterface, Svi, full_name
+from .packets import DhcpMessage, DnsRecord, Ethernet, UdpDatagram
 from .packets.lacp import ETH_SLOW, SLOW_MAC
 from .packets.stp import IEEE_MAC, PVST_MAC
 from .nat import RouterGate
+from .bgp import Bgp
+from .gateways import Gateways
+from .ospf import Ospf
+from .policy import Policy
 from .port_security import PortSecurity
 from .power import PowerSupply
 from .recovery import Recovery
 from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, HttpServer, Resolver
 from .services.dns import reverse_name
+from .services.dhcp import relay
 from .services.printing import print_document
 from .services.rtsp import StreamResult, watch
 from .services.voice import CallServer
+from .routing import RoutingTable
 from .stack import IPStack
 from .tcp import TcpConnection
+from .tunnels import Tunnel
 from .tools import Ping, PingResult, Traceroute, TraceResult
 
 if TYPE_CHECKING:
@@ -36,7 +43,7 @@ if TYPE_CHECKING:
     from .packets.discovery import Introduction
     from .terminal.base import Terminal
 
-DEFAULT_ROUTE = IPv4Network("0.0.0.0/0")
+DEFAULT_ROUTE, DEFAULT_ROUTE6 = IPv4Network("0.0.0.0/0"), IPv6Network("::/0")
 
 
 class Device:
@@ -47,6 +54,7 @@ class Device:
     power_class = 0  # 1 to 4 for devices that can run on power from their cable (see power.py)
     watts = 0.0  # what it really uses
     dhcp_wait = 0.0  # seconds to wait for word from the switch before asking for an address
+    ipv6 = False  # gives itself IPv6 addresses and follows routers, as computers do
     shared = False  # True for hubs, where everyone takes turns on one cable
     forwarding = False
     default_ttl = 64
@@ -114,11 +122,14 @@ class Device:
         if index >= 250:
             raise InterfaceError("A device can have at most 250 ports")
         port = Port(self, name, index, switched=switched)
+        port.v6.autoconf = self.ipv6
         self.interfaces[name] = port
         return port
 
     def interface(self, name: str) -> Interface:
         found = self.interfaces.get(name) or self.interfaces.get(full_name(name))
+        if not found and full_name(name) == "Null0" and isinstance(self, CiscoDevice) and self.forwarding:
+            return self.create_interface("Null0")  # always there on a router
         if not found:
             raise UnknownInterfaceError(f"{self.name} has no interface {name!r}", device=self.name,
                                         interface=name, hint=f"It has: {', '.join(self.interfaces)}")
@@ -150,6 +161,7 @@ class Device:
                 other.refresh()
         if iface.name in self.dhcp_clients:
             self.dhcp_clients[iface.name].interface_changed()
+        self.addresses_changed()
 
     def receive(self, port: Port, raw: bytes) -> None:
         port.counters["rx_packets"] += 1
@@ -173,7 +185,7 @@ class Device:
                 self.emit("frame.dropped", interface=port.name, reason=f"no interface for VLAN {frame.vlan}",
                           raw=b"")
                 return
-        if frame.dst == port.mac or frame.dst.is_group:
+        if frame.dst == port.mac or frame.dst.is_group or frame.dst in iface.virtual:
             self.stack.receive(iface, frame.ethertype, frame.payload, broadcast=frame.dst.is_group)
 
     def neighbor_heard(self, port: Port, info: "Introduction") -> None:
@@ -183,6 +195,16 @@ class Device:
 
     def address_bound(self, iface: Interface, lease: DhcpMessage) -> None:
         """DHCP gave an interface its address, or renewed it."""
+
+    def addresses_changed(self) -> None:
+        """An interface gained or lost an address, or went up or down."""
+
+    def routes_changed(self) -> None:
+        """The routing table is not what it was."""
+
+    def relay_dhcp(self, datagram: UdpDatagram, packet: Any, iface: Interface | None) -> bool:
+        """Pass a DHCP message on to a server elsewhere. True when that was all there was to do with it."""
+        return False
 
     def port_shut(self, port: Port) -> None:
         """A port was shut because something was wrong."""
@@ -258,18 +280,70 @@ class Device:
         else:
             self.stack.set_address(iface, address)
 
+    def add_ip6(self, interface: str, address: str = "auto") -> None:
+        """Give an interface an IPv6 address, such as "2001:db8::10/64". It may have several.
+
+        "auto" follows what routers advertise, which PCs do from the start.
+        """
+        iface = self.interface(interface)
+        if isinstance(iface, Port) and iface.switched:
+            raise InterfaceError(f"{iface.name} is a switch port",
+                                 hint="Put the address on a VLAN interface, or use a routed port.")
+        if address == "auto":
+            self.stack.v6.set_autoconf(iface, True)
+        else:
+            self.stack.v6.add_address(iface, address)
+
+    def remove_ip6(self, interface: str, address: str | None = None) -> None:
+        """Take away one IPv6 address, or with no address switch IPv6 off on that interface."""
+        iface = self.interface(interface)
+        if address is None:
+            iface.v6.enabled = False
+            self.stack.v6.set_autoconf(iface, False)
+        self.stack.v6.remove_address(iface, address)
+
+    def ip6(self, interface: str | None = None) -> list[IPv6Address]:
+        """The IPv6 addresses in use, on one interface or all of them, with link-local ones last."""
+        chosen = [self.interface(interface)] if interface else self.stack.v6.interfaces
+        return sorted((a.ip for i in chosen if i.is_up for a in self.stack.v6.usable(i)), key=lambda a: a.is_link_local)
+
+    def _via(self, text: str) -> "tuple[RoutingTable, IP, Interface | None]":
+        """Which routing table a next hop belongs in. fe80::1%eth0 also names the way out."""
+        ip = to_any(text)
+        if ip.version == 4:
+            return self.stack, ip, None
+        if ip.is_link_local and not ip.scope_id:
+            raise ConfigurationError(f"{ip} could be on any interface", hint=f"Name one, such as {ip}%eth0.")
+        return self.stack.v6, IPv6Address(ip.packed), self.interface(ip.scope_id) if ip.scope_id else None
+
     def add_route(self, network: str, via: str, distance: int = 1) -> None:
-        self.stack.add_route(to_network(network), to_ip(via), distance=distance)
+        net, (table, ip, iface) = to_any_network(network), self._via(via)
+        if net.version != ip.version:
+            raise ConfigurationError(f"{network} and {via} are not the same kind of address")
+        table.add_route(net, ip, iface, distance)
 
     def remove_route(self, network: str, via: str | None = None) -> None:
-        self.stack.remove_route(to_network(network), to_ip(via) if via else None)
+        net = to_any_network(network)
+        table = self.stack if net.version == 4 else self.stack.v6
+        table.remove_route(net, self._via(via)[1] if via else None)
 
     @property
     def gateway(self) -> IPv4Address | None:
         routes = [r for r in self.stack.static_routes if r.network == DEFAULT_ROUTE]
         return min(routes, key=lambda r: r.distance).next_hop if routes else None
 
+    @property
+    def gateway6(self) -> IPv6Address | None:
+        route = self.stack.v6.via(UNSPECIFIED6)
+        return route.next_hop if route else None
+
     def set_gateway(self, gateway: str | None) -> None:
+        """Send everything for elsewhere this way. An IPv6 gateway stands beside the IPv4 one."""
+        if gateway and ":" in gateway:
+            v6 = self.stack.v6
+            v6.static_routes = [r for r in v6.static_routes if r.network != DEFAULT_ROUTE6]
+            self.add_route("::/0", gateway)
+            return
         new = to_ip(gateway) if gateway else None
         self.stack.static_routes = [r for r in self.stack.static_routes
                                     if r.network != DEFAULT_ROUTE or r.source == "D"]
@@ -277,7 +351,7 @@ class Device:
             self.stack.add_route(DEFAULT_ROUTE, new)
 
     def set_dns(self, *servers: str) -> None:
-        self.resolver.servers = [to_ip(s) for s in servers]
+        self.resolver.servers = [to_any(s) for s in servers]
         self.resolver.from_dhcp = False
         self.resolver.cache.clear()
 
@@ -337,9 +411,15 @@ class Device:
     def _finish(self, done: Callable[[], bool]) -> None:
         self.clock.run(until=done)
 
-    def resolve_all(self, name: str) -> list[IPv4Address]:
-        found: list[tuple[list[IPv4Address], SpectreError | None]] = []
-        self.resolver.resolve(str(name), lambda ips, error: found.append((ips, error)))
+    def _settle(self, ip: IP) -> None:
+        """Wait for new IPv6 addresses to pass their check, as a person typing the next command would."""
+        if ip.version == 6 and self.stack.v6.settling:
+            self.clock.run(3, until=lambda: not self.stack.v6.settling)
+
+    def resolve_all(self, name: str, version: int | None = None) -> list[IP]:
+        """Every address of a name. ``version`` asks only for IPv4 (4) or IPv6 (6) ones."""
+        found: list[tuple[list[IP], SpectreError | None]] = []
+        self.resolver.resolve(str(name), lambda ips, error: found.append((ips, error)), version)
         if not found:
             self._finish(lambda: bool(found))
         if not found:
@@ -348,15 +428,15 @@ class Device:
             raise found[0][1]
         return found[0][0]
 
-    def resolve(self, name: "str | IPv4Address") -> IPv4Address:
+    def resolve(self, name: "str | IP", version: int | None = None) -> IP:
         """Name to address. Addresses pass straight through."""
-        return self.resolve_all(str(name))[0]
+        return self.resolve_all(str(name), version)[0]
 
     def query(self, name: str, type: str = "A", server: str | None = None) -> tuple[DnsRecord, ...]:
         """Ask DNS directly for any record type, skipping the hosts table."""
         found: list = []
         self.resolver.query(name, type, lambda message, error: found.append((message, error)),
-                            to_ip(server) if server else None)
+                            to_any(server) if server else None)
         if not found:
             self._finish(lambda: bool(found))
         message, error = found[0]
@@ -364,10 +444,10 @@ class Device:
             raise error
         return message.answers
 
-    def reverse(self, ip: "str | IPv4Address") -> str:
+    def reverse(self, ip: "str | IP") -> str:
         """Address to name, from the hosts table or a PTR record."""
-        ip = to_ip(ip)
-        for name, known in self.resolver.hosts.items():
+        ip = to_any(ip)
+        for name, known in [*self.resolver.hosts.items(), *self.resolver.hosts6.items()]:
             if known == ip:
                 return name
         for record in self.query(reverse_name(ip), "PTR"):
@@ -375,39 +455,55 @@ class Device:
                 return record.value
         raise NameNotFoundError(f"{ip} has no name", ip=ip)
 
-    def ping(self, target: "str | IPv4Address", count: int = 4, **options: Any) -> PingResult:
-        """Options: size, timeout, interval, ttl, dont_fragment."""
-        ip = self.resolve(target)
+    def ping(self, target: "str | IP", count: int = 4, *, version: int | None = None, **options: Any) -> PingResult:
+        """Options: size, timeout, interval, ttl, dont_fragment. ``version`` is 4 or 6, for names that have both."""
+        ip = self.resolve(target, version)
+        self._settle(ip)
         if not self.stack.is_local(ip):
             self.stack.source_for(ip)  # raises when there is no way out at all
         ping = Ping(self, ip, count=count, **options)
         self._finish(lambda: ping.done)
         return ping.result
 
-    def traceroute(self, target: "str | IPv4Address", **options: Any) -> TraceResult:
+    def traceroute(self, target: "str | IP", *, version: int | None = None, **options: Any) -> TraceResult:
         """Options: max_hops, probes, timeout, method ("udp" or "icmp")."""
-        trace = Traceroute(self, self.resolve(target), **options)
+        ip = self.resolve(target, version)
+        self._settle(ip)
+        trace = Traceroute(self, ip, **options)
         self._finish(lambda: trace.done)
         return trace.result
 
-    def tcp_connect(self, target: "str | IPv4Address", port: int, timeout: float = 130.0) -> TcpConnection:
-        """Connect and wait for the handshake. Raises a TransportError if it fails."""
-        conn = self.stack.tcp.connect(self.resolve(target), port)
+    def tcp_connect(self, target: "str | IP", port: int, timeout: float = 130.0) -> TcpConnection:
+        """Connect and wait for the handshake. Raises a TransportError if it fails.
+
+        A name with several addresses is tried at each of them in turn.
+        """
+        ips = self.resolve_all(str(target))
+        for ip in ips[:-1]:
+            try:
+                return self._connect(ip, port, timeout)
+            except (NetworkError, TransportError):
+                pass
+        return self._connect(ips[-1], port, timeout)
+
+    def _connect(self, ip: IP, port: int, timeout: float) -> TcpConnection:
+        self._settle(ip)
+        conn = self.stack.tcp.connect(ip, port)
         self.clock.run(timeout, until=lambda: conn.state != "SYN_SENT")
         if conn.state == "SYN_SENT":
             conn.abort()
-            raise TcpTimeoutError(f"{target}:{port} did not answer within {timeout:g} seconds")
+            raise TcpTimeoutError(f"{endpoint(ip, port)} did not answer within {timeout:g} seconds")
         if conn.error:
             raise conn.error
         return conn
 
     def http_get(self, url: str) -> tuple[int, str]:
-        """Fetch ``http://host[:port]/path`` and return the status and body."""
-        match = re.fullmatch(r"(?:http://)?([^/:]+)(?::(\d{1,5}))?(/.*)?", url)
+        """Fetch ``http://host[:port]/path`` and return the status and body. IPv6 addresses go in [brackets]."""
+        match = re.fullmatch(r"(?:http://)?(\[[^]/]+\]|[^/:]+)(?::(\d{1,5}))?(/.*)?", url)
         if not match:
             raise ConfigurationError(f"{url!r} is not an http:// address")
         host, port, path = match.group(1), int(match.group(2) or 80), match.group(3) or "/"
-        conn = self.tcp_connect(host, port)
+        conn = self.tcp_connect(host.strip("[]"), port)
         conn.send(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: spectre-net\r\n\r\n".encode())
         self._finish(lambda: conn.peer_closed or conn.state == "CLOSED")
         if conn.error:
@@ -428,23 +524,34 @@ class Device:
 
 
 class PC(Device):
-    """A computer. ``os`` ("linux" or "windows") sets the prompt, output style and defaults."""
+    """A computer. ``os`` ("linux" or "windows") sets the prompt, output style and defaults.
+
+    It gives itself IPv6 addresses and follows IPv6 routers, unless ``ipv6`` is False.
+    """
 
     kind = "pc"
+    ipv6 = True
 
     def __init__(self, name: str, ip: str | None = None, gateway: str | None = None,
-                 dns: "str | list[str] | None" = None, *, os: str = "linux", interfaces: int = 1) -> None:
+                 dns: "str | list[str] | None" = None, *, os: str = "linux", interfaces: int = 1,
+                 ip6: str | None = None, gateway6: str | None = None, ipv6: bool | None = None) -> None:
         if os not in ("linux", "windows"):
             raise ConfigurationError(f"os must be 'linux' or 'windows', not {os!r}")
         self.os = os
         self.default_ttl = 128 if os == "windows" else 64
+        if ipv6 is not None:
+            self.ipv6 = ipv6
         super().__init__(name)
         for number in range(interfaces):
             self.add_port(f"eth{number}")
         if ip:
             self.set_ip("eth0", ip)
+        if ip6:
+            self.add_ip6("eth0", ip6)
         if gateway:
             self.set_gateway(gateway)
+        if gateway6:
+            self.set_gateway(gateway6)
         if dns:
             self.set_dns(*([dns] if isinstance(dns, str) else dns))
 
@@ -475,6 +582,11 @@ class CiscoDevice(Device):
         self.excluded_dhcp: list[tuple[IPv4Address, IPv4Address]] = []
         self.startup_config: str | None = None
         self.access_lists: dict[str, AccessList] = {}
+        self.ospf: Ospf | None = None
+        self.bgp: Bgp | None = None
+        self.gateways = Gateways(self)
+        self._checking = False  # whether tunnels are about to be looked at
+        self.policy = Policy()  # prefix lists and route maps
         if self.forwarding:
             self.stack.gate = RouterGate(self)
 
@@ -482,11 +594,48 @@ class CiscoDevice(Device):
         from .terminal import CiscoTerminal
         return CiscoTerminal(self)
 
-    def configure(self, commands: str) -> None:
-        """Run configuration-mode commands. Raises TerminalError on the first bad line."""
+    def addresses_changed(self) -> None:
+        if self.ospf:
+            self.ospf.sync()
+        self.gateways.sync()
+        if self.bgp:
+            self.bgp.sync()
+        self.routes_changed()
+
+    def routes_changed(self) -> None:
+        if self.network and not self._checking and any(isinstance(i, Tunnel) for i in self.interfaces.values()):
+            self._checking = True
+            self.clock.after(0, self._check_tunnels)
+        if self.ospf:
+            self.ospf.routes_changed()
+        if self.bgp:
+            self.bgp.routes_changed()
+
+    def _check_tunnels(self) -> None:
+        self._checking = False
+        for iface in list(self.interfaces.values()):
+            if isinstance(iface, Tunnel):
+                iface.check()
+
+    def power_off(self) -> None:
+        for process in (self.ospf, self.bgp):
+            if process:
+                process.reset()
+        self.gateways.reset()
+        super().power_off()
+
+    def relay_dhcp(self, datagram: UdpDatagram, packet: Any, iface: Interface | None) -> bool:
+        return self.forwarding and packet.dst.version == 4 and relay(self, datagram.payload, iface)
+
+    def configure(self, commands: str, saved: bool = False) -> None:
+        """Run configuration-mode commands. Raises TerminalError on the first bad line.
+
+        ``saved`` is for reading back a running configuration: lines in conflict are left out, with a
+        Python warning for each.
+        """
         terminal = self.terminal()
         try:
-            terminal.configure(commands)
+            terminal.configure(commands, saved)
         finally:
             terminal.close()
 
@@ -503,6 +652,10 @@ class CiscoDevice(Device):
         match = re.fullmatch(r"Loopback(\d+)", name)
         if match:
             made: Interface = Loopback(self, name)
+        elif name == "Null0" and self.forwarding:
+            made = Null(self, name)
+        elif re.fullmatch(r"Tunnel\d+", name) and self.forwarding:
+            made = Tunnel(self, name)
         else:
             made = self._create_special(name)
         self.interfaces[name] = made
@@ -524,7 +677,10 @@ class CiscoDevice(Device):
         elif isinstance(iface, Port):
             raise InterfaceError("Physical interfaces cannot be removed")
         self.set_ip(iface.name, None)
+        self.remove_ip6(iface.name)
         iface.set_admin(False)
+        for table in (self.stack, self.stack.v6):
+            table.static_routes = [r for r in table.static_routes if r.interface is not iface]
         del self.interfaces[iface.name]
 
 
@@ -739,7 +895,11 @@ class Layer3Switch(Switch):
         if port.switched != on:
             if not on and port.security.enabled:
                 raise InterfaceError(f"Command rejected: port security is enabled on {port.name}.")
-            self.set_ip(name, None) if on else self.bridge.flush(port=port)
+            if on:
+                self.remove_ip6(name)
+                self.set_ip(name, None)
+            else:
+                self.bridge.flush(port=port)
             self.bridge.set_port(port, switched=on)
 
 

@@ -25,6 +25,7 @@ spectre-net                          # opens a sample office: 3 PCs, 3 switches,
 spectre-net internet                 # a home, an office and a branch, with NAT and a firewall
 spectre-net shop                     # hub, unmanaged switch, fibre converters, printer and camera
 spectre-net phones                   # IP phones and cameras powered by their network cables, and a guarded switch
+spectre-net branches                 # two gateways, two internet providers and a branch, with OSPF, BGP, tunnels and IPv6
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
 ```
@@ -67,6 +68,17 @@ A slow cable leads to `sw2`, and `camera2` behind it sends more than fits. So vo
 2. On `sw2`: `enable`, `configure terminal`, `mls qos`, `interface g0/1`, `mls qos trust cos`, `interface e0/1`,
    `priority-queue out`, `end`, `exit`.
 3. Do step 1 again. The video still loses packets, and the call is clear.
+
+In the `branches` lab (`spectre-net branches`), where routers find the way themselves:
+
+| At | Type | What happens |
+|---|---|---|
+| `use gw1` | `enable`, `show ip route`, `show ip ospf neighbor`, `show ip bgp` | what it learnt, and from whom |
+| `use pc2` | `traceroute server.example.com`, `ping -6 server.example.com` | from the branch to head office through a tunnel, over IPv6 |
+| `lab>` | `unplug gw1 isp1`, `wait 30`, then `curl http://news.example.net/` on `pc1` | the other gateway and provider have taken over |
+| `lab>` | `plug gw1 isp1`, `wait 60`, `power gw1 off`, `wait 60` | the same with a whole router gone |
+| `use gw2` | `enable`, `show standby brief`, `show vrrp brief` | who answers for the shared gateway address |
+| `use visitor` | `traceroute 203.0.113.10` | which provider the world comes in by |
 
 In the `shop` lab (`spectre-net shop`), full of simple boxes:
 
@@ -150,6 +162,29 @@ net.run(5)
 print(net["phone1"].call("1002", seconds=5))                        # or dial(), answer() and hang_up()
 ```
 
+```python
+from spectrenet import Network, PC, Router
+
+net = Network()
+for n in (1, 2):
+    net.add(Router(f"r{n}", 2)).configure(f"""
+        ipv6 unicast-routing
+        interface g0/0
+         ip address 10.0.0.{n} 255.255.255.252
+         no shutdown
+        interface g0/1
+         ip address 10.{n}.0.1 255.255.255.0
+         ipv6 address 2001:db8:{n}::1/64
+         no shutdown
+        router ospf 1
+         network 10.0.0.0 0.255.255.255 area 0""")
+    net.connect(net.add(PC(f"pc{n}", f"10.{n}.0.5/24", f"10.{n}.0.1")), f"r{n}:g0/1")
+net.connect("r1:g0/0", "r2:g0/0")
+net.on("ospf.neighbor", print)                                      # also "bgp.*", "gateway.*" and "tunnel.*"
+net.run(60)                                                         # time to meet and swap routes
+print(net["pc1"].ping("10.2.0.5"), net["pc1"].ip6())                # IPv6 addresses make themselves
+```
+
 * **Time is simulated.** `net.run(5)` advances five seconds instantly, `net.step()` runs one event, and
   `net.converge()` lets a new lab settle for a minute. Ping, traceroute and lookups run the clock themselves.
 * **The engine never prints.** Subscribe instead: `net.on("packet.dropped", handler)`, `"link.*"` or `"*"`.
@@ -192,16 +227,35 @@ print(net["phone1"].call("1002", seconds=5))                        # or dial(),
 * Fibre ports only take fibre cables, so copper devices need a media converter at each end.
 * CDP is on and LLDP is off until `lldp run`. Neighbours stay listed until their hold time runs out.
 * Cisco-style devices lose the first ping to a new neighbour while they do ARP. Linux and Windows PCs queue it.
+* OSPF neighbours take up to 40 seconds to meet on a shared network, because they wait before choosing a designated
+  router. A cut cable is routed around in about 5 seconds, and a silent neighbour is only missed after 40.
+* OSPF areas have to touch area 0. If area 0 falls apart, some networks become unreachable although a cable still leads
+  there, as in a real network without virtual links.
+* BGP waits 30 seconds between batches of news to another company, and believes a silent neighbour for 3 minutes.
+* A shared gateway moves within about 10 seconds with HSRP and 4 with VRRP. PCs notice nothing, because the hardware
+  address moves too.
+* A tunnel stays "up" when its far end is gone, unless `keepalive` is set. One whose route to the far end leads through
+  itself shuts down for a while, a classic trap.
+* IPv6 devices make their own addresses, check that nobody else has them, and learn their gateway from the router.
+  Routers never cut IPv6 packets up. They say what fits, and the sender tries again.
+* When a name has both kinds of address, PCs try IPv6 first.
 * Router ports without an address start shut down.
 * Starting TTL is 64 on Linux, 128 on Windows and 255 on network gear.
 
 ## What is not modelled
 
-OSPF, IPv6, time-based and reflexive access lists, access lists on switch ports, NAT of outside addresses, NAT on layer
-3 switches, VPNs, failover, TCP sequence checks on the firewall, UPnP, Wi-Fi, PAgP, MST, port security on trunks, VLAN
-access maps, private VLANs, 802.1X, remote mirroring, policing, shaping and policy maps, encrypted calls, video calls,
-transfer, hold and voicemail, calls through NAT, Cisco's own phone protocol (SCCP), passwords, DHCP relay, TCP
-congestion control and more than one address per interface. Cameras and phones send made-up data, not pictures or sound.
+OSPF virtual links, area ranges, not-so-stubby areas and passwords, and more than one OSPF process. OSPF and BGP for
+IPv6. BGP communities, peer groups and confederations. RIP, EIGRP and IS-IS. HSRP version 2 and shared IPv6 gateways.
+DHCPv6, multicast listener reports, IPv6 redirects and IPv6 access lists. IPv6 on firewalls, home routers, phones,
+printers and cameras. Encrypted tunnels and VPNs.
+
+Time-based and reflexive access lists, access lists on switch ports, NAT of outside addresses, NAT on layer 3 switches,
+firewall failover, TCP sequence checks on the firewall, UPnP, Wi-Fi, PAgP, MST, port security on trunks, VLAN access
+maps, private VLANs, 802.1X, remote mirroring, policing, shaping and policy maps, encrypted calls, video calls,
+transfer, hold and voicemail, calls through NAT, Cisco's own phone protocol (SCCP), passwords, TCP congestion control
+and more than one IPv4 address per interface.
+
+Cameras and phones send made-up data, not pictures or sound.
 The Cisco-style terminals cover common commands, not all of IOS or ASA, and contain no Cisco software. Behaviour follows
 the published standards and has not been compared with real equipment.
 
@@ -211,9 +265,11 @@ the published standards and has not been compared with real equipment.
 Layer 2 is `bridge`, `spanning_tree`, `rapid`, `channels` (EtherChannel) and `port_security`. `snooping` (DHCP snooping,
 ARP inspection, source guard), `storm`, `mirror`, `qos`, `power` and `recovery` are the rest of a switch. Then come
 `stack` (layer 3), `tcp` (layer 4) and `services/` (DNS, DHCP, web, printing, video, SIP, voice and TFTP). `discovery`
-is CDP and LLDP, `flows` rewrites addresses and ports, `access_lists`, `nat`, `connections`, `firewall` and `home` build
-on it. `plain` holds hubs, unmanaged switches and converters, and `appliances` holds printers and cameras, and `phones`
-the phone. `devices` assembles them, and `terminal/` puts command lines on top. Run the tests with `pytest`.
+is CDP and LLDP. `stack6` is IPv6, `routing` holds the route tables, `ospf` and `bgp` fill them, `policy` has prefix
+lists and route maps, `gateways` is HSRP and VRRP, and `tunnels` is GRE. `flows` rewrites addresses and ports,
+`access_lists`, `nat`, `connections`, `firewall` and `home` build on it. `plain` holds hubs, unmanaged switches and
+converters, and `appliances` holds printers and cameras, and `phones` the phone. `devices` assembles them, and
+`terminal/` puts command lines on top. Run the tests with `pytest`.
 
 ## Licence
 

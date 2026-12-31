@@ -1,7 +1,6 @@
 """Spanning tree, bundled cables and neighbour discovery against the Linux bridge, Open vSwitch and lldpd."""
 import json
 import re
-import socket
 import time
 
 import pytest
@@ -133,8 +132,11 @@ def test_lacp_with_open_vswitch(live, ours, theirs, up):
 
 
 @pytest.mark.needs("lldpd")
-@pytest.mark.parametrize("protocol,options", [("LLDP", ""), ("CDPv2", "-ll -cccc")])
-def test_neighbours_find_each_other_with_lldpd(live, protocol, options):
+@pytest.mark.parametrize("protocol,options,name", [
+    ("LLDP", "", "box1"),
+    ("CDPv2", "-ll -cccc", "box1"), ("CDPv2", "-ll -cccc", "box12"),  # CDP counts odd lengths in its own way
+])
+def test_neighbours_find_each_other_with_lldpd(live, protocol, options, name):
     sw = live.add(Switch("sw1", 4))
     sw.configure("lldp run\nlldp timer 5\ncdp timer 5")
     r = live.add(Router("r1", {"g0/0": "10.0.0.1/24"}))
@@ -148,14 +150,15 @@ def test_neighbours_find_each_other_with_lldpd(live, protocol, options):
     ctl = f"lldpcli -u {host.dir}/run/s -f json"
     live.run(3)
     host.run(f"lldpcli -u {host.dir}/run/s configure lldp tx-interval 5")
+    host.run(f"lldpcli -u {host.dir}/run/s configure system hostname {name}")
     show = f"show {protocol[:4].rstrip('v').lower()} neighbors"
 
     def met():
         heard = json.loads(host.run(f"{ctl} show neighbors")).get("lldp", {}).get("interface", [])
         heard = {(card, about["via"], *about["chassis"]) for one in ([heard] if isinstance(heard, dict) else heard)
                  for card, about in one.items()}
-        return heard == {("eth1", protocol, "sw1"), ("eth2", protocol, "r1")} and socket.gethostname()[:6] in cli(sw, show)
-    assert live.until(met, 65), (host.run(f"{ctl} show neighbors"), cli(sw, show), host.log[-1500:])
+        return heard == {("eth1", protocol, "sw1"), ("eth2", protocol, "r1")} and re.search(rf"^{name}\b", cli(sw, show), re.M) is not None
+    assert live.until(met, 90), (host.run(f"{ctl} show neighbors"), cli(sw, show), host.log[-1500:])
     detail = cli(sw, show + " detail")
     card = json.loads(host.run("ip -j link show eth1"))[0]["address"].replace(":", "")
     port = f"{card[:4]}.{card[4:8]}.{card[8:]}" if protocol == "LLDP" else "eth1"

@@ -6,7 +6,7 @@ import pytest
 
 from spectrenet import PC, Network, Router, Storage, Switch, UnmanagedSwitch, errors
 from spectrenet.addresses import Mac
-from spectrenet.packets.discovery import decode_lldp
+from spectrenet.packets.discovery import decode_cdp, decode_lldp
 from spectrenet.packets.dns import DnsMessage, DnsQuestion
 from spectrenet.packets.ike import IkeMessage
 from spectrenet.packets.link import Ethernet
@@ -59,6 +59,17 @@ def test_a_switch_shows_neighbours_that_use_mac_addresses_as_names():
         t.execute("enable")
         assert f"Chassis id: {shown}" in t.execute("show lldp neighbors detail")
         assert "0200.0000.0002" in t.execute("show lldp neighbors")
+
+
+@pytest.mark.parametrize("version,total", [(b"box", "4113"), (b"bo\xe9", "41a2"), (b"boxx", "c911")])
+def test_cdp_counts_an_odd_last_byte_its_own_way(version, total):
+    """The totals are what lldpd makes of the same bytes. Wireshark counts like that too."""
+    fields = b"\0\1\0\7box" + b"\0\3\0\7eth" + b"\0\5" + (4 + len(version)).to_bytes(2, "big") + version
+    data = b"\xaa\xaa\3\0\0\x0c\x20\0" + b"\2\xb4" + bytes.fromhex(total) + fields
+    heard = decode_cdp(data, len(data))
+    assert (heard.device, heard.port, heard.ttl) == ("box", "eth", 180)
+    with pytest.raises(errors.ChecksumError):
+        decode_cdp(data[:-1] + b"y", len(data))
 
 
 def test_a_frame_tagged_with_vlan_0_is_untagged():

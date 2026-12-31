@@ -79,13 +79,22 @@ class Introduction:
         return b"".join(pack("LLDP", "!H", kind << 9 | len(value)) + value for kind, value in fields) + b"\0\0"
 
 
+def _cdp_checksum(body: bytes) -> int:
+    """The Internet checksum, but CDP has its own way with an odd last byte: it counts as the low half of a word
+    instead of the high half, and as a negative number from 128 on, less one."""
+    if len(body) % 2:
+        last = body[-1]
+        body = body[:-1] + (last if last < 128 else 0xFF00 + last - 1).to_bytes(2, "big")
+    return checksum(body)
+
+
 def decode_cdp(data: bytes, length: int) -> Introduction:
     need("CDP", data, length)
     data = data[:length]
     if not data.startswith(_CDP_LLC) or len(data) < 12:
         raise MalformedPacketError("CDP: not a CDP frame")
     body = data[8:]
-    if checksum(body) != 0:
+    if _cdp_checksum(body) != 0:
         raise ChecksumError("CDP: bad checksum")
     found: dict[int, bytes] = {}
     at = 4

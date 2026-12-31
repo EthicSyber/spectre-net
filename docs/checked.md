@@ -47,6 +47,7 @@ These differences were found this way and are fixed. A test keeps each of them f
 * LLDP neighbours that call themselves by anything but a MAC address were ignored, and ports named after one looked garbled.
 * A DNS question for a type we do not know stopped our server's answer. Long answers did not fit, and there was no DNS
   over TCP.
+* CDP messages with an odd number of bytes were thrown away, because CDP has its own way of counting the last byte.
 * SNMP version 1 was not understood.
 * Real clients of shared folders and network disks make calls that we refused.
 * When two IPsec routers called each other at the same moment, the tunnel could take a minute to come up.

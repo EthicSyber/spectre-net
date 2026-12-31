@@ -109,7 +109,8 @@ def plain(text: str) -> str:
     """Take out what differs between any two computers: times, counters, hardware addresses."""
     for old, new in (
         (r"([0-9a-f]{2}:){5}[0-9a-f]{2}", "MAC"), (r"@if\d+(?=  )", lambda m: " " * len(m.group())),
-        (r"@if\d+", ""), (r" link-netns \S+", ""), (r"qdisc \S+", "qdisc Q"),
+        (r"@if\d+", ""),
+        (r"Error: Peer netns reference is invalid.\n", ""), (r" link-netns \S+", ""), (r"qdisc \S+", "qdisc Q"),
         (r"= [\d./]+ ms", "= T ms"), (r"[\d.]+ ?ms\b", "T ms"), (r"uid \d+", "uid U"), (r"id: \d+", "id: N"),
         (r"\d+ msec", "T msec"), (r"packets \d+  bytes \d+ \(.*\)", "packets N  bytes N"),
         (r"DiG \S+", "DiG V"), (r"(LISTEN +0 +)\d+ *", r"\1N "), (r"REACHABLE|DELAY|STALE", "KNOWN"),

@@ -24,7 +24,7 @@ once, about 6 MB, checked against its published hash and kept in `.cache/`. With
 | Home | `site/home.html`, with labs, hardware, sample output and traffic filled in by running the package |
 | Lab terminal | `site/play.html` and `site/play/` |
 | The night shift | `site/shift.html`, `site/play/shift.js` (the game) and `site/play/shift.py` (the office, wards and nights) |
-| Quick start, Red ghosts, In a game, Your own names | `docs/*.md` |
+| Quick start, Signing in, Red ghosts, In a game, Your own names | `docs/*.md` |
 | Labs to try, Use it from Python, What behaves like the real thing, What is not modelled, Inside | the sections of `README.md` |
 | Library API, Events, Errors, Commands | the code itself, by `scripts/site_reference.py` |
 

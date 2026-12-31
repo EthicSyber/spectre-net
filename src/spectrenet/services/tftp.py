@@ -1,4 +1,4 @@
-"""TFTP (RFC 1350): the tiny file transfer that phones use to fetch their settings."""
+"""TFTP (RFC 1350): the tiny file transfer that phones fetch their settings with, and routers keep copies with."""
 from __future__ import annotations
 
 import struct
@@ -12,14 +12,18 @@ if TYPE_CHECKING:
     from ..devices import Device
 
 PORT, BLOCK, TRIES, WAIT = 69, 512, 5, 1.0
-READ, DATA, ACK, ERROR = 1, 3, 4, 5
+READ, WRITE, DATA, ACK, ERROR = 1, 2, 3, 4, 5
+Store = Callable[[str, bytes], bool]
 
 
 class TftpServer:
-    """Read only. ``find(name)`` gives a file's bytes, or None when there is no such file."""
+    """``find(name)`` gives a file's bytes, or None when there is no such file. ``store(name, data)`` keeps one.
 
-    def __init__(self, device: "Device", find: "Callable[[str], bytes | None]") -> None:
-        self.device, self.find = device, find
+    Without ``store`` nobody can write.
+    """
+
+    def __init__(self, device: "Device", find: "Callable[[str], bytes | None]", store: "Store | None" = None) -> None:
+        self.device, self.find, self.store = device, find, store
         self._socket = device.stack.udp_open(PORT, self._asked)
 
     def close(self) -> None:
@@ -27,9 +31,13 @@ class TftpServer:
 
     def _asked(self, data: bytes, src: IPv4Address, sport: int, _iface: object) -> None:
         parts = data[2:].split(b"\0")
-        if data[:2] != b"\0\1" or len(parts) < 2:
+        if data[:2] not in (b"\0\1", b"\0\2") or len(parts) < 2:
             return
         name = parts[0].decode("latin-1")
+        if data[1] == WRITE:
+            self.device.emit("tftp.stored", file=name, client=src, stored=self.store is not None)
+            _Receiver(self.device, src, sport, name, self.store)
+            return
         found = self.find(name)
         self.device.emit("tftp.request", file=name, client=src, found=found is not None)
         _Sender(self.device, src, sport, found)
@@ -73,6 +81,81 @@ class _Sender:
             return
         self.block, self.tries = self.block + 1, 0
         self._send()
+
+
+class _Receiver:
+    """Takes a file from somebody, a block at a time."""
+
+    def __init__(self, device: "Device", to: IPv4Address, port: int, name: str, store: "Store | None") -> None:
+        self.device, self.to, self.port, self.name, self.store = device, to, port, name, store
+        self.block, self.content = 0, b""
+        self.socket = device.stack.udp_open(0, self._arrived)
+        self.timer = device.clock.after(TRIES * WAIT, self.socket.close, background=True)
+        self._out(struct.pack("!HH", ACK, 0) if store else struct.pack("!HH", ERROR, 2) + b"Access violation\0")
+
+    def _out(self, data: bytes) -> None:
+        try:
+            self.socket.send(data, self.to, self.port)
+        except SpectreError:
+            pass
+
+    def _arrived(self, data: bytes, src: IPv4Address, sport: int, _iface: object) -> None:
+        if (src, sport) != (self.to, self.port) or len(data) < 4 or data[:2] != b"\0\3" or not self.store:
+            return
+        block = int.from_bytes(data[2:4], "big")
+        if block == self.block + 1 & 0xFFFF:
+            self.block, self.content = block, self.content + data[4:]
+            if len(data) - 4 < BLOCK:
+                self.store(self.name, self.content)
+        self._out(struct.pack("!HH", ACK, block))
+
+
+class Put:
+    """Send one file to a server. ``done(problem)`` gets "" when it arrived, and otherwise what went wrong."""
+
+    def __init__(self, device: "Device", server: IPv4Address, name: str, content: bytes, done: "Callable[[str], None]",
+                 ) -> None:
+        self.device, self.server, self.content, self.done = device, server, content, done
+        self.port: int | None = None
+        self.block, self.tries = 0, 0
+        self.last = struct.pack("!H", WRITE) + name.encode() + b"\0octet\0"
+        self.timer: Timer | None = None
+        self.socket = device.stack.udp_open(0, self._confirmed, lambda *_: self._finish("Timed out"))
+        self._send()
+
+    def _send(self) -> None:
+        if self.tries >= TRIES:
+            self._finish("Timed out")
+            return
+        self.tries += 1
+        self.timer = self.device.clock.after(WAIT, self._send)
+        try:
+            self.socket.send(self.last, self.server, self.port or PORT)
+        except SpectreError:
+            pass
+
+    def _confirmed(self, data: bytes, src: IPv4Address, sport: int, _iface: object) -> None:
+        if src != self.server or self.port not in (None, sport) or len(data) < 4:
+            return
+        kind, block = struct.unpack("!HH", data[:4])
+        if kind == ERROR:
+            self._finish(data[4:].split(b"\0")[0].decode("latin-1") or "refused")
+        elif kind == ACK and block == self.block & 0xFFFF:
+            self.port = sport
+            if self.block and len(self.last) - 4 < BLOCK:
+                self._finish("")
+                return
+            start, self.block, self.tries = self.block * BLOCK, self.block + 1, 0
+            self.last = struct.pack("!HH", DATA, self.block & 0xFFFF) + self.content[start:start + BLOCK]
+            self.timer.cancel()
+            self._send()
+
+    def _finish(self, problem: str) -> None:
+        if self.timer:
+            self.timer.cancel()
+        self.socket.close()
+        done, self.done = self.done, lambda _: None
+        done(problem)
 
 
 class Fetch:

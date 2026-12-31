@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..errors import DnsError, NetworkError, TerminalError
+from ..errors import DnsError, NetworkError, SpectreError, TerminalError
+from ..remote import RemoteTerminal, why
 from ..tools import Ping, PingResult, Traceroute, TraceResult
 
 if TYPE_CHECKING:
     from ..devices import Device
+    from .base import Terminal
 
 
 def look_up(device: "Device", name: str, complaint: str) -> Any:
@@ -112,3 +114,50 @@ def bsd_traceroute(device: "Device", name: str) -> str:
     if result is None:
         return "traceroute: sendto: No route to host"
     return "\n".join([f"traceroute to {name} ({ip}), 30 hops max, 52 byte packets", *_hops(result)])
+
+
+# --- going on to another device ---------------------------------------------------------------
+def visit(t: "Terminal", how: str, name: str, user: str = "", port: int | None = None) -> str:
+    """"ssh" and "telnet", as OpenSSH and BSD's telnet look."""
+    ip = look_up(t.device, name, f"{how}: Could not resolve hostname {name}: Name or service not known" if how == "ssh" else
+                 f"{name}: hostname nor servname provided, or not known")
+    try:
+        session = RemoteTerminal(t.device, ip, how, user, port)
+        session.reach()
+    except SpectreError as exc:
+        if how == "ssh":
+            return f"ssh: connect to host {name} port {port or 22}: {why(exc)}"
+        return f"Trying {ip}...\ntelnet: connect to address {ip}: {why(exc)}\ntelnet: Unable to connect to remote host"
+    if how == "telnet":
+        out = t._visit(session, "Connection closed by foreign host.")
+        return f"Trying {ip}...\nConnected to {name}.\nEscape character is '^]'." + f"\n{out}" * bool(out)
+    left, goodbye = [3], f"Connection to {name} closed."
+
+    def answer(password: str) -> str:
+        try:
+            if session.sign_in(password):
+                return t._visit(session, goodbye)
+        except SpectreError:
+            left[0] = 0
+        left[0] -= 1
+        if left[0] <= 0:
+            session.close()
+            return f"{user}@{name}: Permission denied (password)."
+        t._ask(f"{user}@{name}'s password: ", answer, True)
+        return "Permission denied, please try again."
+
+    try:
+        if session.trust():
+            return t._visit(session, goodbye)
+    except SpectreError as exc:
+        return exc.message
+    t._ask(f"{user}@{name}'s password: ", answer, True)
+    return session.banner.rstrip("\n")
+
+
+def who(t: "Terminal") -> str:
+    """Everybody who is signed in."""
+    rows = [("USER", "TTY", "FROM")] + ([(t.user or "root", "u0", "-")] if not t.line.remote else [])
+    rows += [(desk.terminal.user if desk.terminal else "", f"pts/{desk.line.name[3:]}", desk.source)
+             for desk in t.device.doors.desks]
+    return "\n".join(f"{a:<9}{b:<9}{c}" for a, b, c in rows)

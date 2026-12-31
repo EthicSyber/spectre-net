@@ -160,6 +160,9 @@ PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "stratum": (_number(1, 15), "<1-15>  stratum number"),
     "stations": (_number(1, 255), "<1-255>  clients"),
     "mss": (_number(500, 1460), "<500-1460>  segment size in bytes"),
+    "privilege": (_number(0, 15), "<0-15>  privilege level"), "vtyline": (_number(0, 15), "<0-15>  line number"),
+    "sshwait": (_number(1, 120), "<1-120>  SSH time-out interval (secs)"),
+    "sshversion": (_number(1, 2), "<1-2>  protocol version"), "sshtries": (_number(0, 5), "<0-5>  number of retries"),
     "ralifetime": (_number(0, 9000), "<0-9000>  seconds"),
 }
 

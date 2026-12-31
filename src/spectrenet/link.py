@@ -61,6 +61,11 @@ class Link:
     def other(self, port: "Port") -> "Port":
         return self.b if port is self.a else self.a
 
+    def swap(self, old: "Port", new: "Port") -> None:
+        """The port at one end was made again, after a restart."""
+        self.a, self.b = (new, self.b) if old is self.a else (self.a, new)
+        self._lines = {self.a: _Line(), self.b: _Line()}
+
     def unplug(self) -> None:
         self.plugged = False
         self._refresh()

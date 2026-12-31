@@ -10,7 +10,7 @@ from ..nat import Dynamic, Static
 from ..services.dhcp import DhcpPool
 from ..styles import shown_name
 from . import arista_show as show
-from . import ipv6, monitoring, ports, routing, show_routing, unix
+from . import access, everyday, ipv6, monitoring, ports, routing, show_routing, unix
 from .cisco import ROUTED, SWITCHES, CiscoTerminal, parse_vlans
 from .parser import Command
 from .running_config import vlan_ranges
@@ -29,6 +29,10 @@ _MISSING = re.compile(r"(no )?(cdp|show cdp|clear cdp|show standby|standby|show 
                       r"ip default-gateway|encapsulation|spanning-tree mode|copy|write|"
                       r"ip host|ip ospf <process>|neighbor <ip> client|show running-config|show interfaces trunk|"
                       r"no switchport$|ping|traceroute|show switchport port-security|show mls|mls|priority-queue|"
+                      r"line|service password|no service password|enable (secret|password)|no enable|banner|no banner|crypto|"
+                      r"show crypto|ip ssh|no ip ssh|show ip ssh|show ssh|show line|clear line|aaa new-model|no aaa new-model|"
+                      r"radius server|no radius server|tacacs server|no tacacs server|login|no login|username|"
+                      r"show environment|show protocols|show processes|erase|dir|delete|"
                       r"power|show power|switchport voice|network)( |$|-)")
 
 
@@ -38,23 +42,103 @@ class AristaTerminal(CiscoTerminal):
     def _every_command(self) -> dict[str, list[Command]]:
         tables = self._commands()
         for more in (ports.commands(self, parse_vlans), ipv6.commands(self), routing.commands(self),
-                     monitoring.commands(self)):
+                     monitoring.commands(self), access.commands(self), everyday.commands(self)):
             for mode, table in more.items():
                 tables[mode] = [*tables.get(mode, []), *table]
         kept = {mode: [c for c in table if not _MISSING.match(c.pattern)] for mode, table in tables.items()}
-        for mode, table in self._own().items():
-            kept[mode] = [*table, *kept.get(mode, [])]
+        for own in (self._own(), self._access()):
+            for mode, table in own.items():
+                kept[mode] = [*table, *kept.get(mode, [])]
         return kept
+
+    # --- signing in --------------------------------------------------------------------
+    @property
+    def user_prompt(self) -> str:  # type: ignore[override]
+        return f"{self.device.hostname} login: "
+
+    wrong = "\nLogin incorrect"
+
+    def _guarded(self) -> bool:
+        """The console is open until somebody makes an account."""
+        return bool(self.device.logins.names)
+
+    def _header(self) -> str:
+        return ""
+
+    def _wrong(self, user: str) -> str:
+        return self.wrong
+
+    def _enter(self, privilege: int) -> str:
+        super()._enter(1)
+        self.rank = privilege
+        return ""
+
+    def _access(self) -> "dict[str, list[Command]]":
+        """Accounts, and which ways in are open."""
+        d, logins = self.device, self.device.logins
+
+        def account(pattern: str) -> Command:
+            words = [w for w in pattern.split() if w.startswith("<")][1:]
+
+            def change(name: str, *values: Any) -> None:
+                given = dict(zip(words, values))
+                text = given.get("<word>", "") if "secret" in pattern else ""
+                kind = pattern.split()[-2]
+                logins.add(name, privilege=given.get("<privilege>", logins.privileges.get(name, 1)), secret=None if not text else
+                           text if kind in ("5", "sha512") else logins.salted(text))
+            return Command(pattern, change)
+
+        accounts = [account(f"username <word> {rank}{role}secret {kind}<word>") for rank in ("", "privilege <privilege> ")
+                    for role in ("", "role network-admin ", "role network-operator ") for kind in ("", "0 ", "5 ", "sha512 ")]
+
+        def door(how: str, on: bool) -> None:
+            for line in logins.lines.values():
+                if line.remote:
+                    line.transport = line.transport | {how} if on else line.transport - {how}
+            d.doors.sync()
+
+        def banner() -> str:
+            rows: "list[str]" = []
+
+            def more(line: str) -> None:
+                if line.strip() == "EOF":
+                    logins.banners["motd"] = "\n".join(rows)
+                    return
+                rows.append(line)
+                self._ask("", more)
+            self._ask("", more)
+            return "Enter TEXT message. Type 'EOF' on its own line to end."
+
+        def enable(text: str, ready: bool = False) -> None:
+            logins.secret = text if ready else logins.salted(text)
+
+        out = {"config": [
+            *accounts, Command("username <word> privilege <privilege> nopassword", lambda n, p: logins.add(n, privilege=p)),
+            Command("no username <word>", logins.remove), Command("banner motd", banner),
+            Command("no banner motd", lambda: logins.banners.pop("motd", None) and None),
+            *(Command(f"enable {word} <word>", enable) for word in ("password", "secret")),
+            *(Command(f"enable {word} 0 <word>", enable) for word in ("password", "secret")),
+            *(Command(f"enable {word} sha512 <word>", lambda text: enable(text, True)) for word in ("password", "secret")),
+            Command("no enable password", lambda: setattr(logins, "secret", "")),
+            *(Command(f"management {how}", lambda how=how: self._go(f"mgmt{how}")) for how in ("ssh", "telnet"))]}
+        for how in ("ssh", "telnet"):
+            out[f"mgmt{how}"] = [Command("exit", lambda: self._go("config")), Command("end", lambda: self._go("exec")),
+                                 Command("shutdown", lambda how=how: door(how, False)),
+                                 Command("no shutdown", lambda how=how: door(how, True)),
+                                 Command("idle-timeout <number>", lambda n: [setattr(x, "timeout", n * 60) for x in
+                                                                             logins.lines.values() if x.remote] and None)]
+        return out
 
     # --- what it looks like --------------------------------------------------------
     @property
-    def prompt(self) -> str:
+    def _usual_prompt(self) -> str:
         mode, name = self.mode, self.device.hostname
         if mode in ("user", "exec"):
             return name + (">" if mode == "user" else "#")
         where = {"if": self._names, "subif": self._names, "range": self._names, "vlan": lambda: f"vlan-{self.vlan}",
                  "ospf": lambda: "router-ospf", "bgp": lambda: "router-bgp", "dhcpserver": lambda: "dhcp-server",
-                 "dhcpsubnet": lambda: "dhcp-subnet-ipv4", "routemap": lambda: "route-map",
+                 "dhcpsubnet": lambda: "dhcp-subnet-ipv4", "mgmtssh": lambda: "mgmt-ssh",
+                 "mgmttelnet": lambda: "mgmt-telnet", "routemap": lambda: "route-map",
                  "stdacl": lambda: f"std-acl-{self.access_list.name}",
                  "extacl": lambda: f"acl-{self.access_list.name}"}.get(mode, lambda: "")()
         return f"{name}(config{'-' * bool(where)}{where})#"
@@ -219,7 +303,7 @@ class AristaTerminal(CiscoTerminal):
             raise TerminalError("OSPF is no longer running")
         return self.device.ospf
 
-    def _inside(self, text: str) -> None:
+    def _within(self, text: str) -> None:
         """Run a line the way the shared tables know it."""
         out = CiscoTerminal(self.device)
         try:
@@ -229,21 +313,21 @@ class AristaTerminal(CiscoTerminal):
 
     def _redistribute(self, source: str) -> None:
         bgp = f" {self.device.bgp.asn if self.device.bgp else 1}" if source == "bgp" else ""
-        self._inside(f"router ospf {self._ospf().number}\nredistribute {source}{bgp} subnets")
+        self._within(f"router ospf {self._ospf().number}\nredistribute {source}{bgp} subnets")
 
     def _ospf_here(self, area: IPv4Address | None) -> None:
         number = self.device.ospf.number if self.device.ospf else 1
         for iface in self.targets:
-            self._inside(f"interface {iface.name}\n" + (f"ip ospf {number} area {area}" if area is not None else
+            self._within(f"interface {iface.name}\n" + (f"ip ospf {number} area {area}" if area is not None else
                                                         f"no ip ospf {number} area 0"))
 
     def _advertise(self, network: IPv4Network, on: bool) -> None:
-        self._inside(f"router bgp {self.device.bgp.asn}\n{'' if on else 'no '}network {network.network_address} "
+        self._within(f"router bgp {self.device.bgp.asn}\n{'' if on else 'no '}network {network.network_address} "
                      f"mask {network.netmask}")
 
     def _bgp_import(self, on: bool = True) -> None:
         number = self.device.ospf.number if self.device.ospf else 1
-        self._inside(f"router bgp {self.device.bgp.asn}\n{'' if on else 'no '}redistribute ospf {number}")
+        self._within(f"router bgp {self.device.bgp.asn}\n{'' if on else 'no '}redistribute ospf {number}")
 
     # --- access lists and NAT -----------------------------------------------------------
     def _read_rule(self, text: str, extended: bool, start: str = "", firewall: bool = False) -> "Rule":
@@ -293,7 +377,7 @@ class AristaTerminal(CiscoTerminal):
             def run(number: int, *values: Any) -> None:
                 for iface in self.targets:
                     self._routed(iface)
-                    self._inside(f"interface {iface.name}\n{'no ' * no}vrrp {number} "
+                    self._within(f"interface {iface.name}\n{'no ' * no}vrrp {number} "
                                  + " ".join([tail, *map(str, values)]))
             return run
         return [Command("vrrp <vrid> ipv4 <ip>", put("ip"), ROUTED), Command("no vrrp <vrid> ipv4 <ip>", put("ip", True),

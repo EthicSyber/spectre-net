@@ -305,7 +305,7 @@ def running_config(d: "CiscoDevice", only: str | None = None) -> str:
     from .running_config import running_config as common
     head = ["! Command: show running-config", f"! device: {d.hostname} (SIM, EOS-{d.style.version})", "!"]
     out, block, mode, name = [], [], "", ""
-    lines = common(d).splitlines()
+    lines = common(d, access=False).splitlines()
 
     def close() -> None:
         nonlocal block
@@ -344,6 +344,7 @@ def running_config(d: "CiscoDevice", only: str | None = None) -> str:
         if not out:
             raise TerminalError("Interface does not exist")
         return "\n".join(out).removesuffix("\n!")
+    out += _access(d)
     if d.resolver.domain:
         out += [f"dns domain {d.resolver.domain}", "!"]
     out += [*_dhcp(d)]
@@ -355,6 +356,32 @@ def running_config(d: "CiscoDevice", only: str | None = None) -> str:
     if d.like != "switch":
         out += [f"{'' if d.stack.forwarding else 'no '}ip routing", "!"]
     return "\n".join([*head, *out, "end"])
+
+
+def _access(d: "CiscoDevice") -> list[str]:
+    """Accounts and the ways in."""
+    logins, out = d.logins, []
+
+    def kept(secret: str) -> str:
+        return f"{'sha512' if secret.startswith('$6$') else '5'} {secret}"
+
+    if logins.secret:
+        out += [f"enable password {kept(logins.secret)}", "!"]
+    for key, methods in logins.lists.items():
+        what, _, name = key.partition(" ")
+        out.append(f"aaa {'authorization exec' if what == 'exec' else f'authentication {what}'} {name} {' '.join(methods)}")
+    for kind in ("radius", "tacacs"):
+        out += [f"{kind}-server host {s.address} key {s.secret}" for s in getattr(logins, kind).values() if s.address]
+    for name in logins.names:
+        level = logins.privileges.get(name, 1)
+        out.append(f"username {name} privilege {level} " + (f"secret {kept(logins.secrets[name])}" if name in logins.secrets
+                                                            else "nopassword"))
+    out += ["!"] * bool(logins.names)
+    if "motd" in logins.banners:
+        out += ["banner motd", *logins.banners["motd"].split("\n"), "EOF", "!"]
+    ways = logins.lines["vty0"].transport
+    out += [] if "ssh" in ways else ["management ssh", "   shutdown", "!"]
+    return out + (["management telnet", "   no shutdown", "!"] if "telnet" in ways else [])
 
 
 def _dhcp(d: "CiscoDevice") -> list[str]:

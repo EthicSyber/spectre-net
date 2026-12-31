@@ -1,16 +1,20 @@
 # What the comparison runs, as Ubuntu 24.04 packages
 bind9-dnsutils
+charon-systemd
 chrony
 curl
 dnsmasq
 eapoltest
 ffmpeg
 freeradius
+freeradius-utils
 frr
+inetutils-inetd
 iproute2
 iputils-ping
 isc-dhcp-client
 keepalived
+libauthen-tacacsplus-perl
 libcharon-extra-plugins
 libiscsi-bin
 libnfs-utils
@@ -18,6 +22,8 @@ lldpd
 net-tools
 netcat-openbsd
 nftables
+openssh-client
+openssh-server
 openvswitch-switch
 rsyslog
 sip-tester
@@ -25,7 +31,10 @@ snmp
 snmpd
 strongswan
 strongswan-swanctl
-charon-systemd
+telnet
+telnetd
+tftp-hpa
+tftpd-hpa
 traceroute
 tshark
 wireguard-go

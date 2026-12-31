@@ -190,6 +190,7 @@ class Translation:
         servers = [k[0] for k in leaf(system, "name-server") or {}]
         if servers:
             self.add("ip name-server " + " ".join(servers))
+        self._people(system)
         for name, _ in named(leaf(system, "syslog"), "host"):
             self.add(f"logging host {name}")
         for name, _ in named(leaf(system, "ntp"), "server"):
@@ -211,6 +212,24 @@ class Translation:
         self._policies()
         self._ospf()
         self._bgp()
+
+    def _people(self, system: "Tree | None") -> None:
+        """Accounts, and the ways to come in over the network."""
+        root = leaf(system, "root-authentication", "encrypted-password")
+        if root:
+            self.add(f"username root privilege 15 secret 5 {root}")
+        for name, how in named(leaf(system, "login"), "user"):
+            level = 15 if leaf(how, "class") == "super-user" else 1
+            secret = leaf(how, "authentication", "encrypted-password")
+            if not leaf(how, "class"):
+                self.fail(f"system login user {name}", "Missing mandatory statement: 'class'")
+            self.add(f"username {name} privilege {level}" + (f" secret 5 {secret}" if secret else ""))
+        if leaf(system, "login", "message"):
+            said = str(leaf(system, "login", "message")).replace("\\n", " ")
+            self.add(f"banner login ^C{said}^C")
+        ways = [way for way in ("ssh", "telnet") if has(system, "services", way)]
+        if ways:
+            self.add(f"transport input {' '.join(ways)}", "line vty 0 4")
 
     # --- switching -------------------------------------------------------------
     def _vlans(self) -> None:
@@ -744,6 +763,7 @@ class JunosFront(Front):
             _discard(tree, "system name-server")
             for server in servers:
                 put(tree, ["system", "name-server", server])
+        self._read_people(tree)
         if d.kind != "router":
             self._read_vlans(tree)
         for iface in list(d.interfaces.values()):
@@ -762,6 +782,20 @@ class JunosFront(Front):
         _discard(tree, path)
         if value is not None:
             put(tree, [*words, value])
+
+    def _read_people(self, tree: Tree) -> None:
+        logins = self.device.logins
+        ways = logins.lines["vty0"].transport
+        for way in ("ssh", "telnet"):
+            if (way in ways) != has(tree, "system", "services", way):
+                put(tree, ["system", "services", way]) if way in ways else _discard(tree, f"system services {way}")
+        for name in logins.names:
+            secret = logins.secrets.get(name) or (logins.salted(self.device.users[name]) if name in self.device.users else "")
+            start = ["system", "root-authentication"] if name == "root" else ["system", "login", "user", name]
+            if secret and leaf(tree, *(start if name == "root" else [*start, "authentication"]), "encrypted-password") != secret:
+                put(tree, [*start, *([] if name == "root" else ["authentication"]), "encrypted-password", secret])
+            if name != "root" and not leaf(tree, *start, "class"):
+                put(tree, [*start, "class", "super-user" if logins.privileges.get(name) == 15 else "read-only"])
 
     def _read_vlans(self, tree: Tree) -> None:
         known = {leaf(v, "vlan-id"): name for (name,), v in (leaf(tree, "vlans") or {}).items()}

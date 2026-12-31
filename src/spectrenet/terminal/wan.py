@@ -65,9 +65,6 @@ def commands(t: "CiscoTerminal") -> dict[str, list[Command]]:
     def template(number: int) -> None:
         pppoe_of(d).template = number
 
-    def user(name: str, password: str) -> None:
-        d.users[name] = password
-
     def pool(name: str, low: IPv4Address, high: IPv4Address | None = None) -> None:
         high = high or low
         if high < low or int(high) - int(low) > 65535:
@@ -178,8 +175,6 @@ def commands(t: "CiscoTerminal") -> dict[str, list[Command]]:
             Command("no interface dialer <byte>", lambda n: d.remove_interface(f"Dialer{n}")),
             Command("interface virtual-template <byte>", lambda n: t._interface(f"Virtual-Template{n}")),
             Command("no interface virtual-template <byte>", lambda n: d.remove_interface(f"Virtual-Template{n}")),
-            Command("username <word> password <word>", user), Command("username <word> password 0 <word>", user),
-            Command("no username <word>", lambda name: d.users.pop(name, None) and None),
             Command("ip local pool <word> <ip>", pool), Command("ip local pool <word> <ip> <ip>", pool),
             Command("no ip local pool <word>", lambda name: d.local_pools.pop(name, None) and None),
             Command("dialer-list <byte> protocol ip permit", lambda n: None),
@@ -220,8 +215,7 @@ def _match_up(d: "CiscoDevice") -> None:
 
 # --- saving ------------------------------------------------------------------------------------
 def running(d: "CiscoDevice") -> list[str]:
-    out = [f"username {name} password 0 {password}" for name, password in d.users.items()]
-    out += [f"ip local pool {name} {low}" + f" {high}" * (high != low) for name, (low, high) in d.local_pools.items()]
+    out = [f"ip local pool {name} {low}" + f" {high}" * (high != low) for name, (low, high) in d.local_pools.items()]
     if d.pppoe and d.pppoe.template:
         out += ["!", "bba-group pppoe global", f" virtual-template {d.pppoe.template}"]
     return out

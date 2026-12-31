@@ -24,6 +24,7 @@ from ..tools import PingReply
 from ..names import Names
 from . import wifi, wireguard
 from .base import Terminal, table
+from .remote_access import RemoteCommands
 from .server import ServerCommands
 
 if TYPE_CHECKING:
@@ -118,6 +119,7 @@ class HostTerminal(Terminal):
         self.cwd = "/home/user"
         self.stdin: str | None = None  # what came through a pipe
         more = self._more = ServerCommands(self)
+        remote = RemoteCommands(self)
         self._brief = False  # after "ip -br"
         self._family: int | None = None  # 4 or 6 after "ip -4" or "ip -6"
         self.commands: dict[str, tuple[Callable[[list[str]], str], str]] = {
@@ -158,20 +160,32 @@ class HostTerminal(Terminal):
             "exit": (self._exit, "close the terminal"),
         }
         last = {name: self.commands.pop(name) for name in ("history", "clear", "cls", "help", "exit")}
-        self.commands |= {**more.commands(), **last}
+        self.commands |= {**more.commands(), **remote.commands(), **last}
 
     @property
     def windows(self) -> bool:
         return self.device.os == "windows"
 
     @property
-    def prompt(self) -> str:
+    def _usual_prompt(self) -> str:
         where = self.cwd
         if self.windows:
             return "C:" + ("/Users/user" + where[10:] if (where + "/").startswith("/home/user/") else where).replace(
                 "/", "\\") + ">"
         short = "~" + where[10:] if (where + "/").startswith("/home/user/") else where
-        return f"user@{self.device.hostname}:{short}$ "
+        return f"{self.user or 'user'}@{self.device.hostname}:{short}$ "
+
+    # --- when somebody comes in over the network ----------------------------
+    @property
+    def user_prompt(self) -> str:  # type: ignore[override]
+        return f"{self.device.hostname} login: "
+
+    def _enter(self, privilege: int) -> str:
+        self.device.files.own.folders_to("/home/user/.ssh")
+        return ""
+
+    wrong = "\nLogin incorrect"
+    keys = {"\x04": "exit"}
 
     def _execute(self, line: str) -> str:
         if not line.strip():
@@ -1313,7 +1327,7 @@ class HostTerminal(Terminal):
         return table(rows, (max(12, *(len(name) + 2 for name, _ in rows)), 60))
 
     def _exit(self, _: list[str]) -> str:
-        self.closed = True
+        self._leave()
         return ""
 
 

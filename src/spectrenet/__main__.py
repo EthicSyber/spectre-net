@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import sys
+from getpass import getpass
 
 from .appliances import Printer
 from .errors import ConfigurationError, SpectreError
@@ -101,7 +102,15 @@ class Shell:
     def prompt(self) -> str:
         return self.current.prompt if self.current else "lab> "
 
+    @property
+    def hidden(self) -> bool:
+        """Whether it waits for a password."""
+        return bool(self.current and self.current.hidden)
+
     def execute(self, line: str) -> str:
+        if self.current and self.current.outside and line.strip() in ("exit", "quit"):
+            self.current = None  # get up from a console without signing in
+            return ""
         if self.current:
             out = self.current.execute(line)
             if self.current.closed:
@@ -150,7 +159,7 @@ class Shell:
         if word == "use":
             device = net[args[0]]
             self.current = self.terminals.setdefault(device.name, device.terminal())
-            return ""
+            return self.current.greeting
         if word == "look":
             return net[args[0]].status()
         if word == "refill":
@@ -357,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{net!r}\n" + net.names.text('Type "help" for the lab commands, or "use pc1" to sit down at a PC.'))
     while not shell.done:
         try:
-            line = input(shell.prompt)
+            line = getpass(shell.prompt) if shell.hidden else input(shell.prompt)
         except (EOFError, KeyboardInterrupt):
             print()
             break

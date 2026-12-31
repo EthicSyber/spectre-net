@@ -1,6 +1,7 @@
 """The network: devices, the cables between them, the clock and the events."""
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
@@ -39,6 +40,7 @@ class Network:
         self.names = Names(**names.to_dict()) if names else Names()
         self.names._keep = self.devices
         self._next_mac = 1
+        self.jobs: "deque[Any]" = deque()  # commands that somebody gave over the network, waiting for their turn
 
     # --- building ----------------------------------------------------------
     def add(self, device: D, *, mac: "Mac | str | None" = None) -> D:
@@ -176,14 +178,20 @@ class Network:
 
     def run(self, seconds: float | None = None, **options: Any) -> None:
         """Run for some simulated seconds, or until nothing is left to do."""
-        self.clock.run(seconds, **options)
+        until, end = options.pop("until", None), None if seconds is None else self.now + seconds
+        while True:
+            self.clock.run(None if end is None else max(0.0, end - self.now),
+                           until=(lambda: self.jobs or until()) if until else lambda: self.jobs, **options)
+            if not self.jobs or until and until():
+                return
+            self.jobs.popleft().work()
 
     def step(self) -> bool:
         return self.clock.step()
 
     def converge(self, seconds: float = 60.0) -> None:
         """Let spanning tree settle and DHCP finish, as you would after switching a lab on."""
-        self.clock.run(seconds)
+        self.run(seconds)
 
     def on(self, pattern: str, handler: Callable[[Event], None]) -> Callable[[], None]:
         return self.events.on(pattern, handler)

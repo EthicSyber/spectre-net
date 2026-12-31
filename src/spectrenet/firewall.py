@@ -184,6 +184,9 @@ class FirewallGate(Gate):
                 return verdict.deny("ROUTE-LOOKUP", "far-side", "this address is on the far side of the firewall")
             if packet.proto != ICMP and flow.dst[1] not in self.device.stack.ports_in_use(packet.proto):
                 return verdict.deny("ACCESS-LIST", "discarded", "the firewall does not offer this service")
+            way = {22: "ssh", 23: "telnet"}.get(flow.dst[1]) if packet.proto == TCP else None
+            if way and not self.device.admits(way, packet.src):
+                return verdict.deny("ACCESS-LIST", "discarded", f"nobody may use {way} from there")
             return verdict
         if packet.proto == TCP and tcp_flags(packet) & (SYN | ACK) != SYN:
             return verdict.deny("FLOW-LOOKUP", "no-connection", "no connection")
@@ -338,6 +341,8 @@ class Firewall(Router):
         self.dhcp_enabled: set[str] = set()
         self.messages: deque[tuple[float, str]] = deque(maxlen=500)
         self.journal.facility = LOCAL4
+        self.managers: list[tuple[str, IPv4Network, str]] = []  # "ssh" or "telnet", from which network, in which zone
+        self.checked: set[str] = set()  # the ways in that look at the accounts
 
     def attached(self) -> None:
         super().attached()
@@ -352,6 +357,22 @@ class Firewall(Router):
     def running_config(self) -> str:
         from .terminal.firewall import running_config
         return running_config(self)
+
+    # --- who may manage it ---------------------------------------------------
+    def set_ways(self) -> None:
+        """Open the ports that somebody may use."""
+        for line in self.logins.lines.values():
+            if line.remote:
+                line.transport = frozenset(how for how, _, _ in self.managers)
+        self.doors.sync()
+
+    def admits(self, how: str, ip: IPv4Address) -> bool:
+        """Whether this address may manage the firewall this way."""
+        try:
+            zone = self.stack.lookup(ip)[0].zone
+        except NoRouteError:
+            return False
+        return any(way == how and ip in network and name == zone for way, network, name in self.managers)
 
     # --- zones and rules ---------------------------------------------------
     @property

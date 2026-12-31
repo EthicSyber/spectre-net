@@ -15,7 +15,7 @@ from .discovery import Discovery
 from .duties import Duties
 from .errors import (SpectreError, ConfigurationError, DeviceNotAttachedError, DnsError, InterfaceError,
                      NameNotFoundError, NetworkError, NoFreeInterfaceError, PacketDecodeError, PacketError,
-                     TcpTimeoutError, TransportError, UnknownInterfaceError, WirelessError)
+                     SignInError,                     TcpTimeoutError, TransportError, UnknownInterfaceError, WirelessError)
 from .events import Event
 from .ipsec import Ike, simple_tunnel
 from .interfaces import Interface, Loopback, Null, Port, PortChannel, SubInterface, Svi, full_name
@@ -26,6 +26,8 @@ from .packets.stp import IEEE_MAC, PVST_MAC
 from .nat import RouterGate
 from .bgp import Bgp
 from .fronts import front_for
+from .logins import Logins
+from .remote import Doors, RemoteTerminal
 from .gateways import Gateways
 from .ospf import Ospf
 from .policy import Policy
@@ -38,6 +40,7 @@ from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, Resolver
 from .services.dns import reverse_name
 from .services.dhcp import relay
 from .services.radius import RadiusServer
+from .services.tacacs import TacacsServer
 from .services.printing import print_document
 from .services.rtsp import StreamResult, watch
 from .services.syslog import CiscoJournal, Journal, StyledJournal
@@ -56,6 +59,7 @@ if TYPE_CHECKING:
     from .packets.discovery import Introduction
     from .terminal.base import Terminal
 
+BOOT = 30.0  # seconds that a reload takes
 DEFAULT_ROUTE, DEFAULT_ROUTE6 = IPv4Network("0.0.0.0/0"), IPv6Network("::/0")
 
 
@@ -63,6 +67,7 @@ class Device(Duties):
     """Shared behaviour. Every device has interfaces, an IP stack and a resolver."""
 
     kind = "device"
+    command_line = False  # whether people can sign in to it
     adapter = True  # has its own plug
     power_class = 0  # 1 to 4 for devices that can run on power from their cable (see power.py)
     watts = 0.0  # what it really uses
@@ -105,6 +110,10 @@ class Device(Duties):
         self.discovery: "Discovery | None" = None
         self.pppoe: Lines | None = None  # logging in to a provider, or being one
         self.users: dict[str, str] = {}  # names and passwords of those who may log in
+        self.tacacs_server: TacacsServer | None = None
+        self.logins = Logins(self)  # who may use this device itself, and through which lines
+        self.doors = Doors(self)
+        self.boots = 0  # how often it was reloaded
         self.local_pools: dict[str, tuple[IPv4Address, IPv4Address]] = {}  # addresses to hand out to them
         self._start_duties()
         self._dhcp_socket: Any = None
@@ -121,6 +130,7 @@ class Device(Duties):
         """Called by the network once the device has a clock and a MAC address."""
         for iface in list(self.interfaces.values()):
             iface.refresh()
+        self.doors.sync()
         if self.discovery:
             self.discovery.start()
         if self.powered:
@@ -454,7 +464,11 @@ class Device(Duties):
         return self.call_server
 
     def serve_radius(self, users: "dict[str, str] | None" = None, secret: str = "") -> RadiusServer:
-        """Start a login server for company Wi-Fi. ``users`` maps names to passwords. Access points need ``secret``."""
+        """Start a login server for company Wi-Fi, routers and switches. ``users`` maps names to passwords.
+
+        Access points and other devices that ask need the same ``secret``. ``.add(name, password, privilege)`` adds
+        somebody with other rights.
+        """
         if not self.radius_server:
             self.radius_server = RadiusServer(self)
         if secret:
@@ -462,6 +476,66 @@ class Device(Duties):
         for name, password in (users or {}).items():
             self.radius_server.add(name, password)
         return self.radius_server
+
+    def serve_tacacs(self, secret: str = "", enable: str = "") -> TacacsServer:
+        """Start a TACACS+ server, which decides who may use the routers and switches that ask it.
+
+        They need the same ``secret``. Add people with ``.add(name, password, privilege)``. ``enable`` is the
+        password for "enable", for devices that ask here for that too.
+        """
+        if not self.tacacs_server:
+            self.tacacs_server = TacacsServer(self)
+        self.tacacs_server.secret = secret or self.tacacs_server.secret
+        self.tacacs_server.enable = enable or self.tacacs_server.enable
+        return self.tacacs_server
+
+    # --- being used from elsewhere, and using others ------------------------
+    def add_user(self, name: str, password: str, privilege: int = 15) -> None:
+        """Give somebody an account on this device. ``privilege`` 15 may do everything, 1 may only look."""
+        if not 0 <= privilege <= 15:
+            raise ConfigurationError("A privilege level is a number from 0 to 15")
+        if not password:
+            raise ConfigurationError("A login needs a name and a password")
+        self.logins.add(name, secret=self.logins.salted(password), privilege=privilege)
+
+    def serve_ssh(self, users: "dict[str, str] | None" = None, *, telnet: bool = False) -> None:
+        """Let people sign in over the network with SSH. ``users`` maps names to passwords, and they may do everything.
+
+        ``telnet`` opens the older way in as well, which sends every password in the clear.
+        """
+        self.terminal().close()  # complains when there is no command line
+        if self.kind == "pc":
+            self.files.own.folders_to("/home/user/.ssh")
+        for name, password in (users or {}).items():
+            self.add_user(name, password)
+        logins = self.logins
+        if not logins.host_key():
+            logins.make_key()
+        for line in logins.lines.values():
+            if line.remote:
+                line.transport = frozenset({"ssh", "telnet"} if telnet else {"ssh"})
+                line.login = "local"
+        self.doors.sync()
+
+    def ssh(self, target: "str | IP", user: str, password: str = "", *, port: int = 22) -> RemoteTerminal:
+        """Sign in to another device. The result has ``execute(line)``, ``prompt`` and ``close()``.
+
+        Raises SignInError for a wrong password, and TcpRefusedError when SSH is not switched on there.
+        """
+        session = RemoteTerminal(self, self.resolve(target), "ssh", user, port)
+        session.reach()
+        if not session.trust() and not session.sign_in(password):
+            session.close()
+            raise SignInError(f"{session.ip} did not accept this name and password")
+        session.read()
+        return session
+
+    def telnet(self, target: "str | IP", port: int = 23) -> RemoteTerminal:
+        """Open a Telnet session. Names and passwords are typed with ``execute``, as a person would."""
+        session = RemoteTerminal(self, self.resolve(target), "telnet", port=port)
+        session.reach()
+        session.greeting = session.read()
+        return session
 
     # --- tools that run the clock until they finish ------------------------
     def _finish(self, done: Callable[[], bool]) -> None:
@@ -713,6 +787,7 @@ class CiscoDevice(Device):
     """Anything configured through a network vendor's command line: Cisco's, unless ``os`` says otherwise."""
 
     os = "ios"
+    command_line = True
     battery = False
     introduction: tuple[str, tuple[str, ...]] = ("SIM", ())  # platform and capabilities, for CDP and LLDP
 
@@ -733,6 +808,7 @@ class CiscoDevice(Device):
         self.bgp: Bgp | None = None
         self.ike: Ike | None = None  # the keys of its VPN tunnels
         self.gateways = Gateways(self)
+        self.reload_timer: Any = None  # of "reload in"
         self._checking = False  # whether tunnels are about to be looked at
         self.policy = Policy()  # prefix lists and route maps
         if self.forwarding:
@@ -808,6 +884,40 @@ class CiscoDevice(Device):
         if self.ike:
             self.ike.reset()
         super().power_off()
+
+    def reload(self) -> None:
+        """Start again, which takes half a minute. Whatever was not saved with "write memory" is lost.
+
+        Only routers and switches with Cisco's or Arista's command line forget. Other devices keep what they have.
+        """
+        if not self.powered:
+            raise ConfigurationError(f"{self.name} is switched off")
+        self.power_off()
+        self.switched_on = True
+        if self.os in ("ios", "eos") and self.kind in ("router", "switch", "layer3switch"):
+            self._forget()
+        self.boots += 1
+        self.clock.after(BOOT, self.power_on)
+
+    def _forget(self) -> None:
+        """Become a new device, with the same ports, cables and place, and read the saved configuration."""
+        from .lab import reborn
+        net, mac, boots, key = self.network, self.base_mac, self.boots, self.logins.key
+        cables = {port.name: port.link for port in self.ports}
+        kept, feed, startup = {n: getattr(self, n) for n in self.saved_fields}, self.feed, self.startup_config
+        net.clock.drop(self)
+        reborn(self)
+        self.network, self.base_mac, self.boots, self.feed, self.powered = net, mac, boots, feed, False
+        self.startup_config, self.logins.key = startup, key
+        for port in self.ports:
+            link = port.link = cables[port.name]
+            if link:
+                link.swap(link.a if link.a.device is self and link.a.name == port.name else link.b, port)
+        for name, value in kept.items():
+            setattr(self, name, value)
+        if startup:
+            self.configure(startup, saved=True)
+        self.attached()
 
     def relay_dhcp(self, datagram: UdpDatagram, packet: Any, iface: Interface | None) -> bool:
         return self.forwarding and packet.dst.version == 4 and relay(self, datagram.payload, iface)

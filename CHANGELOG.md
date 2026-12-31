@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.13.0
+
+**New**
+
+- [Signing in](docs/signing-in.md): accounts, passwords and lines on Cisco, Arista, Juniper and MikroTik devices, firewalls
+  and PCs. `add_user`, `serve_ssh`, `ssh` and `telnet` from Python, `ssh`, `telnet` and `ssh-keygen` at the prompt.
+- Telnet and SSH over the simulated network, from any device to any other, and compared with OpenSSH.
+- Company logins for routers and switches: `serve_tacacs`, and `serve_radius` with a `privilege` for each person.
+- `reload`, `reload in`, `copy` to and from a TFTP server (`serve_tftp`), `| include`, `| exclude`, `| begin`, `| section`
+  and `| count`, `show inventory`, `show interfaces description`, `show users`, `show line` and more.
+- The sample office can be looked after from `pc1`: `ssh admin@core`, password `office`.
+- Events `login.accepted`, `login.refused`, `ssh.enabled`, `config.changed`, `tacacs.verdict`, `tacacs.ignored` and
+  `tftp.stored`.
+
+**Changed**
+
+- A device answers `show running-config` with its `line` settings too.
+- `enable` asks for a password when there is one. A terminal that waits for a password says so in `terminal.hidden`.
+
 ## 0.12.0
 
 **New**

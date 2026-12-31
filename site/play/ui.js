@@ -34,6 +34,7 @@
   function setPrompt() {
     prompt.textContent = python ? ">>> " : /\s$/.test(state.prompt) ? state.prompt : state.prompt + (state.cisco ? "" : " ");
     $("python").setAttribute("aria-pressed", python);
+    input.classList.toggle("quiet", !!state.hidden && !python);  // a password does not show
     map.here = state.at; map.wake();
   }
 
@@ -104,7 +105,7 @@
   }
   function run(line) {
     if (busy) return Promise.resolve();
-    echo(line); if (line.trim()) { history.push(line); } back = history.length;
+    var quiet = state.hidden && !python; echo(quiet ? "" : line); if (line.trim() && !quiet) { history.push(line); } back = history.length;
     if (python && line.trim() === "exit") { python = false; setPrompt(); return Promise.resolve(); }
     setBusy(true); tell("Running...", "loading");
     return ask({ type: python ? "python" : "run", line: line }).then(function (m) {
@@ -112,10 +113,12 @@
     });
   }
   // Types for the visitor: [["pc1", "ping www.office.lab"], ["", "wait 60"]] sits down where each line belongs first.
-  function go(where) {
-    if (state.at === where) return Promise.resolve(true);
+  function go(where, tried) {
+    tried = tried || 0;
+    if (state.at === where) return Promise.resolve(!state.hidden);
+    if (tried > 20) return Promise.resolve(false);
     var up = !!state.at;
-    return run(up ? "exit" : "use " + where).then(function () { return up ? go(where) : state.at === where; });
+    return run(up ? "exit" : "use " + where).then(function () { return up ? go(where, tried + 1) : state.at === where; });
   }
   function type(steps) {
     python = false; setPrompt();
@@ -144,6 +147,7 @@
       input.value = ""; grow(); run(v);
     } else if (e.key === "Tab" && !e.shiftKey && v) {
       e.preventDefault();
+      if (state.hidden && !python) return;
       if (python) { input.setRangeText("    ", input.selectionStart, input.selectionEnd, "end"); return; }
       if (!busy) ask({ type: "words", line: v }).then(function (words) {
         if (!words.length || input.value !== v) return;

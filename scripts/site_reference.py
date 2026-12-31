@@ -22,6 +22,7 @@ from spectrenet.errors import SpectreError
 from spectrenet.faults import Faults
 from spectrenet.link import Link
 from spectrenet.junos_schema import SCHEMA, Leaf, Many
+from spectrenet.remote import RemoteTerminal
 from spectrenet.routeros_menus import MENUS
 from spectrenet.terminal import FirewallTerminal, HostTerminal, Terminal
 
@@ -42,11 +43,11 @@ GROUPS = [
     ("Simple boxes", "They have no command line. `status()` shows what you would see by looking at them.",
      ["Hub", "UnmanagedSwitch", "MediaConverter", "PowerInjector"]),
     ("Recordings, results and terminals", "", ["Capture", "CapturedFrame", "Event", "PingResult", "PingReply",
-                                               "TraceResult", "Terminal"]),
+                                               "TraceResult", "Terminal", "RemoteTerminal"]),
 ]
 ELSEWHERE = {"Faults": Faults, "Link": Link, "CiscoDevice": CiscoDevice, "CapturedFrame": CapturedFrame,
              "PingResult": tools.PingResult, "PingReply": tools.PingReply, "TraceResult": tools.TraceResult,
-             "Terminal": Terminal}
+             "Terminal": Terminal, "RemoteTerminal": RemoteTerminal}
 
 NOTES = {
     "CapturedFrame": "One recorded frame: when, on which device and port, and its bytes. `str()` gives a tcpdump-style line.",
@@ -93,13 +94,17 @@ NOTES = {
     "PingResult.loss": "The share without an answer, from 0 to 1.", "PingResult.rtts": "Round-trip times in seconds.",
     "PingReply.ok": "Whether it was answered.", "CapturedFrame.protocol": "Such as `\"ARP\"` or `\"TCP\"`.",
     "TraceResult.path": "The address at each hop, or None where nobody answered.",
-    "Terminal.prompt": "The text in front of the cursor.",
+    "Terminal.prompt": "The text in front of the cursor.", "Terminal.close": "Hang up what was started here.",
+    "Terminal.hidden": "Whether it waits for a password, which should not show while it is typed.",
+    "RemoteTerminal.closed": "Whether the session is over.", "RemoteTerminal.prompt": "The text in front of the cursor there.",
+    "RemoteTerminal.fingerprint": "The fingerprint of the other side's SSH key.",
 }
 # Called by the engine rather than by you.
 INSIDE = {"attached", "neighbor_heard", "address_bound", "addresses_changed", "routes_changed", "relay_dhcp", "port_shut",
           "sending", "urgent", "cable_power", "station_ready", "station_gone", "radio_changed", "bridge_frame", "missing",
           "apply", "native_vlan", "like", "push", "to_members", "update_dhcp", "level", "busy_until", "recent_ping_ids",
-          "snmp_agent", "describe", "far_end_ready", "impair", "transmit", "deliver", "lan"}
+          "snmp_agent", "describe", "far_end_ready", "impair", "transmit", "deliver", "lan",
+          "admits", "set_ways", "swap", "arrive", "wait", "sign_in", "prove", "trust", "reach", "read", "greeting"}
 SAME = {"terminal", "status", "power_on", "set_ip", "free_port", "power_off"}  # described once, on Device
 
 
@@ -214,7 +219,8 @@ FAMILIES = [
     ("Switching", ("mac", "stp", "channel", "security", "snooping", "guard", "storm", "cdp", "neighbor")),
     ("Addresses and names", ("arp", "ndp", "dhcp", "dns", "ipv6", "router")),
     ("Routing", ("ospf", "bgp", "gateway", "tunnel")), ("Filtering and address translation", ("acl", "filter", "nat", "firewall", "connection")),
-    ("Connections and services", ("tcp", "http", "tftp", "radius", "printer", "camera")),
+    ("Connections and services", ("tcp", "http", "tftp", "printer", "camera")),
+    ("Signing in", ("login", "ssh", "radius", "tacacs", "config")),
     ("Phones", ("phone", "voice")), ("Wireless", ("wifi", "capwap")),
     ("Data centre", ("balancer", "proxy", "storage", "nfs", "iscsi", "monitor", "snmp", "syslog", "ntp")),
     ("Modems, VPN and the internet", ("modem", "ppp", "mobile", "internet", "vpn")),
@@ -223,6 +229,11 @@ MEANING = {
     "frame.sent": "A frame left a port, or an antenna. `raw` holds its bytes.", "frame.received": "A frame arrived.",
     "frame.dropped": "A frame was thrown away. `reason` says why.", "frame.collision": "Two devices on a hub spoke at once.",
     "packet.forwarded": "A router passed a packet on.", "packet.dropped": "An IP packet was thrown away. `reason` says why.",
+    "login.accepted": "Somebody signed in to a device. `line` is where, `by` who decided.",
+    "login.refused": "A name or a password was wrong.", "ssh.enabled": "A device can be reached with SSH now.",
+    "config.changed": "Somebody left configuration mode.", "tacacs.verdict": "A TACACS+ server let somebody in, or did not.",
+    "tacacs.ignored": "A TACACS+ message with the wrong secret, or from a stranger.",
+    "tftp.stored": "A TFTP server got a file.",
     "icmp.echo": "Somebody was pinged.", "link.up": "An interface came up.", "link.down": "An interface went down.",
     "device.power": "A device was switched on or off.", "fault.unplugged": "A cable was pulled out.",
     "fault.plugged": "A cable was put back.", "fault.changed": "A cable's loss, delay or damage was changed.",

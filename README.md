@@ -48,6 +48,7 @@ Things to try:
 | `use pc1` | `traceroute www.office.lab`, `arp -a`, `nslookup 10.0.99.10` | Linux output |
 | `use pc2` | `ipconfig /all`, `tracert www.office.lab` | Windows output |
 | `use core` | `enable`, `show spanning-tree vlan 10`, `show ip route` | Cisco-style output |
+| `use pc1` | `ssh admin@core`, `yes`, `office`, then `show users` | sign in to the switch from your desk; `sw1`, `sw2` and `r1` too |
 | `lab>` | `unplug sw1 core`, then `wait 60` | spanning tree moves to the spare link |
 | `lab>` | `capture lab.pcap`, do something, `capture stop` | a file for Wireshark |
 
@@ -397,6 +398,8 @@ same on all of them, and `net.save` keeps everything.
   A game turns those events into animation, a lesson into explanations.
 * **Break it:** `net.faults` has `unplug`, `loss`, `delay`, `corrupt`, `duplicate`, `duplicate_ip`,
   `power_off` and `clear`.
+* **Sign in:** `pc.ssh("10.0.0.1", "ada", "engine").execute("show version")`, with accounts, SSH, Telnet, RADIUS and
+  TACACS+: [signing in](docs/signing-in.md).
 * **Rename it:** `Network(names=Names(devices={"switch": "relay"}, commands={"ping": "knock"}))` gives things the names
   of your own world, and everything works the same: [your own names](docs/names.md).
 * **Keep it:** `net.save("lab.json")` and `Network.load("lab.json")`, with
@@ -410,6 +413,10 @@ same on all of them, and `net.save` keeps everything.
 * A lost cable in an EtherChannel is not noticed by anything above it. Ports with different settings are suspended.
 * An LACP port with no neighbour acts as an ordinary port. Mode `on` assumes a neighbour, and is shut if that is wrong.
 * Port security keeps "sticky" addresses in the configuration and forgets the others when the cable comes out.
+* Nobody gets into a new router over the network until it has a password, and SSH needs `crypto key generate rsa` first.
+* Telnet shows every password to whoever records the traffic. SSH shows only who talks to whom.
+* A device asks its own accounts only when no login server answers. A server that says no is believed.
+* `reload` forgets whatever was not saved with `write memory`. `reload in 5` brings you back if you lock yourself out.
 * Devices on a hub share its speed, hear each other's traffic and collide when they talk at once.
 * An unmanaged switch cannot stop a loop. It passes CDP and spanning tree on, so switches either side look directly
   connected. If it joins old and rapid spanning tree switches, a loop can last some seconds after a change.
@@ -505,8 +512,14 @@ printers and cameras.
 Time-based and reflexive access lists, access lists on switch ports, NAT of outside addresses, NAT on layer 3 switches,
 firewall failover, TCP sequence checks on the firewall, UPnP, PAgP, MST, port security on trunks, VLAN access
 maps, private VLANs, 802.1X, remote mirroring, policing, shaping and policy maps, encrypted calls, video calls,
-transfer, hold and voicemail, calls through NAT, Cisco's own phone protocol (SCCP), passwords, TCP congestion control
+transfer, hold and voicemail, calls through NAT, Cisco's own phone protocol (SCCP), TCP congestion control
 and more than one IPv4 address per interface.
+
+Of signing in: `scp` and `sftp`, SSH tunnels and agents, SSH version 1, any key exchange but curve25519 and any cipher but
+aes128-ctr, accounting, command-by-command authorization, custom privilege levels for commands, login blocking, and a
+home folder for each user (they share `/home/user`). Output is not paged, and Tab does not complete over SSH. Wireless
+controllers, access points and the appliances (load balancer, proxy, storage) have no sign-in of their own. Junos and
+RouterOS devices ask no login servers. `reload` on Junos and RouterOS keeps everything, as theirs is saved at once.
 
 Of Wi-Fi: 6 GHz, radar on 5 GHz channels, power saving, fast roaming (802.11r), mesh, several streams to several clients
 at once, WPA3 for company logins, and any login method but EAP-pwd. Radio is signal strength by distance and walls, on
@@ -556,7 +569,8 @@ client's side of Wi-Fi and `wifi` the access point's, `ciphers` and `dragonfly` 
 `controller` and `gadgets` the devices. `clocks`, `files` and `duties` give every device a clock, files and server jobs.
 `balancer`, `servers`, `storage` and `monitor` are the data centre. `modems`, `mobile`, `ppp`, `pppoe` and `serial_line`
 are the ways to the internet, which is `internet`. `ipsec`, `wireguard` and `vpn` are the VPNs, and `vpn_ciphers` their
-mathematics. `names` lets a world call things something else. `styles` knows how each vendor names things, `junos` and `routeros` turn their configurations into ours,
+mathematics. `logins` holds accounts and lines, `aaa` decides
+who gets in, `ssh`, `telnet` and `keys` are the protocols, and `remote` is both ends of a session. `names` lets a world call things something else. `styles` knows how each vendor names things, `junos` and `routeros` turn their configurations into ours,
 helped by `junos_schema`, `routeros_menus`, `junos_rules`, `routeros_rules`, `translate` and `stateful`. `devices` assembles them, and `terminal/` puts command lines on top. Run the
 tests with `pytest`.
 

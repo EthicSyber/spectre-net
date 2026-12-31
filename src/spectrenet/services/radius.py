@@ -12,8 +12,8 @@ from ..errors import ConfigurationError, PacketError, SignInError, SpectreError
 from ..interfaces import check_vlan
 from ..packets.eapol import (FAILURE, IDENTITY, PWD, PWD_COMMIT, PWD_CONFIRM, PWD_ID, REQUEST, SUCCESS, Eap)
 from ..packets.radius import (ACCESS_ACCEPT, ACCESS_CHALLENGE, ACCESS_REJECT, ACCESS_REQUEST, CALLED, CALLING, EAP,
-                              NAS_IP, NAS_NAME, PORT_TYPE, RADIUS_PORT, SIGNATURE, STATE, TUNNEL_GROUP, TUNNEL_MEDIUM,
-                              TUNNEL_TYPE, USER, Radius, find_key, hide_keys)
+                              NAS_IP, NAS_NAME, PASSWORD, PORT_TYPE, RADIUS_PORT, SIGNATURE, STATE, TUNNEL_GROUP, TUNNEL_MEDIUM,
+                              TUNNEL_TYPE, USER, Radius, find_key, hide_keys, level, uncover)
 
 if TYPE_CHECKING:
     from ..devices import Device
@@ -31,6 +31,7 @@ def pwd_offer(ident: int, name: bytes, token: bytes, code: int) -> Eap:
 class Person:
     password: str
     vlan: int | None = None
+    privilege: int = 1
 
 
 @dataclass
@@ -59,11 +60,16 @@ class RadiusServer:
             self.add(name, password)
         self.socket = device.stack.udp_open(RADIUS_PORT, self._receive)
 
-    def add(self, name: str, password: str, vlan: int | None = None) -> None:
-        """Let somebody in. ``vlan`` puts their devices there, wherever they sign in."""
+    def add(self, name: str, password: str, vlan: int | None = None, privilege: int = 1) -> None:
+        """Let somebody in. ``vlan`` puts their devices there, wherever they sign in.
+
+        ``privilege`` is for those who look after routers and switches: 15 may do everything there, 1 may only look.
+        """
+        if not 0 <= privilege <= 15:
+            raise ConfigurationError("A privilege level is a number from 0 to 15")
         if not name or not password:
             raise ConfigurationError("A login needs a name and a password")
-        self.users[name] = Person(password, check_vlan(vlan) if vlan is not None else None)
+        self.users[name] = Person(password, check_vlan(vlan) if vlan is not None else None, privilege)
 
     def remove(self, name: str) -> None:
         if self.users.pop(name, None) is None:
@@ -79,6 +85,9 @@ class RadiusServer:
             return
         if not secret or not request.signed_with(secret):
             self.device.emit("radius.ignored", client=src, reason="it does not know the shared secret")
+            return
+        if request.get(PASSWORD) is not None:
+            self._password(request, secret, src, port)
             return
         state = request.get(STATE) or b""
         session = self._sessions.get(state)
@@ -106,6 +115,17 @@ class RadiusServer:
         out = Radius(code, request.ident, bytes(16), attributes).encode(secret, request.authenticator)
         session.last = request.authenticator, out
         self.socket.send(out, src, port)
+
+    def _password(self, request: Radius, secret: str, src: Any, port: int) -> None:
+        """Somebody signs in on a router or switch, which sends their password along."""
+        user = (request.get(USER) or b"").decode("utf-8", "replace")
+        person = self.users.get(user)
+        good = person is not None and person.password == uncover(request.get(PASSWORD) or b"", secret, request.authenticator)
+        self.accepted, self.refused = self.accepted + good, self.refused + (not good)
+        self.device.emit("radius.verdict", user=user, accepted=good, client=src)
+        attributes = (*(level(person.privilege) if good and person else ()), (SIGNATURE, bytes(16)))
+        self.socket.send(Radius(ACCESS_ACCEPT if good else ACCESS_REJECT, request.ident, bytes(16), attributes).encode(
+            secret, request.authenticator), src, port)
 
     def _judge(self, session: _Session, message: Eap, request: Radius, secret: str) -> "tuple[int, Eap, tuple]":
         session.ident = (message.ident + 1) % 256

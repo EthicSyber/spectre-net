@@ -14,7 +14,7 @@ from .errors import ConfigurationError, IncompleteCommandError, InvalidInputErro
 if TYPE_CHECKING:
     from .devices import CiscoDevice
 
-UNDO = {"ip mtu": "ip mtu 1500", "hostname": "", "encapsulation": "", "switchport trunk encapsulation": "",
+UNDO = {"transport input": "@ways", "banner motd": "no banner motd", "ip mtu": "ip mtu 1500", "hostname": "", "encapsulation": "", "switchport trunk encapsulation": "",
         "switchport mode trunk": "switchport mode access", "shutdown": "no shutdown", "lldp run": "no lldp run",
         "no spanning-tree vlan": None, "ip name-server": "no ip name-server",
         "channel-group": "no channel-group", "no switchport": "switchport", "spanning-tree mode": "",
@@ -30,6 +30,8 @@ def undo(line: str) -> str:
     if line.startswith("redistribute"):
         words = line.split()
         return "no " + " ".join(words[:3 if words[1] in ("ospf", "bgp") else 2])
+    if line.startswith("username "):
+        return "no " + " ".join(line.split()[:2])
     for start, answer in UNDO.items():
         if line.startswith(start):
             return line[3:] if answer is None else answer
@@ -58,6 +60,12 @@ def apply(device: "CiscoDevice", old: "list[tuple[str, str]]", new: "list[tuple[
     def special(line: str) -> None:
         """What IOS has no words for."""
         word, *rest = line.split()
+        if word == "@ways":  # back to what a new device has
+            usual = type(device.logins)(device).lines["vty0"].transport
+            for vty in device.logins.lines.values():
+                vty.transport = usual if vty.remote else vty.transport
+            device.doors.sync()
+            return
         if word == "@only":
             ranges = [r.split("-") for r in rest[1:]]
             device.dhcp_server.only(IPv4Network(rest[0]), [(IPv4Address(low), IPv4Address(high)) for low, high in ranges])

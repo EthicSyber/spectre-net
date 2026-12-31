@@ -19,7 +19,7 @@ from ..port_security import VIOLATIONS, PortSecurity
 from ..services.dhcp import DhcpPool
 from ..snooping import ArpList
 from ..tools import Ping, Traceroute
-from . import ipv6, messages, monitoring, ports, routing, show, show_routing, voice, vpn, wan, wireless
+from . import access, everyday, ipv6, messages, monitoring, ports, routing, show, show_routing, voice, vpn, wan, wireless
 from .base import Terminal
 from .parser import Command, complete, match
 from .rules import expected, parse_rule
@@ -55,15 +55,21 @@ def error_text(line: str, error: SpectreError, prompt: str = "") -> str:
 class CiscoTerminal(Terminal):
     """Modes, abbreviations, ``?`` help and error messages follow IOS.
 
-    There are no passwords: ``enable`` always works.
+    ``enable`` asks for a password when the device has one, and the console asks who you are when its line says so.
     """
 
     device: "CiscoDevice"
-    console_events = messages.CONSOLE
+    quick_help = True
+    keys = {"\x1a": "end", "\x04": "exit"}
+    console_events = messages.CONSOLE + messages.DEBUG
 
     def __init__(self, device: "CiscoDevice") -> None:
         super().__init__(device)
         self.mode = "user"
+        self.privilege = 1
+        self.lines: list[Any] = []  # the lines being configured
+        self.parked: list[Any] = []  # sessions on other devices that were left open
+        self.monitoring = True  # whether console messages show up here
         self.targets: list[Interface] = []
         self.vlan = 0
         self.pool: DhcpPool | None = None
@@ -79,15 +85,21 @@ class CiscoTerminal(Terminal):
         if device.network:
             self._offs = [device.network.on(pattern, self._logged) for pattern in self.console_events]
         self._tables = {mode: [c for c in table if c.on(device.like)] for mode, table in self._every_command().items()}
+        if self._guarded():
+            self._sign_in()
 
     def close(self) -> None:
         """Stop collecting console log messages."""
+        super().close()
+        for session in self.parked:
+            session.close()
+        self.parked = []
         for off in self._offs:
             off()
         self._offs = []
 
     @property
-    def prompt(self) -> str:
+    def _usual_prompt(self) -> str:
         suffix = {"user": ">", "exec": "#", "config": "(config)#", "if": "(config-if)#",
                   "subif": "(config-subif)#", "range": "(config-if-range)#", "vlan": "(config-vlan)#",
                   "dhcp": "(dhcp-config)#", "stdacl": "(config-std-nacl)#", "extacl": "(config-ext-nacl)#",
@@ -95,11 +107,11 @@ class CiscoTerminal(Terminal):
                   "vglobal": "(config-register-global)#", "vdn": "(config-register-dn)#",
                   "vpool": "(config-register-pool)#", "ospf": "(config-router)#",
                   "bgp": "(config-router)#", "routemap": "(config-route-map)#", "track": "(config-track)#",
-                  **wireless.PROMPTS, **wan.PROMPTS, **vpn.PROMPTS}[self.mode]
+                  **wireless.PROMPTS, **wan.PROMPTS, **vpn.PROMPTS, **access.PROMPTS}[self.mode]
         return self.device.hostname + suffix
 
     def _logged(self, event: "Event") -> None:
-        if event.device != self.device.name:
+        if event.device != self.device.name or not self.monitoring:
             return
         stamp = show.stamp(self.device, event.time)
         self._log += [f"{stamp}: {line}" for line in messages.console(event, self.device, self.debugging)]
@@ -111,7 +123,7 @@ class CiscoTerminal(Terminal):
             self.debugging.add(what)
         else:
             self.debugging -= {what} if what else set(self.debugging)
-        name = {"ospf": "OSPF adjacency"}.get(what, "All possible")
+        name = {"ospf": "OSPF adjacency", "icmp": "ICMP packet"}.get(what, "All possible")
         return f"{name} debugging is {'on' if on else 'off'}" if what else "All possible debugging has been turned off"
 
     # --- running lines -----------------------------------------------------
@@ -135,9 +147,12 @@ class CiscoTerminal(Terminal):
         With ``saved`` a line that conflicts with another is left out, as at a real power-up: a
         shared address, say, whose interface moved to another network after it was given.
         """
-        self.mode = "config"
+        self.mode, self._question, self._starting = "config", None, saved
         for number, line in enumerate(commands.splitlines(), 1):
             text = line.strip()
+            if self._question:  # inside a banner
+                self._reply(line)
+                continue
             if not text or text.startswith("!") or text.startswith("version ") or text == "end":
                 continue
             try:
@@ -152,17 +167,22 @@ class CiscoTerminal(Terminal):
                     raise
                 warnings.warn(f"{self.device.name}: left out {text!r}: {exc.message}", stacklevel=3)
                 continue
-            if out.startswith("%") and "Warning" not in out and "Creating" not in out:
+            if out.startswith("%") and not any(word in out for word in ("Warning", "Creating", "Login disabled")):
                 raise TerminalError(f"Line {number}: {text!r}: {out.lstrip('% ')}")
-        self.mode = "exec"
+        self.mode, self._starting = "exec", False
+
+    _starting = False  # reading the saved configuration
 
     def _run(self, line: str) -> str:
-        if not self.device.powered:
+        if not self.device.powered and not self._starting:
             raise TerminalError("The device is switched off")
         if line.rstrip().endswith("?"):
             return self._help(line.rstrip()[:-1])
         if not line.strip() or line.strip().startswith("!"):
             return ""
+        line, wish = everyday.parts(line)
+        if wish:
+            return everyday.filtered(self._run(line), wish)
         if self.mode not in ("user", "exec"):
             word, _, rest = line.strip().partition(" ")
             if word.lower() == "do" and rest:
@@ -191,6 +211,10 @@ class CiscoTerminal(Terminal):
         return command.handler(*args) or ""
 
     def _help(self, line: str) -> str:
+        shown, wish = everyday.parts(line + " ")
+        if wish:
+            words = [w for w in everyday.FILTERS if w.startswith(wish.strip("? "))]
+            return "\n".join(f"  {w}" for w in words) if " " not in wish and words else "  LINE  Regular Expression"
         tables = [self._tables[self.mode]]
         if self.mode not in ("user", "exec", "config"):
             tables.append(self._tables["config"])
@@ -213,6 +237,8 @@ class CiscoTerminal(Terminal):
             monitoring.commands(self),
             wan.commands(self),
             vpn.commands(self),
+            access.commands(self),
+            everyday.commands(self),
         ):
             for mode, table in more.items():
                 tables[mode] = [*tables.get(mode, []), *table]
@@ -230,7 +256,8 @@ class CiscoTerminal(Terminal):
             Command("ping <word> source <iface>", lambda t, i: self._ping(t, source=self._own_address(i))),
             Command("ping <word> source <ip>", lambda t, ip: self._ping(t, source=ip)),
             Command("traceroute <word>", self._traceroute),
-            Command("exit", self._logout), Command("logout", self._logout), Command("enable", lambda: self._go("exec")),
+            Command("exit", self._logout), Command("logout", self._logout), Command("enable", self._enable),
+            Command("enable <privilege>", self._enable),
             Command("show version", shown(show.version)), Command("show clock", shown(show.clock)),
             Command("show history", lambda: "\n".join(f"  {line}" for line in self.history[-20:])),
             Command("show arp", shown(show.arp)), Command("show ip arp", shown(show.arp)),
@@ -272,7 +299,7 @@ class CiscoTerminal(Terminal):
             Command("show spanning-tree vlan <vlan>", shown(show.spanning_tree), SWITCHES),
         ]
         privileged = [
-            *both, Command("disable", lambda: self._go("user")),
+            *both, Command("disable", self._disable),
             Command("configure terminal", self._configure), Command("configure", self._configure),
             Command("show running-config", lambda: "Building configuration...\n\n" + d.running_config),
             Command("show startup-config", lambda: d.startup_config or "startup-config is not present"),
@@ -564,10 +591,81 @@ class CiscoTerminal(Terminal):
 
     # --- exec commands -----------------------------------------------------
     def _go(self, mode: str) -> None:
+        if self.mode not in ("user", "exec") and mode == "exec" and self.device.network:
+            where = f"{self.line.name} ({self.source})" if self.line.remote else "console"
+            self.device.emit("config.changed", by=self.user, where=where)
         self.mode = mode
 
+    def _enable(self, level: int = 15) -> "str | None":
+        if level < 15:
+            self.privilege = level
+            return self._go("user")
+        logins = self.device.logins
+        asks = logins.lists.get("enable default", []) if logins.aaa else []
+        if self.privilege == 15 or asks == ["none"]:
+            return self._inside()
+        if not logins.guarded and not any(a.startswith("group") for a in asks):
+            return "% No password set" if self.line.remote else self._inside()
+        return self._ask_enable(3)
+
+    def _inside(self) -> None:
+        self.mode, self.privilege = "exec", 15
+
+    def _disable(self) -> None:
+        self.mode, self.privilege = "user", 1
+
+    def _ask_enable(self, left: int) -> None:
+        def answer(password: str) -> "str | None":
+            good = self._opens(password)
+            if good:
+                return self._inside()
+            if good is None:
+                return "% Error in authentication."
+            if left > 1:
+                return self._ask_enable(left - 1)
+            return "% Bad secrets" if self.device.logins.secret or self.device.logins.aaa else "% Bad passwords"
+        self._ask("Password: ", answer, True)
+
+    # --- signing in ----------------------------------------------------------
+    def arrive(self, line: Any, source: str, how: str, user: "str | None" = None, answer: Any = None) -> str:
+        self.monitoring = False  # until "terminal monitor"
+        return super().arrive(line, source, how, user, answer)
+
+    def _header(self) -> str:
+        from ..aaa import ways
+        found = ways(self.device, self.line)
+        banner = self.device.logins.banners.get("login", "")
+        if found == ["line"] and not self.line.password and self.line.remote:
+            self._question, self.closed = None, True
+            return "\nPassword required, but none set"
+        return (f"{banner}\n" if banner else "") + "\nUser Access Verification\n"
+
+    def _wrong(self, user: str) -> str:
+        if self.device.logins.aaa:
+            return "\n% Authentication failed\n"
+        return "% Login invalid\n" if self.line.login == "local" else "" if self._question else "% Bad passwords\n"
+
+    def _enter(self, privilege: int) -> str:
+        self.privilege, self.mode = privilege, "exec" if privilege == 15 else "user"
+        banner = self.device.logins.banners.get("exec", "")
+        return banner + "\n" if banner and (self.line.remote or self.user) else ""
+
+    def _monitor(self, on: bool) -> None:
+        self.monitoring = on
+
+    def _far(self, line: str) -> str:
+        if line.strip() in ("^^x", "\x1ex") and self.away and not self.away.closed:  # Ctrl+Shift+6, then x
+            self.parked.append(self.away)
+            self.away = None
+            return ""
+        return super()._far(line)
+
+    def _parting(self, session: Any) -> str:
+        return self._goodbye
+
     def _logout(self) -> None:
-        self.mode, self.closed = "user", True
+        self.mode, self.privilege = "user", 1
+        self._leave()
 
     def _configure(self) -> str:
         self.mode = "config"

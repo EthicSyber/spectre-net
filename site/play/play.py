@@ -351,6 +351,10 @@ CHALLENGES = [
     ("office", "Bottle the spectres", "Record some traffic into a file that Wireshark can open. The page offers it as a "
      "download.", "capture lab.pcap, then use pc1, ping something, exit, capture stop",
      lambda line, out: out.startswith("Wrote ") and not out.startswith("Wrote 0 ")),
+    ("office", "Do not get up", "Stay at pc1. Sign in to sw1 from there, and give its port g0/8 the description printer. The "
+     "name is admin and the password office.",
+     "use pc1, ssh admin@sw1, yes, office, configure terminal, interface g0/8, description printer",
+     lambda line, out: _by("pc1") and NET["net"]["sw1"]["g0/8"].description == "printer"),
     ("internet", "A door in the wall", "Forward a port on the home router, so that web can open the page on pc1.",
      "forward home 8080 pc1 80, use web, curl http://203.0.113.100:8080/",
      lambda line, out: _by("web") and "curl" in line and "8080" in line and "<" in out),
@@ -467,11 +471,19 @@ def _answer(out: str, line: str = "", **more: Any) -> str:
     notes = [[round(e.time, 4), e.device, e.name,
               " ".join(f"{k}={v}" for k, v in e.data.items() if k != "raw")[:160]] for e in tap.notes[-60:]]
     answer = {"out": out, "prompt": shell.prompt, "at": shell.current.device.name if shell.current else "",
-              "cisco": isinstance(shell.current, (CiscoTerminal, JunosTerminal, RouterOsTerminal)), "net": picture(NET["net"], NET["lab"]),
+              "cisco": _quick(shell.current), "hidden": shell.hidden, "net": picture(NET["net"], NET["lab"]),
               "frames": _by_radio(frames_json(tap)), "count": tap.count, "events": notes,
               "solved": _solved(line, out) if line else [], "files": _files(), **more}
     tap.clear()
     return json.dumps(answer, default=str)
+
+
+def _quick(terminal: Any) -> bool:
+    """Whether "?" answers at once here."""
+    if not terminal or terminal.asking:
+        return False
+    return isinstance(terminal, (CiscoTerminal, JunosTerminal, RouterOsTerminal)) \
+        or bool(terminal.away) and terminal.prompt.rstrip().endswith(("#", ">"))
 
 
 def _files() -> list[str]:

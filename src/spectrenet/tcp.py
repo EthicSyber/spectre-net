@@ -56,6 +56,7 @@ class TcpConnection:
         self.on_close: Callable[[TcpConnection], None] | None = None
         self.retransmissions = 0
         self.snd_una = self.snd_nxt = layer.clock.random.randrange(_MOD)
+        self.first, self.their_first = self.snd_una, -1  # the numbers both sides started with
         self.rcv_nxt = 0
         self.snd_wnd = WINDOW
         self.mss = 536
@@ -181,7 +182,7 @@ class TcpConnection:
         elif seg.flags & ACK and not good_ack:
             self._emit(RST, seg.ack)
         elif seg.flags & SYN and good_ack:
-            self.rcv_nxt = (seg.seq + 1) % _MOD
+            self.their_first, self.rcv_nxt = seg.seq, (seg.seq + 1) % _MOD
             self.mss = min(self.layer.mss_for(self.remote[0]), seg.mss or 536)
             self._handle_ack(seg)
             self._set_state("ESTABLISHED")
@@ -301,6 +302,7 @@ class TcpLayer:
     def __init__(self, stack: "IPStack") -> None:
         self.stack = stack
         self.listeners: dict[int, Callable[[TcpConnection], None]] = {}
+        self.guards: dict[int, Callable[[IP], bool]] = {}  # who may use a port, if not everybody
         self.connections: dict[tuple, TcpConnection] = {}
 
     @property
@@ -316,6 +318,7 @@ class TcpLayer:
 
     def unlisten(self, port: int) -> None:
         self.listeners.pop(port, None)
+        self.guards.pop(port, None)
 
     def connect(self, dst: IP, port: int, *, src: IP | None = None, ttl: int | None = None,
                 background: bool = False) -> TcpConnection:
@@ -352,9 +355,10 @@ class TcpLayer:
             conn.handle(seg)
         elif seg.flags & RST:
             return
-        elif seg.flags & SYN and not seg.flags & ACK and seg.dport in self.listeners:
+        elif seg.flags & SYN and not seg.flags & ACK and seg.dport in self.listeners \
+                and (seg.dport not in self.guards or self.guards[seg.dport](packet.src)):
             conn = TcpConnection(self, local, remote, "SYN_RCVD")
-            conn.rcv_nxt = (seg.seq + 1) % _MOD
+            conn.their_first, conn.rcv_nxt = seg.seq, (seg.seq + 1) % _MOD
             conn.mss = min(self.mss_for(remote[0]), seg.mss or 536)
             self.connections[local, remote] = conn
             conn._send_tracked(SYN | ACK, mss=self.mss_for(remote[0]))

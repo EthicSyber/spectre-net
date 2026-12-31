@@ -80,5 +80,6 @@ recording.save("ping.pcap")   # open this one in Wireshark
 ## Where next
 
 - [Use it from Python](../README.md#use-it-from-python) for switches, phones, routing, Wi-Fi and the rest.
+- [Signing in](signing-in.md) to work on one device from another.
 - [In a game](games.md) to turn events into animation.
 - [Library API](https://ethicsyber.github.io/spectre-net/api.html) for every class and method.

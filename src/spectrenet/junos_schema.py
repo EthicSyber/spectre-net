@@ -156,8 +156,8 @@ SCHEMA: "dict[str, Any]" = {
         "root-authentication": {"encrypted-password": Leaf("text"), "plain-text-password": None},
         "login": {"message": Leaf("text"), "user *word": {
             "class": _one_of("super-user", "operator", "read-only"), "uid": Leaf("number"),
-            "authentication": {"encrypted-password": Leaf("text")}}},
-        "services": {"ssh": {"root-login": _one_of("allow", "deny")}, "netconf": {"ssh": None}, "telnet": None,
+            "authentication": {"encrypted-password": Leaf("text"), "plain-text-password": None}}},
+        "services": {"ssh": {"root-login": _one_of("allow", "deny"), "protocol-version": _one_of("v2")}, "netconf": {"ssh": None}, "telnet": None,
                      "dhcp-local-server": {"group *word": {"interface *logical": None}}},
         "syslog": {"host *ip": {"any": _one_of("any", "info", "notice", "warning", "error")},
                    "file *word": {"any": _one_of("any", "info", "notice", "warning", "error")}},

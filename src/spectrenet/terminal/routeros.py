@@ -17,7 +17,8 @@ if TYPE_CHECKING:
     from ..devices import CiscoDevice
 
 EVERYWHERE = ("ping", "quit", "export")
-TOOLS = {"/tool": ("traceroute", "ping"), "": ("ping", "quit", "export", "import")}
+TOOLS = {"/tool": ("traceroute", "ping"), "": ("ping", "quit", "export", "import"),
+         "/system": ("reboot", "ssh", "telnet")}
 
 
 @dataclass
@@ -42,14 +43,49 @@ class RouterOsTerminal(Terminal):
         super().__init__(device)
         self.path = ""
         self._printed: dict[str, list[Any]] = {}  # what the numbers of the last "print" stand for
+        self.rank = 15
+        if self._guarded():
+            self._sign_in()
+
+    # --- signing in ----------------------------------------------------------------
+    quick_help = True
+    keys = {"\x04": "/quit"}
+    user_prompt, password_prompt, wrong = "Login: ", "Password: ", "Login failed, incorrect username or password\n"
+
+    def _guarded(self) -> bool:
+        """The console is open until "admin" gets a password, or somebody else an account."""
+        return bool(self.device.logins.names)
+
+    def _enter(self, privilege: int) -> str:
+        self.rank = privilege if self.user else 15
+        return f"\n  MikroTik RouterOS {self.device.style.version} (simulated)\n" if self.line.remote else ""
+
+    def _system(self, verb: str, rest: "list[Token]") -> str:
+        """/system reboot, ssh and telnet."""
+        if verb == "reboot":
+            def answer(word: str) -> str:
+                if word.strip().lower() not in ("y", "yes"):
+                    return ""
+                self.device.reload()
+                if not self.line.remote:
+                    self.device.clock.run(until=lambda: self.device.powered)
+                    self._started_again()
+                return "system will reboot shortly"
+            self._ask("Reboot, yes? [y/N]: ", answer)
+            return ""
+        given = {t.name or "address": t.value if t.name else t.text for t in rest}
+        if "address" not in given or not set(given) <= {"address", "user", "port"}:
+            raise TerminalError(f"use: /system {verb} ADDRESS" + " user=NAME" * (verb == "ssh"))
+        port = int(given["port"]) if given.get("port", "").isdigit() else None
+        return unix.visit(self, verb, given["address"], given.get("user") or self.user or "admin", port)
 
     @property
     def front(self) -> RouterOsFront:
         return self.device.front  # type: ignore[return-value]
 
     @property
-    def prompt(self) -> str:
-        return f"[admin@{self.device.hostname}] {self.path}> "
+    def _usual_prompt(self) -> str:
+        return f"[{self.user or 'admin'}@{self.device.hostname}] {self.path}> "
 
     # --- running lines -------------------------------------------------------------
     def _execute(self, line: str) -> str:
@@ -94,7 +130,7 @@ class RouterOsTerminal(Terminal):
             self.path = path
             return ""
         if verb.text == "quit":
-            self.closed = True
+            self._leave()
             return "interrupted"
         self.front.refresh()
         return self._do(path, verb, rest) or ""
@@ -188,6 +224,10 @@ class RouterOsTerminal(Terminal):
             return self._ping(rest)
         if word == "traceroute":
             return self._traceroute(rest)
+        if path == "/system" and word in TOOLS[path]:
+            return self._system(word, rest)
+        if word not in ("print", "export", "find") and self.rank < 15:
+            raise TerminalError("not enough permissions (9)")
         if word == "export":
             return self.front.export(path, any(t.text == "show-sensitive" for t in rest))
         if word == "import":

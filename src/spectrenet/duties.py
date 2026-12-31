@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from .addresses import to_any
 from .clocks import WallClock
 from .errors import ConfigurationError, NetworkError, ProxyError, ServiceError, SpectreError, TransportError
-from .files import Entry, FileSystem
+from .files import Entry, FileSystem, tidy
 from .packets.http import PROXY_PORT, HttpMessage, request, split_url
 from .packets.snmp import SET, Value
 from .services.http import Fetch, HttpServer
@@ -15,6 +15,7 @@ from .services.nfs import NfsFiles
 from .services.ntp import TimeService
 from .services.snmp import Agent, ask, fetch, label, number, show
 from .services.syslog import Journal, LogServer
+from .services.tftp import TftpServer
 
 if TYPE_CHECKING:
     from .addresses import IP
@@ -58,6 +59,8 @@ class Duties:
         self.no_proxy: list[str] = []
         self.disks = Disks(self)
         self._files: FileSystem | None = None
+        self.tftp_server: TftpServer | None = None
+        self.tftp_folder = ""
 
     def _duties_begin(self) -> None:
         """The device started."""
@@ -247,6 +250,22 @@ class Duties:
         files to serve), ``max_age`` (how long others may keep a page)."""
         self.http_servers[port] = HttpServer(self, pages, port, **options)
         return self.http_servers[port]
+
+    def serve_tftp(self, folder: str = "/srv/tftp") -> TftpServer:
+        """Keep files for others, such as copies of router configurations. Anybody may read and write there."""
+        def find(name: str) -> "bytes | None":
+            return self.files.own.data.get(tidy(f"{folder}/{name}"))
+
+        def store(name: str, data: bytes) -> bool:
+            self.files.own.put(tidy(f"{folder}/{name}"), data)
+            return True
+
+        if self.tftp_server:
+            self.tftp_server.close()
+        self.files.own.folders_to(tidy(folder))
+        self.tftp_server = TftpServer(self, find, store)  # type: ignore[arg-type]
+        self.tftp_folder = folder
+        return self.tftp_server
 
     def set_proxy(self, server: str | None, skip: "list[str] | tuple[str, ...]" = ()) -> None:
         """Ask a proxy for web pages, except for hosts whose name or address ends or starts as given in ``skip``."""

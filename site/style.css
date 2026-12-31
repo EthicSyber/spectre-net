@@ -290,7 +290,7 @@ tbody tr:hover td { background: rgba(34, 230, 255, 0.04); }
 .screen pre { margin: 0; font: inherit; white-space: pre; width: max-content; min-width: 100%; }
 .screen .echo { color: #fff; } .screen .echo b { color: var(--cyan); font-weight: 600; } .screen .note { color: var(--muted); white-space: pre-wrap; width: auto; } .screen .err { color: #ff9ab4; white-space: pre-wrap; width: auto; }
 .screen .win { color: #5ff5c8; white-space: pre-wrap; width: auto; font-weight: 600; } .screen .row { display: flex; }
-.row label { color: var(--cyan); font-weight: 600; white-space: pre; } .row textarea { flex: 1; align-self: flex-end; min-width: 60px; resize: none; border: 0; outline: 0; padding: 0; background: transparent; color: #fff; font: inherit; caret-color: var(--cyan); overflow: hidden; }
+.row label { color: var(--cyan); font-weight: 600; white-space: pre; } .row textarea { flex: 1; align-self: flex-end; min-width: 60px; resize: none; border: 0; outline: 0; padding: 0; background: transparent; color: #fff; font: inherit; caret-color: var(--cyan); overflow: hidden; } .row textarea.quiet { color: transparent; }
 .screen .flow { white-space: pre-wrap; width: auto; overflow-wrap: anywhere; }
 .busy .row { opacity: 0.45; }
 .progress { height: 3px; background: transparent; } .progress i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--cyan), var(--violet)); transition: width 0.3s; }

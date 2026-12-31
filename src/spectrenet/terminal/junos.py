@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from ..errors import (AmbiguousCommandError, ConfigurationError, IncompleteCommandError, InvalidInputError, SpectreError,
                       TerminalError)
 from ..junos import JunosFront, Tree, as_sets, as_text, compare, copy, drop, find, locate, put, split
-from ..junos_schema import StatementError, completions
+from ..junos_schema import StatementError, completions, walk
 from . import junos_show as show
 from . import unix
 from .base import Terminal
@@ -24,17 +24,56 @@ class JunosTerminal(Terminal):
     """``edit``, ``set``, ``delete``, ``show | compare``, ``commit`` and ``rollback`` work as on the real thing."""
 
     device: "CiscoDevice"
+    quick_help = True
+    keys = {"\x04": "exit"}
+    user_prompt, password_prompt, wrong = "login: ", "Password:", "Login incorrect"
 
     def __init__(self, device: "CiscoDevice") -> None:
         super().__init__(device)
+        self.rank = 15  # whether this person may change things
         self.configuring = False
         self.path: list[str] = []  # where "edit" went, as typed words
         self._news: list[str] = []
         self._offs: list[Callable[[], None]] = []
         self.table = [c for c in self._operational() if c.on(device.kind)]
         self.config_table = self._configuration()
+        if self._guarded():
+            self._sign_in()
+
+    # --- signing in --------------------------------------------------------------------
+    def _guarded(self) -> bool:
+        """The console is open until root, or somebody else, has a password."""
+        return bool(self.device.logins.names)
+
+    def _header(self) -> str:
+        return "\n".join(p for p in (self.device.logins.banners.get("login", ""), f"\n{self.device.hostname} (ttyu0)\n") if p)
+
+    def _enter(self, privilege: int) -> str:
+        self.rank = privilege if self.user else 15
+        return f"\n--- JUNOS {self.device.style.version} (simulated)" if self.line.remote else ""
+
+    def _new_password(self, start: "list[str]") -> str:
+        """After "plain-text-password": it is asked for, and only a scrambled form is kept."""
+        def first(word: str) -> str:
+            if len(word) < 6:
+                return "error: minimum password length is 6"
+
+            def again(other: str) -> str:
+                if other != word:
+                    return "error: Passwords are not equal; aborting"
+                put(self.front.candidate, [*start, "encrypted-password", self.device.logins.salted(word)])
+                return ""
+            self._ask("Retype new password:", again, True)
+            return ""
+        self._ask("New password:", first, True)
+        return ""
+
+    def _ssh(self, name: str, user: str = "") -> str:
+        who, at, host = name.rpartition("@")
+        return unix.visit(self, "ssh", host, who or user or self.user or "root")
 
     def close(self) -> None:
+        super().close()
         for off in self._offs:
             off()
 
@@ -43,10 +82,10 @@ class JunosTerminal(Terminal):
         return self.device.front  # type: ignore[return-value]
 
     @property
-    def prompt(self) -> str:
+    def _usual_prompt(self) -> str:
         if not self.configuring:
-            return f"root@{self.device.hostname}> "
-        return f"[edit{''.join(' ' + w for w in self.path)}]\nroot@{self.device.hostname}# "
+            return f"{self.user or 'root'}@{self.device.hostname}> "
+        return f"[edit{''.join(' ' + w for w in self.path)}]\n{self.user or 'root'}@{self.device.hostname}# "
 
     # --- running lines -----------------------------------------------------------------
     def _execute(self, line: str) -> str:
@@ -158,8 +197,8 @@ class JunosTerminal(Terminal):
             except ValueError:
                 raise TerminalError(f"invalid value: {text}") from None
         out = [
-            Command("configure", self._enter), Command("edit", self._enter), Command("configure private", self._enter),
-            Command("configure exclusive", self._enter),
+            Command("configure", self._change), Command("edit", self._change), Command("configure private", self._change),
+            Command("configure exclusive", self._change),
             Command("exit", self._leave), Command("quit", self._leave),
             Command("show version", shown(show.version)), Command("show system uptime", shown(show.uptime)),
             Command("show configuration", lambda: ""),  # for the help; the real one takes a path
@@ -202,6 +241,10 @@ class JunosTerminal(Terminal):
                 f"  {line}" for line in self.history[-20:])),
             Command("show ntp associations", lambda: self._associations()),
             Command("ping <word>", lambda t: unix.bsd_ping(d, t)), Command("ping <word> <line>", self._ping),
+            Command("ssh <word>", self._ssh), Command("ssh user <word> <word>", lambda who, name: self._ssh(name, who)),
+            Command("telnet <word>", lambda name: unix.visit(self, "telnet", name)),
+            Command("telnet <word> port <port>", lambda name, port: unix.visit(self, "telnet", name, port=port)),
+            Command("show system users", lambda: unix.who(self)), Command("request system reboot", self._reboot),
             Command("traceroute <word>", lambda t: unix.bsd_traceroute(d, t)),
             Command("clear arp", lambda: d.stack.arp_table.clear()),
             Command("clear bgp neighbor", lambda: self._clear_bgp(), routers),
@@ -218,10 +261,21 @@ class JunosTerminal(Terminal):
         from .monitoring import associations
         return associations(self.device)
 
-    def _leave(self) -> None:
-        self.closed = True
+    def _reboot(self) -> str:
+        def answer(word: str) -> str:
+            if word.strip().lower() not in ("yes", "y"):
+                return ""
+            self.device.reload()
+            if not self.line.remote:
+                self.device.clock.run(until=lambda: self.device.powered)
+                self._started_again()
+            return "\n*** FINAL System shutdown message ***\nSystem going down IMMEDIATELY"
+        self._ask("Reboot the system ? [yes,no] (no) ", answer)
+        return ""
 
-    def _enter(self) -> str:
+    def _change(self) -> str:
+        if self.rank < 15:
+            raise TerminalError("permission denied: configure")
         front = self.front
         if front.candidate is None:
             front.candidate = copy(front.current())
@@ -288,6 +342,9 @@ class JunosTerminal(Terminal):
         verb, rest = found[0], words[1:]
         if verb == "set":
             self._need(rest)
+            if rest[-1] == "plain-text-password":
+                walk([*self.path, *rest])  # complains when it does not belong there
+                return self._new_password([*self.path, *rest[:-1]])
             new = copy(candidate)
             put(new, [*self.path, *rest])
             front.candidate = new
@@ -298,7 +355,6 @@ class JunosTerminal(Terminal):
         elif verb == "edit":
             self._need(rest)
             path, value = locate([*self.path, *rest])
-            from ..junos_schema import walk
             if value is not None or not isinstance(walk([*self.path, *rest], partly=True)[-1][1], dict):
                 raise TerminalError("there is nothing below this statement to edit")
             self.path = [w for key in path for w in key]
@@ -327,7 +383,7 @@ class JunosTerminal(Terminal):
             return self._rollback(rest)
         elif verb == "run":
             command, args = match(self.table, text.split(None, 1)[1] if rest else "")
-            if command.handler in (self._leave, self._enter):
+            if command.handler in (self._leave, self._change):
                 raise TerminalError("not from configuration mode")
             return command.handler(*args) or ""
         elif verb == "status":

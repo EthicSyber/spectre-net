@@ -24,6 +24,7 @@ from .gadgets import Microwave, Smartphone
 from .home import HomeRouter
 from .interfaces import Interface
 from .internet import Internet
+from .keys import Rsa
 from .link import Link
 from .mobile import CellTower, MobileModem
 from .modems import HeadEnd, Modem
@@ -81,6 +82,8 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
             data["os"], data["style"] = device.os, device.front.saved()
         if device.startup_config is not None:
             data["startup_config"] = device.startup_config
+        if device.logins.key:
+            data["ssh_key"] = [device.logins.key.bits, device.logins.key.seed.hex()]
         if isinstance(device, WirelessController):
             data["radios"] = [[*key, plan.channel, plan.width, plan.power] for key, plan in device.plans.items()]
     elif isinstance(device, PC):
@@ -133,7 +136,11 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
     if device.radius_server:
         server = device.radius_server
         data["radius_server"] = {"secret": server.secret, "clients": {str(ip): s for ip, s in server.clients.items()},
-                                 "users": [[name, p.password, p.vlan] for name, p in server.users.items()]}
+                                 "users": [[name, p.password, p.vlan, p.privilege] for name, p in server.users.items()]}
+    if device.tacacs_server:
+        tacacs = device.tacacs_server
+        data["tacacs_server"] = {"secret": tacacs.secret, "enable": tacacs.enable,
+                                 "users": [[name, a.password, a.privilege] for name, a in tacacs.users.items()]}
     if device.call_server and not isinstance(device, CiscoDevice):
         server = device.call_server
         data["call_server"] = {
@@ -255,6 +262,8 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
         if "os" in data:
             device.front.load(data["style"])
         device.startup_config = data.get("startup_config")
+        if "ssh_key" in data:
+            device.logins.key = Rsa(int(data["ssh_key"][0]), bytes.fromhex(data["ssh_key"][1]))
         for name, band, *plan in data.get("radios", []):
             device.plans[name, band] = RadioPlan(*plan)
     if "dns_server" in data:
@@ -265,8 +274,13 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
         saved = data["radius_server"]
         server = device.serve_radius(secret=saved["secret"])
         server.clients = {IPv4Address(ip): secret for ip, secret in saved["clients"].items()}
-        for name, password, vlan in saved["users"]:
-            server.add(name, password, vlan)
+        for name, *settings in saved["users"]:
+            server.add(name, *settings)
+    if "tacacs_server" in data:
+        saved = data["tacacs_server"]
+        tacacs = device.serve_tacacs(saved["secret"], saved["enable"])
+        for name, *settings in saved["users"]:
+            tacacs.add(name, *settings)
     if "call_server" in data:
         saved, voice = data["call_server"], device.serve_voice()
         voice.set_address(IPv4Address(saved["address"]) if saved["address"] else None)
@@ -277,6 +291,12 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
     if isinstance(device, PC):
         lab_duties.from_dict(device, data)
     return device
+
+
+def reborn(device: CiscoDevice) -> None:
+    """Make a device what it was when it was new, but with the ports it has."""
+    extra = {"poe": device.supply.budget} if isinstance(device, Switch) and device.supply else {}
+    type(device).__init__(device, device.name, [p.name for p in device.ports], os=device.os, **extra)
 
 
 def save(net: Network, path: "str | Path") -> Path:

@@ -27,6 +27,12 @@ The comparison ran on Ubuntu 24.04 on 31 December 2026, with the versions that U
 | Time (NTP) | chrony 4.5 | server and client |
 | Logs (syslog) and SNMP | rsyslog, Net-SNMP | reading, walking and setting values, versions 1 and 2c |
 | Company Wi-Fi logins (RADIUS, EAP-pwd) | FreeRADIUS 3.2, eapol_test 2.10 | right and wrong passwords, from both sides |
+| SSH | OpenSSH 9.6 | password and key, a single command and a whole session, host keys and their fingerprints, from both sides |
+| Telnet | GNU inetutils 2.5 | client and server |
+| Logins for routers and switches (RADIUS) | FreeRADIUS 3.2, radclient | right and wrong passwords, long ones, and the privilege level, from both sides |
+| TACACS+ | the Perl client Authen::TacacsPlus | right and wrong passwords at our server |
+| TFTP | tftp-hpa | reading and writing, from both sides |
+| Scrambled passwords and SSH keys | OpenSSL 3.0, ssh-keygen | the same password and salt give the same text |
 | Shared folders and network disks | libnfs, libiscsi | listing, reading, writing |
 | IPsec (IKEv2) | strongSwan 5.9 | a tunnel started from either side |
 | WireGuard | wireguard-go | a tunnel with traffic both ways |
@@ -54,6 +60,8 @@ These differences were found this way and are fixed. A test keeps each of them f
 * When two IPsec routers called each other at the same moment, the tunnel could take a minute to come up.
 * About 25 Linux commands or their error messages looked different. `ss` printed what `netstat` prints, both showed
   listening ports without being asked, and unanswered neighbours were missing from `arp` and `ip neigh`.
+* Our SSH client gave up when a real server was quick and sent two messages at once.
+* Our SSH server hung up before the visitor could, so OpenSSH complained about it.
 * On Windows, the dots of `ipconfig` stood in the wrong columns, and `route print` and `tracert` were laid out differently.
 
 ## Known differences that stay
@@ -73,6 +81,8 @@ Nobody has compared these with the real thing. They follow standards, public man
 
 * What the command lines of routers, switches, firewalls and wireless controllers print, and which commands they take.
   That holds for the Cisco style and for every other vendor's.
+* TACACS+ from the side of a router: only our own server was asked, because Ubuntu ships none.
+* When which login method counts, privilege levels, and what `reload` keeps.
 * HSRP, Rapid PVST+ with several VLANs between two vendors, port security, DHCP snooping, ARP inspection, source guard,
   storm control and PoE.
 * How a firewall decides, and the inside of a home router.

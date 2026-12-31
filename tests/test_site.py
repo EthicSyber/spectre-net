@@ -26,6 +26,8 @@ SOLUTIONS = {
     "First contact": [("pc1", "ping www.office.lab")],
     "Cut the wire": [("", "unplug sw1 core"), ("", "wait 60"), ("pc1", "ping www.office.lab")],
     "Bottle the spectres": [("", "capture lab.pcap"), ("pc1", "ping www.office.lab"), ("", "capture stop")],
+    "Do not get up": [("pc1", "ssh admin@sw1"), ("pc1", "yes"), ("pc1", "office"), ("pc1", "configure terminal"),
+                      ("pc1", "interface g0/8"), ("pc1", "description printer")],
     "The shop stays open": [("", "power lb1 off"), ("", "wait 5"), ("pc1", "curl http://shop.lab/")],
     "Cut the Atlantic": [("", 'cut London "New York"'), ("", "wait 10"), ("pc2", "ping files.corp.lab")],
     "Change towers on the road": [("", "place van 2600 0"), ("", "wait 5"), ("driver", "ping -c 2 files.corp.lab")],

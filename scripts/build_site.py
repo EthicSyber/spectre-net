@@ -70,6 +70,7 @@ PAGES = [
     ]),
     ("Guides", [
         ("python", "README.md#Use it from Python", "Use it from Python"),
+        ("signing-in", "docs/signing-in.md", "Signing in"),
         ("security", "docs/security.md", "Red ghosts"),
         ("games", "docs/games.md", "In a game"),
         ("names", "docs/names.md", "Your own names"),

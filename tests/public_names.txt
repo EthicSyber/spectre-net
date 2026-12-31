@@ -13,10 +13,12 @@ CellTower: CellTower(name: str, kind: str = '4g')
 CiscoDevice.configuration: configuration: str
 CiscoDevice.configure: configure(commands: str, saved: bool = False)
 CiscoDevice.create_interface: create_interface(name: str) -> Interface
+CiscoDevice.reload: reload()
 CiscoDevice.running_config: running_config: str
 CiscoDevice.shown_name: shown_name(name: str, unit: bool = True) -> str
 Device.add_ip6: add_ip6(interface: str, address: str = 'auto')
 Device.add_route: add_route(network: str, via: str, distance: int = 1)
+Device.add_user: add_user(name: str, password: str, privilege: int = 15)
 Device.attach_disk: attach_disk(server: str | IP, target: str, *, later: bool = False) -> str
 Device.enable_snmp: enable_snmp(community: str = 'public', rights: str = 'ro') -> Agent
 Device.engine_name: engine_name(name: str) -> str
@@ -52,6 +54,9 @@ Device.serve_dns: serve_dns( records: dict[str, str] | None = None, forwarder: s
 Device.serve_http: serve_http( pages: dict[str, Any] | None = None, port: int = 80, **options: Any, ) -> HttpServer
 Device.serve_logs: serve_logs() -> LogServer
 Device.serve_radius: serve_radius(users: dict[str, str] | None = None, secret: str = '') -> RadiusServer
+Device.serve_ssh: serve_ssh(users: dict[str, str] | None = None, *, telnet: bool = False)
+Device.serve_tacacs: serve_tacacs(secret: str = '', enable: str = '') -> TacacsServer
+Device.serve_tftp: serve_tftp(folder: str = '/srv/tftp') -> TftpServer
 Device.serve_time: serve_time(stratum: int | None = None)
 Device.serve_voice: serve_voice(numbers: dict[str, Any] | None = None) -> CallServer
 Device.set_dns: set_dns(*servers: str)
@@ -61,12 +66,14 @@ Device.set_proxy: set_proxy(server: str | None, skip: list[str] | tuple[str, ...
 Device.snmp_get: snmp_get(target: str | IP, *names: str, community: str = 'public') -> list[Any]
 Device.snmp_set: snmp_set(target: str | IP, name: str, value: int | str, community: str = 'private')
 Device.snmp_walk: snmp_walk(target: str | IP, *names: str, community: str = 'public') -> dict[str, str]
+Device.ssh: ssh( target: str | IP, user: str, password: str = '', *, port: int = 22, ) -> RemoteTerminal
 Device.start_http_get: start_http_get( url: str, on_done: Callable[[tuple[int, str] | None, SpectreError | None], Any], **options: Any, )
 Device.start_ping: start_ping( target: str | IP, on_done: Callable[[PingResult | None, SpectreError | None], Any], count: int = 4, *, version: int | None = None, **options: Any, )
 Device.start_traceroute: start_traceroute( target: str | IP, on_done: Callable[[TraceResult | None, SpectreError | None], Any], *, version: int | None = None, **options: Any, )
 Device.status: status() -> str
 Device.sync_time: sync_time(*servers: str)
 Device.tcp_connect: tcp_connect(target: str | IP, port: int, timeout: float = 130.0) -> TcpConnection
+Device.telnet: telnet(target: str | IP, port: int = 23) -> RemoteTerminal
 Device.terminal: terminal() -> Terminal
 Device.traceroute: traceroute( target: str | IP, *, version: int | None = None, **options: Any, ) -> TraceResult
 Device.umount: umount(spot: str)
@@ -194,6 +201,13 @@ Printer.refill: refill(paper: int = 100, toner: int = 1000)
 Printer: Printer( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, paper: int = 100, toner: int = 1000, )
 ProxyServer.block: block(*domains: str)
 ProxyServer: ProxyServer( name: str, ip: str | None = None, gateway: str | None = None, dns: str | list[str] | None = None, *, allow: str | Iterable[str] = (), **options: Any, )
+RemoteTerminal.close: close()
+RemoteTerminal.closed: closed: bool
+RemoteTerminal.execute: execute(line: str) -> str
+RemoteTerminal.fingerprint: fingerprint: str
+RemoteTerminal.hidden: hidden: bool
+RemoteTerminal.prompt: prompt: str
+RemoteTerminal.run: run(script: str) -> str
 Router.dial: dial(port: str, user: str, password: str, *, number: int = 1) -> Dialer
 Router.serve_pppoe: serve_pppoe( port: str, users: dict[str, str], first: str, last: str, *, address: str, dns: str | list[str] = (), auth: str = 'chap', ) -> VirtualTemplate
 Router.vpn: vpn(name: str, *, peer: str, key: str, address: str, source: str) -> Tunnel
@@ -217,7 +231,10 @@ Switch.spanning_tree: spanning_tree(mode: str)
 Switch.trunk: trunk(port: str, allowed: Iterable[int] | None = None, native: int = 1)
 Switch.voice: voice(port: str, vlan: int | None)
 Switch: Switch( name: str, ports: int | list[str] = 8, *, poe: float | None = None, os: str = 'ios', )
+Terminal.asking: asking: bool
+Terminal.close: close()
 Terminal.execute: execute(line: str) -> str
+Terminal.hidden: hidden: bool
 Terminal.prompt: prompt: str
 Terminal.run: run(script: str) -> str
 TraceResult.path: path: list[IP | None]
@@ -312,6 +329,7 @@ event channel.joined: channel interface reason
 event channel.left: channel interface reason
 event channel.misconfig: interface
 event channel.suspended: channel interface reason
+event config.changed: by where
 event connection.closed: bytes client client_out in_interface number out_interface proto reason seconds server server_out
 event connection.opened: client client_out in_interface number out_interface proto server server_out
 event device.power: on
@@ -350,6 +368,8 @@ event ipv6.duplicate: interface ip mac
 event iscsi.refused: client target
 event link.down: admin_up interface
 event link.up: admin_up interface
+event login.accepted: by line protocol source user
+event login.refused: by line protocol source user
 event mac.learned: interface mac vlan
 event microwave.power: on
 event mobile.connected: tower
@@ -403,6 +423,7 @@ event router.lost: interface ip
 event security.violation: action interface mac
 event snmp.refused: community source
 event snooping.dropped: client interface kind mac reason
+event ssh.enabled:
 event storage.failed: drive state
 event storage.rebuilt: state
 event storm.detected: action interface traffic
@@ -413,9 +434,12 @@ event stp.root: root vlan
 event stp.state: interface role state vlan
 event stp.topology_change: vlan
 event syslog.received: facility severity source text
+event tacacs.ignored: client reason
+event tacacs.verdict: accepted client user
 event tcp.retransmit: attempt remote seq
 event tcp.state: local new old remote
 event tftp.request: client file found
+event tftp.stored: client file stored
 event tunnel.recursion: interface
 event voice.call: called caller
 event voice.registered: ip number

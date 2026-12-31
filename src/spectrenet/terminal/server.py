@@ -88,7 +88,7 @@ class ServerCommands:
             "snmpwalk": (self.snmpwalk, "ask a device about itself (snmpwalk -v2c -c public HOST ifTable)"),
             "snmpget": (self.snmpget, "ask for one value (snmpget -v2c -c public HOST sysName.0)"),
             "snmpset": (self.snmpset, "change a value (snmpset -v2c -c private HOST ifAdminStatus.1 i 2)"),
-            "systemctl": (self.systemctl, "start, stop, reload or look at a service (nginx, haproxy, squid)"),
+            "systemctl": (self.systemctl, "start, stop, reload or look at a service (ssh, nginx, haproxy, squid)"),
             "socat": (self.socat, 'ask the load balancer (echo "show stat" | socat stdio /run/haproxy.sock)'),
             "export": (self.export, "export http_proxy=http://HOST:3128 uses a proxy"),
             "unset": (self.unset, "unset http_proxy goes back to no proxy"),
@@ -170,8 +170,8 @@ class ServerCommands:
             if self.t.windows:
                 out += [f"{'<DIR>' if folder else size:>14} {n}" for n, folder, size in entries]
             elif "l" in flags:
-                out += [f"{'drwxr-xr-x' if folder else '-rw-r--r--'} root root {4096 if folder else size:>10} {n}"
-                        for n, folder, size in entries]
+                out += [f"{'drwxr-xr-x' if folder else '-rw-------' if n == 'id_ed25519' else '-rw-r--r--'} root root "
+                        f"{4096 if folder else size:>10} {n}" for n, folder, size in entries]
             else:
                 out.append("  ".join(n for n, _, _ in entries))
         return "\n".join(out)
@@ -530,6 +530,13 @@ class ServerCommands:
         if name == own:
             part = getattr(d, "balancer", None) or d.web  # type: ignore[attr-defined]
             running, start, stop = part.running, part.start, part.stop
+        elif name in ("ssh", "sshd"):
+            def change(on: bool) -> None:
+                for line in d.logins.lines.values():
+                    if line.remote:
+                        line.transport = line.transport | {"ssh"} if on else line.transport - {"ssh"}
+                d.doors.sync()
+            running, start, stop = 22 in d.stack.tcp.listeners, lambda: change(True), lambda: change(False)
         elif name in ("nginx", "apache2", "httpd") and d.http_servers:
             servers = list(d.http_servers.values())
             running = any(s.running for s in servers)

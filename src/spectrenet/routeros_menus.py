@@ -121,6 +121,8 @@ MENUS: dict[str, Menu] = {
         "remote.as:int(1,65535) multihop:bool=no hold-time:time=3m nexthop-choice:enum(default,force-self)=default "
         "output.redistribute:words(connected,static,ospf) output.network:name "
         "output.default-originate:enum(never,always,if-installed)=never", "as remote.address local.role", prefix="bgp", detail=True),
+    "/user": _menu("name:name group:enum(full,read,write)=full password:text*", "name", columns="name group"),
+    "/ip/service": _menu("name:name port:int(1,65535)", fixed=True, columns="name port"),
     "/snmp": _menu("enabled:bool=no contact:text location:text", single=True),
     "/system/identity": _menu("name:name=MikroTik", single=True),
     "/system/logging/action": _menu("name:name target:enum(remote)=remote remote:ip", "name remote",

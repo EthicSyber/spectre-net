@@ -86,6 +86,12 @@ def to_dict(device: PC) -> dict[str, Any]:
             out["mounts"] = d.files.wanted
         if d.files.own.data or d.files.own.folders != new.folders:
             out["files"] = _files(d.files.own)
+    if d.tftp_server:
+        out["tftp"] = d.tftp_folder
+    logins, doors = d.logins, sorted(d.logins.lines["vty0"].transport)
+    if logins.names or doors:
+        out["logins"] = {"users": d.users, "secrets": logins.secrets, "privileges": logins.privileges, "ways": doors,
+                         "banners": logins.banners}
     if wg_ports(d):
         out["wireguard"] = {i.name: text_of(i) for i in wg_ports(d)}
     if isinstance(d, LoadBalancer):
@@ -135,6 +141,15 @@ def from_dict(device: PC, data: dict[str, Any]) -> None:
             (d.balancer if isinstance(d, LoadBalancer) else d.web).stop()  # type: ignore[attr-defined]
     if "files" in data:
         _set_files(d.files.own, data["files"])
+    if "tftp" in data:
+        d.serve_tftp(data["tftp"])
+    if "logins" in data:
+        saved = data["logins"]
+        d.users, d.logins.secrets, d.logins.privileges = dict(saved["users"]), saved["secrets"], saved["privileges"]
+        d.logins.banners = saved["banners"]
+        for line in d.logins.lines.values():
+            if line.remote:
+                line.transport = frozenset(saved["ways"])
     for name, text in data.get("wireguard", {}).items():
         up(d, name, text)
     for name, group, ip, priority in data.get("shared", []):

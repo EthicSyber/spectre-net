@@ -126,8 +126,9 @@ def lines(event: "Event", device: "CiscoDevice", debugging: "set[str] | frozense
 
 
 CONSOLE = ("link.*", "arp.conflict", "stp.bpduguard", "stp.native_mismatch", "stp.dispute", "security.violation",
-           "channel.*", "cdp.native_mismatch", "acl.logged", "ntp.*", *EVENTS, *wireless.EVENTS)
-_EXACT = {name for name in CONSOLE if not name.endswith("*")}
+           "channel.*", "cdp.native_mismatch", "acl.logged", "ntp.*", "login.*", "ssh.enabled", *EVENTS, *wireless.EVENTS)
+DEBUG = ("icmp.echo",)  # only for whoever asked for it with "debug"
+_EXACT = {name for name in CONSOLE if not name.endswith("*")} | {"config.changed"}
 _FAMILIES = {name.split(".")[0] for name in CONSOLE if name.endswith("*")}
 
 
@@ -198,6 +199,20 @@ def console(event: "Event", device: "CiscoDevice", debugging: "set[str] | frozen
         out = [f"%NTP-4-PEERUNREACH: Peer {event.server} is unreachable"]
     elif event.name == "ntp.stepped":
         out = []
+    elif event.name == "config.changed":
+        by = " by ".join(p for p in (event.where.split()[0], event.by) if p)
+        place = event.where.partition(" ")[2]
+        out = [f"%SYS-5-CONFIG_I: Configured from console by {by}" + (f" {place}" if place else "")]
+    elif event.name == "ssh.enabled":
+        out = [f"%SSH-5-ENABLED: SSH {'2.0' if device.logins.version == 2 else '1.99'} has been enabled"]
+    elif event.name in ("login.accepted", "login.refused"):
+        good, port = event.name == "login.accepted", {"ssh": 22, "telnet": 23}.get(event.protocol, 0)
+        about = f"[user: {event.user}] [Source: {event.source or '0.0.0.0'}] [localport: {port}]"
+        out = [] if ("success" if good else "failure") not in device.logins.logged else [
+            f"%SEC_LOGIN-5-LOGIN_SUCCESS: Login Success {about}" if good else
+            f"%SEC_LOGIN-4-LOGIN_FAILED: Login failed {about} [Reason: Login Authentication Failed]"]
+    elif event.name == "icmp.echo":
+        out = [f"ICMP: echo reply sent, src {event.dst}, dst {event.src}"] if "icmp" in debugging else []
     elif event.name.startswith(("wifi.", "capwap.")):
         out = list(wireless.messages(event, device))
     elif event.name != "stp.native_mismatch":

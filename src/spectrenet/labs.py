@@ -20,6 +20,16 @@ from .storage import Storage
 from .vpn import VpnGateway
 
 
+REMOTE = """
+ip domain-name {}
+username admin privilege 15 secret {}
+crypto key generate rsa modulus 1024
+line vty 0 4
+ login local
+ transport input ssh
+"""
+
+
 def office(seed: int = 0) -> Network:
     """A small office with redundant switches, two VLANs and a server behind a router.
 
@@ -32,6 +42,8 @@ def office(seed: int = 0) -> Network:
 
     The core routes between VLANs and hands out addresses. The three switches
     form a triangle, so spanning tree blocks one link until it is needed.
+
+    Everything can be looked after from pc1: "ssh admin@core", and sw1, sw2 and r1 as well. The password is "office".
     """
     net = Network(seed)
     pc1 = net.add(PC("pc1", ip="dhcp"))
@@ -75,7 +87,14 @@ def office(seed: int = 0) -> Network:
     sw2.configure(vlans + trunks + edge.format("g0/3", 20) + edge.format("g0/4", 10))
     r1.configure("ip route 10.0.0.0 255.255.0.0 10.0.0.1\nip name-server 10.0.99.10")
 
-    server.serve_dns({"www.office.lab": "10.0.99.10", "core.office.lab": "10.0.0.1", "r1.office.lab": "10.0.0.2"})
+    for box, number in ((sw1, 2), (sw2, 3)):
+        box.configure(f"interface vlan 10\n ip address 10.0.10.{number} 255.255.255.0\n no shutdown\n"
+                      "ip default-gateway 10.0.10.1")
+    for box in (sw1, sw2, core, r1):
+        box.configure(REMOTE.format("office.lab", "office"))
+
+    server.serve_dns({"www.office.lab": "10.0.99.10", "core.office.lab": "10.0.0.1", "r1.office.lab": "10.0.0.2",
+                      "sw1.office.lab": "10.0.10.2", "sw2.office.lab": "10.0.10.3"})
     server.dns_server.add("intranet.office.lab", "www.office.lab", "CNAME")
     server.serve_http({"/": "<h1>Office intranet</h1>\n"})
 

@@ -62,6 +62,13 @@ class Clock:
             self._foreground += 1
         return timer
 
+    def drop(self, device: Any) -> None:
+        """Cancel everything that a device had planned."""
+        for _, _, timer in list(self._queue):
+            owner = getattr(timer.callback, "__self__", None)
+            if timer.active and (owner is device or getattr(owner, "device", None) is device):
+                timer.cancel()
+
     def step(self) -> bool:
         """Run the single next event. Returns False when nothing is queued."""
         self._enter()
@@ -97,6 +104,10 @@ class Clock:
                         f"Stopped after {count:,} events at t={self.now:.6f}s", events=count)
         finally:
             self._running = False
+
+    @property
+    def running(self) -> bool:
+        return self._running
 
     def _enter(self) -> None:
         if self._running:

@@ -179,6 +179,7 @@ class RouterOsFront(Front):
                 if d.kind != "router" and port.switched:
                     self.new(PORT, {"bridge": "bridge", "interface": port.name})
             self.new("/snmp/community", {"name": "public"})
+        self._read_people()
         known = {e["default-name"] for e in self.entries(ETHERNET)}
         for port in d.ports:
             if port.name not in known:
@@ -395,6 +396,24 @@ class RouterOsFront(Front):
         name = way[2] or ("" if re.fullmatch(r"[\d.]+", way[0]) else way[0])
         return bool(way[0]) and (not name or self.real_name(name) in self.device.interfaces)
 
+    def _read_people(self) -> None:
+        """Accounts and services, with what was changed from Python."""
+        d, logins = self.device, self.device.logins
+        ways = logins.lines["vty0"].transport
+        for name, port in (("telnet", 23), ("ssh", 22)):
+            entry = next((e for e in self.entries("/ip/service") if e["name"] == name), None) \
+                or self.new("/ip/service", {"name": name, "port": str(port)})
+            entry.values["disabled"] = "no" if name in ways else "yes"
+        if not self.entries("/user"):
+            self.new("/user", {"name": "admin", "group": "full"})
+        for name in logins.names:
+            entry = next((e for e in self.entries("/user") if e["name"] == name), None) or self.new("/user", {"name": name})
+            entry.values.setdefault("group", "full" if logins.privileges.get(name) == 15 else "read")
+            if name in logins.secrets:  # only its scrambled form is known
+                entry.values.pop("password", None)
+            elif name in d.users:
+                entry.values["password"] = d.users[name]
+
     def _read_dns(self) -> None:
         server = self.device.dns_server
         if server and not isinstance(server, RouterDns):  # serve_dns() from Python
@@ -515,6 +534,13 @@ class RouterOsFront(Front):
                         del values["name"]
                     if values:
                         lines.append(f"set [ find default-name={default} ] {_pairs(path, values, sensitive)}")
+                elif path == "/ip/service":
+                    if not entry.on:
+                        lines.append(f"set {entry['name']} disabled=yes")
+                elif path == "/user":
+                    if sensitive and entry["name"] in self.device.logins.names:
+                        lines.append(f"{'set' if entry['name'] == 'admin' else 'add'} {_pairs(path, values, sensitive)}".replace(
+                            "set name=admin", "set admin"))
                 elif path == "/snmp/community" and entry["name"] == "public":
                     del values["name"]
                     if values:
@@ -621,6 +647,17 @@ class Translation:
             for word in ("location", "contact"):
                 if front.setting("/snmp", word):
                     self.add(f"snmp-server {word} {front.setting('/snmp', word)}")
+        for entry in self.on("/user"):
+            level, logins = {"full": 15}.get(entry["group"] or "full", 1), self.device.logins
+            if entry["password"]:
+                self.add(f"username {entry['name']} privilege {level} password 0 {entry['password']}")
+            elif entry["name"] in logins.secrets:
+                self.add(f"username {entry['name']} privilege {level} secret 5 {logins.secrets[entry['name']]}")
+            elif entry["name"] != "admin" or level != 15:
+                self.add(f"username {entry['name']} privilege {level}")
+        services = {e["name"] for e in self.on("/ip/service")}
+        if services != {"ssh", "telnet"}:
+            self.add(f"transport input {' '.join(sorted(services)) or 'none'}", "line vty 0 4")
         actions = {e["name"]: e["remote"] for e in self.on("/system/logging/action")}
         for entry in self.on("/system/logging"):
             if entry["action"] in actions:

@@ -1,5 +1,10 @@
 ![spectre-net: two simulated networks of routers, switches, servers and PCs, with small ghosts among them](https://raw.githubusercontent.com/EthicSyber/spectre-net/main/assets/banner.jpg)
 
+[![PyPI](https://img.shields.io/pypi/v/spectre-net?color=22d3ee)](https://pypi.org/project/spectre-net/)
+[![Python](https://img.shields.io/pypi/pyversions/spectre-net)](https://pypi.org/project/spectre-net/)
+[![CI](https://github.com/EthicSyber/spectre-net/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EthicSyber/spectre-net/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-a78bfa)](https://github.com/EthicSyber/spectre-net/blob/main/LICENSE)
+
 # spectre-net
 
 spectre-net is a lightweight network simulator for Python. Build networks from simulated PCs, switches, routers and

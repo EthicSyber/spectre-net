@@ -31,7 +31,8 @@ core#show ip route
 core#exit
 ```
 
-`pc1` speaks Linux, `pc2` speaks Windows, and the switches and the router speak Cisco-style commands, `?` included.
+`pc1` speaks Linux, `pc2` speaks Windows, and the switches and the router speak Cisco-style commands, `?` included. (In the
+`vendors` lab they speak Juniper, Arista and MikroTik.)
 
 ## Break something
 

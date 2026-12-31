@@ -24,6 +24,7 @@ from .packets.lacp import ETH_SLOW, SLOW_MAC
 from .packets.stp import IEEE_MAC, PVST_MAC
 from .nat import RouterGate
 from .bgp import Bgp
+from .fronts import front_for
 from .gateways import Gateways
 from .ospf import Ospf
 from .policy import Policy
@@ -38,10 +39,12 @@ from .services.dhcp import relay
 from .services.radius import RadiusServer
 from .services.printing import print_document
 from .services.rtsp import StreamResult, watch
-from .services.syslog import CiscoJournal, Journal
+from .services.syslog import CiscoJournal, Journal, StyledJournal
 from .services.voice import CallServer
 from .routing import RoutingTable
 from .stack import IPStack
+from .stateful import FlowGate
+from .styles import engine_name, port_names, shown_name, style_of
 from .tcp import TcpConnection
 from .tunnels import Tunnel
 from .wlan import Heard, Profile, WlanPort
@@ -133,7 +136,7 @@ class Device(Duties):
         return set(range(max(1, self._ping_id - 7), self._ping_id + 1))
 
     def add_port(self, name: str, *, switched: bool = False) -> Port:
-        name = full_name(name)
+        name = self.engine_name(name)
         if name in self.interfaces:
             raise InterfaceError(f"{self.name} already has an interface called {name}")
         index = len(self.ports)
@@ -144,9 +147,14 @@ class Device(Duties):
         self.interfaces[name] = port
         return port
 
+    def engine_name(self, name: str) -> str:
+        """The full name of an interface that somebody may have shortened."""
+        return full_name(name)
+
     def interface(self, name: str) -> Interface:
-        found = self.interfaces.get(name) or self.interfaces.get(full_name(name))
-        if not found and full_name(name) == "Null0" and isinstance(self, CiscoDevice) and self.forwarding:
+        full = self.engine_name(name)
+        found = self.interfaces.get(name) or self.interfaces.get(full)
+        if not found and full == "Null0" and isinstance(self, CiscoDevice) and self.forwarding:
             return self.create_interface("Null0")  # always there on a router
         if not found:
             raise UnknownInterfaceError(f"{self.name} has no interface {name!r}", device=self.name,
@@ -653,18 +661,22 @@ class PC(Device):
 
 
 class CiscoDevice(Device):
-    """Anything configured through the Cisco-style command line."""
+    """Anything configured through a network vendor's command line: Cisco's, unless ``os`` says otherwise."""
 
-    default_ttl = 255
-    queue_while_arping = False
-    arp_timeout = 14400.0
+    os = "ios"
     battery = False
     introduction: tuple[str, tuple[str, ...]] = ("SIM", ())  # platform and capabilities, for CDP and LLDP
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, os: str = "ios") -> None:
+        style = self.style = style_of(os)
+        self.os = os
+        self.default_ttl, self.queue_while_arping, self.arp_timeout = style.ttl, style.patient, style.arp_timeout
         super().__init__(name)
-        self.journal: Journal = CiscoJournal(self)
-        self.discovery = Discovery(self, *self.introduction)
+        self.front = front_for(self)  # what this vendor's configuration holds that the machine does not
+        self.journal: Journal = CiscoJournal(self) if os in ("ios", "eos") else StyledJournal(self)
+        platform, capabilities = self.introduction
+        self.discovery = Discovery(self, platform.replace("SIM", style.platform), capabilities, cdp=style.cdp,
+                                   lldp=style.lldp)
         self.excluded_dhcp: list[tuple[IPv4Address, IPv4Address]] = []
         self.startup_config: str | None = None
         self.access_lists: dict[str, AccessList] = {}
@@ -675,7 +687,22 @@ class CiscoDevice(Device):
         self._checking = False  # whether tunnels are about to be looked at
         self.policy = Policy()  # prefix lists and route maps
         if self.forwarding:
-            self.stack.gate = RouterGate(self)
+            self.stack.gate = RouterGate(self) if os in ("ios", "eos") else FlowGate(self)
+
+    def engine_name(self, name: str) -> str:
+        return engine_name(self, name)
+
+    def shown_name(self, name: str, unit: bool = True) -> str:
+        """What this vendor calls an interface: irb.10 or ge-0/0/0.0 on Junos, for example."""
+        return shown_name(self, name, unit)
+
+    def add_route(self, network: str, via: str, distance: int | None = None) -> None:
+        super().add_route(network, via, self.style.static if distance is None else distance)
+
+    def _only_ios(self, what: str) -> None:
+        if self.os != "ios":
+            raise ConfigurationError(f"{what} is only for routers with os=\"ios\"",
+                                     hint=f"{self.name} runs {self.style.name}.")
 
     @property
     def like(self) -> str:
@@ -683,11 +710,16 @@ class CiscoDevice(Device):
         return self.kind
 
     def terminal(self) -> "Terminal":
-        from .terminal import CiscoTerminal
-        return CiscoTerminal(self)
+        from .terminal import terminal_for
+        return terminal_for(self)
 
     def _note(self, name: str, data: dict[str, Any]) -> None:
         from .terminal import messages
+        if self.os not in ("ios", "eos"):
+            from .terminal.logs import note
+            for severity, tag, text in note(Event(name, self.clock.now, self.name, data), self):
+                self.journal.add(text, severity, tag)
+            return
         if messages.wanted(name):
             for line in messages.console(Event(name, self.clock.now, self.name, data), self):
                 self.journal.add(line)
@@ -732,12 +764,13 @@ class CiscoDevice(Device):
         return self.forwarding and packet.dst.version == 4 and relay(self, datagram.payload, iface)
 
     def configure(self, commands: str, saved: bool = False) -> None:
-        """Run configuration-mode commands. Raises TerminalError on the first bad line.
+        """Run configuration commands in this device's own language. Raises TerminalError on the first bad line.
 
-        ``saved`` is for reading back a running configuration: lines in conflict are left out, with a
-        Python warning for each.
+        ``saved`` is for reading back ``running_config``, which is the same for every vendor: lines in conflict
+        are left out, with a Python warning for each.
         """
-        terminal = self.terminal()
+        from .terminal import CiscoTerminal
+        terminal: Any = CiscoTerminal(self) if saved and self.os != "ios" else self.terminal()
         powered = self.powered
         if self.network is None:
             self.powered = True  # on the workbench, where even a device without a plug of its own can be set up
@@ -749,12 +782,19 @@ class CiscoDevice(Device):
 
     @property
     def running_config(self) -> str:
+        """The settings of the machine, in IOS words. ``configuration`` has the vendor's own."""
         from .terminal.running_config import running_config
         return running_config(self)
 
+    @property
+    def configuration(self) -> str:
+        """The whole configuration, as this vendor's own command line shows it."""
+        from .terminal import configuration_of
+        return configuration_of(self)
+
     def create_interface(self, name: str) -> Interface:
         """Find an interface, making virtual ones (loopback, VLAN, subinterface) on demand."""
-        name = full_name(name)
+        name = self.engine_name(name)
         if name in self.interfaces:
             return self.interfaces[name]
         match = re.fullmatch(r"Loopback(\d+)", name)
@@ -804,18 +844,22 @@ class Router(CiscoDevice):
 
     ``interfaces`` is a number of ports, a list of names, or a dict of names to
     addresses. As on real routers, a port without an address starts shut down.
+
+    ``os`` chooses the vendor: "ios" for Cisco's command line, "eos" for Arista's, "junos" for Juniper's or
+    "routeros" for MikroTik's. It also decides what the ports are called.
     """
 
     kind = "router"
     introduction = ("SIM-RTR", ("router",))
     forwarding = True
 
-    def __init__(self, name: str, interfaces: "int | list[str] | dict[str, str | None]" = 2) -> None:
-        super().__init__(name)
+    def __init__(self, name: str, interfaces: "int | list[str] | dict[str, str | None]" = 2, *,
+                 os: str = "ios") -> None:
+        super().__init__(name, os)
         if isinstance(interfaces, int):
-            interfaces = [f"g0/{n}" for n in range(interfaces)]
+            interfaces = port_names(os, interfaces)
         for port_name in interfaces:
-            self.add_port(port_name).admin_up = False
+            self.add_port(port_name).admin_up = self.style.ports_up
         if isinstance(interfaces, dict):
             for port_name, address in interfaces.items():
                 if address:
@@ -834,6 +878,7 @@ class Router(CiscoDevice):
         ``source`` is our interface on the internet, ``peer`` the other router's address there, and ``address``
         our own inside the tunnel, such as "10.255.0.1/30". Routes to the other site are still up to you.
         """
+        self._only_ios("vpn()")
         self.configure(simple_tunnel(name, source=source, peer=peer, key=key, address=address))
         return self.interface(name)  # type: ignore[return-value]
 
@@ -843,6 +888,7 @@ class Router(CiscoDevice):
 
         They get addresses from ``first`` to ``last``. ``address`` is the router's own, for a loopback interface.
         """
+        self._only_ios("serve_pppoe()")
         servers = [dns] if isinstance(dns, str) else list(dns)
         for user, password in users.items():
             if not all(word and not any(c.isspace() for c in word) for word in (user, password)):
@@ -859,6 +905,8 @@ class Router(CiscoDevice):
 
     def dial(self, port: str, user: str, password: str, *, number: int = 1) -> Dialer:
         """Log in to a provider through ``port`` (PPPoE), with a default route and name servers from there."""
+        if self.os != "routeros":
+            self._only_ios("dial()")
         if not all(word and not any(c.isspace() for c in word) for word in (user, password)):
             raise ConfigurationError("Names and passwords for a login need at least one letter and no spaces")
         self.configure(f"""
@@ -874,7 +922,7 @@ class Router(CiscoDevice):
              ip tcp adjust-mss 1452
             interface {port}
              no shutdown
-             pppoe-client dial-pool-number {number}""")
+             pppoe-client dial-pool-number {number}""", saved=self.os != "ios")
         return self.interface(f"Dialer{number}")  # type: ignore[return-value]
 
 
@@ -882,23 +930,27 @@ class Switch(CiscoDevice):
     """A layer 2 switch with VLANs and spanning tree. Its VLAN interfaces are for management.
 
     ``poe`` is how many watts it can share between phones and cameras over their
-    network cables. Without it, the ports carry data only.
+    network cables. Without it, the ports carry data only. ``os`` chooses the
+    vendor, as for a Router.
     """
 
     kind = "switch"
     introduction = ("SIM-L2SW", ("switch", "igmp"))
 
-    def __init__(self, name: str, ports: "int | list[str]" = 8, *, poe: float | None = None) -> None:
-        super().__init__(name)
+    def __init__(self, name: str, ports: "int | list[str]" = 8, *, poe: float | None = None,
+                 os: str = "ios") -> None:
+        super().__init__(name, os)
         self.bridge = Bridge(self)
         self.recovery = Recovery(self)
         if poe:
             self.supply = PowerSupply(self, poe)
         if isinstance(ports, int):
-            ports = [f"g0/{n}" for n in range(1, ports + 1)]
+            ports = port_names(os, ports, switch=True)
         for port_name in ports:
             self.add_port(port_name, switched=True)
-        self.create_interface("Vlan1").admin_up = False
+        self.create_interface("Vlan1").admin_up = self.style.ports_up
+        if self.style.rapid:
+            self.bridge.stp.set_mode("rapid-pvst")
 
     def attached(self) -> None:
         super().attached()
@@ -1002,10 +1054,10 @@ class Switch(CiscoDevice):
         """Carry many VLANs, tagged. ``allowed=None`` means all of them."""
         self.bridge.set_trunk(self._switch_port(port), None if allowed is None else set(allowed), native)
 
-    def portfast(self, port: str, on: bool = True) -> None:
-        """Skip the 30-second spanning tree wait on a port that leads to a PC."""
+    def portfast(self, port: str, on: bool = True, *, trunk: bool = False) -> None:
+        """Skip the 30-second spanning tree wait on a port that leads to a PC, or with ``trunk`` to a server with VLANs."""
         entry = self._switch_port(port)
-        self.bridge.set_port(entry, portfast=on)
+        self.bridge.set_port(entry, portfast=on, portfast_trunk=on and trunk)
         if entry.is_up:  # restart the port in spanning tree so it takes effect now
             for instance in self.bridge.stp.instances.values():
                 if entry in instance.ports and instance.ports[entry].state != "forwarding":

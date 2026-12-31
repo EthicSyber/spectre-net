@@ -57,6 +57,11 @@ def short_name(name: str) -> str:
     return KINDS[match.group(1)][0] + match.group(2) if match and match.group(1) in KINDS else name
 
 
+def speed(os: str, name: str) -> int | None:
+    from .styles import speed as by_style  # which needs the names above
+    return by_style(os, name)
+
+
 def check_vlan(vlan: int) -> int:
     if isinstance(vlan, bool) or not isinstance(vlan, int) or not 1 <= vlan <= 4094:
         raise VlanError(f"VLAN {vlan!r} is not between 1 and 4094")
@@ -110,6 +115,9 @@ class Interface:
 
     @property
     def bandwidth(self) -> int:
+        known = speed(getattr(self.device, "os", ""), self.name)
+        if known:
+            return known
         match = _NAME.fullmatch(self.name)
         return KINDS.get(match.group(1) if match else "", ("", 1_000_000_000, 4))[1]
 
@@ -166,6 +174,7 @@ class Port(Interface):
         self.native_vlan = 1
         self.allowed_vlans: frozenset[int] | None = None  # None means all
         self.portfast = False
+        self.portfast_trunk = False  # also while the port is a trunk
         self.bpduguard = False
         self.stp_cost: int | None = None
         self.stp_priority = 128

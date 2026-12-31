@@ -973,5 +973,189 @@ def world() -> Network:
     return net
 
 
+def vendors(seed: int = 0) -> Network:
+    """One network, four vendors: each router and switch has the command line of its own kind.
+
+    ::
+
+        www --- isp ----- edge ----- core ===== access --- pc1 (VLAN 10), pc2 (VLAN 20)
+              (Cisco)  (Juniper)  (Arista)    (MikroTik)
+                |          :          +--- files (VLAN 30)
+                +------ branch --- pc3
+                      (MikroTik)
+
+    edge talks BGP to the provider, hides the office behind one address and lets the outside reach the website of
+    files. A GRE tunnel joins it to branch, and OSPF runs through all of it.
+    """
+    net = Network(seed)
+    isp = net.add(Router("isp", 3))
+    edge = net.add(Router("edge", 2, os="junos"))
+    core = net.add(Layer3Switch("core", 4, os="eos"))
+    access = net.add(Switch("access", 5, os="routeros"))
+    branch = net.add(Router("branch", 2, os="routeros"))
+    www = net.add(PC("www", "192.0.2.10/24", "192.0.2.1"))
+    files = net.add(PC("files", "10.0.30.10/24", "10.0.30.1", "10.0.30.10"))
+    pc1, pc2 = net.add(PC("pc1", "dhcp")), net.add(PC("pc2", "dhcp", os="windows"))
+    pc3 = net.add(PC("pc3", "dhcp"))
+
+    isp.configure("""
+        interface g0/0
+         ip address 192.0.2.1 255.255.255.0
+         no shutdown
+        interface g0/1
+         ip address 198.51.100.1 255.255.255.252
+         no shutdown
+        interface g0/2
+         ip address 198.51.100.5 255.255.255.252
+         no shutdown
+        router bgp 64500
+         neighbor 198.51.100.2 remote-as 64510
+         network 192.0.2.0 mask 255.255.255.0
+         redistribute connected""")
+    edge.configure("""
+        set interfaces ge-0/0/0 description "To the provider"
+        set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.2/30
+        set interfaces ge-0/0/1 description "To the office"
+        set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.1/30
+        set interfaces gr-0/0/0 unit 0 tunnel source 198.51.100.2 destination 198.51.100.6
+        set interfaces gr-0/0/0 unit 0 family inet address 10.255.0.1/30
+        set interfaces lo0 unit 0 family inet address 10.255.255.1/32
+        set routing-options router-id 10.255.255.1
+        set routing-options autonomous-system 64510
+        set routing-options static route 203.0.113.0/24 discard
+        set routing-options static route 0.0.0.0/0 next-hop 198.51.100.1
+        set policy-options policy-statement OUR-NETWORK term ours from protocol static
+        set policy-options policy-statement OUR-NETWORK term ours from route-filter 203.0.113.0/24 exact
+        set policy-options policy-statement OUR-NETWORK term ours then accept
+        set policy-options policy-statement OUR-NETWORK term rest then reject
+        set policy-options policy-statement DEFAULT-ROUTE term default from protocol static
+        set policy-options policy-statement DEFAULT-ROUTE term default from route-filter 0.0.0.0/0 exact
+        set policy-options policy-statement DEFAULT-ROUTE term default then accept
+        set protocols bgp group PROVIDER type external
+        set protocols bgp group PROVIDER peer-as 64500
+        set protocols bgp group PROVIDER neighbor 198.51.100.1 export OUR-NETWORK
+        set protocols ospf export DEFAULT-ROUTE
+        set protocols ospf area 0 interface ge-0/0/1.0
+        set protocols ospf area 0 interface gr-0/0/0.0 interface-type p2p
+        set protocols ospf area 0 interface lo0.0 passive
+        set security address-book global address WEBSITE 10.0.30.10/32
+        set security zones security-zone inside interfaces ge-0/0/1.0
+        set security zones security-zone inside interfaces gr-0/0/0.0
+        set security zones security-zone inside interfaces lo0.0
+        set security zones security-zone inside host-inbound-traffic system-services all
+        set security zones security-zone inside host-inbound-traffic protocols all
+        set security zones security-zone outside interfaces ge-0/0/0.0
+        set security zones security-zone outside host-inbound-traffic system-services ping
+        set security zones security-zone outside host-inbound-traffic protocols bgp
+        set security policies from-zone inside to-zone inside policy OFFICES match source-address any
+        set security policies from-zone inside to-zone inside policy OFFICES match destination-address any
+        set security policies from-zone inside to-zone inside policy OFFICES match application any
+        set security policies from-zone inside to-zone inside policy OFFICES then permit
+        set security policies from-zone inside to-zone outside policy SURFING match source-address any
+        set security policies from-zone inside to-zone outside policy SURFING match destination-address any
+        set security policies from-zone inside to-zone outside policy SURFING match application any
+        set security policies from-zone inside to-zone outside policy SURFING then permit
+        set security policies from-zone outside to-zone inside policy VISITORS match source-address any
+        set security policies from-zone outside to-zone inside policy VISITORS match destination-address WEBSITE
+        set security policies from-zone outside to-zone inside policy VISITORS match application junos-http
+        set security policies from-zone outside to-zone inside policy VISITORS then permit
+        set security nat source pool OFFICE address 203.0.113.10/32
+        set security nat source rule-set SHARE from zone inside
+        set security nat source rule-set SHARE to zone outside
+        set security nat source rule-set SHARE rule ALL match source-address 10.0.0.0/8
+        set security nat source rule-set SHARE rule ALL then source-nat pool OFFICE
+        set security nat static rule-set SHOW from zone outside
+        set security nat static rule-set SHOW rule WEBSITE match destination-address 203.0.113.80/32
+        set security nat static rule-set SHOW rule WEBSITE then static-nat prefix 10.0.30.10/32""")
+    core.configure("""
+        vlan 10
+         name STAFF
+        vlan 20
+         name GUESTS
+        vlan 30
+         name SERVERS
+        interface Ethernet1
+         description To edge
+         no switchport
+         ip address 10.0.0.2/30
+        interface Ethernet2-3
+         channel-group 1 mode active
+        interface Port-Channel1
+         description To access
+         switchport mode trunk
+         switchport trunk allowed vlan 10,20
+        interface Ethernet4
+         switchport access vlan 30
+        interface Vlan10
+         ip address 10.0.10.1/24
+        interface Vlan20
+         ip address 10.0.20.1/24
+        interface Vlan30
+         ip address 10.0.30.1/24
+        ip routing
+        router ospf 1
+         network 10.0.0.0/16 area 0
+         passive-interface Vlan10
+         passive-interface Vlan20
+         passive-interface Vlan30""")
+    core.serve_dhcp("10.0.10.0/24", "10.0.10.1", "10.0.30.10", name="STAFF", domain="corp.lab",
+                    exclude=[("10.0.10.1", "10.0.10.99")])
+    core.serve_dhcp("10.0.20.0/24", "10.0.20.1", "10.0.30.10", name="GUESTS", domain="corp.lab",
+                    exclude=[("10.0.20.1", "10.0.20.99")])
+    access.configure("""
+        /interface bridge port remove [find interface=ether1]
+        /interface bridge port remove [find interface=ether2]
+        /interface bonding add name=uplink mode=802.3ad slaves=ether1,ether2 comment="To core"
+        /interface bridge port add bridge=bridge interface=uplink frame-types=admit-only-vlan-tagged
+        /interface bridge port set [find interface=ether3] pvid=10
+        /interface bridge port set [find interface=ether4] pvid=20
+        /interface bridge vlan
+        add bridge=bridge vlan-ids=10 tagged=uplink
+        add bridge=bridge vlan-ids=20 tagged=uplink
+        /interface bridge set bridge vlan-filtering=yes""")
+    branch.configure("""
+        /interface ethernet
+        set ether1 name=wan comment="To the provider"
+        set ether2 name=lan
+        /ip address
+        add address=198.51.100.6/30 interface=wan
+        add address=10.2.0.1/24 interface=lan
+        /ip route add gateway=198.51.100.5
+        /ip pool add name=desks ranges=10.2.0.100-10.2.0.199
+        /ip dhcp-server add name=desks interface=lan address-pool=desks
+        /ip dhcp-server network add address=10.2.0.0/24 gateway=10.2.0.1 dns-server=10.0.30.10 domain=corp.lab
+        /interface gre add name=to-office local-address=198.51.100.6 remote-address=198.51.100.2
+        /ip address add address=10.255.0.2/30 interface=to-office
+        /routing ospf instance add name=corp router-id=10.255.255.2
+        /routing ospf area add name=backbone instance=corp
+        /routing ospf interface-template
+        add area=backbone interfaces=to-office type=ptp cost=10
+        add area=backbone interfaces=lan passive
+        /ip firewall filter
+        add chain=input connection-state=established,related comment="Answers may come in"
+        add chain=input protocol=gre src-address=198.51.100.2 comment="The tunnel"
+        add chain=input in-interface=wan protocol=icmp
+        add chain=input in-interface=wan action=drop
+        add chain=forward connection-state=established,related
+        add chain=forward in-interface=wan action=drop comment="Nothing new from outside"
+        /ip firewall nat add chain=srcnat out-interface=wan action=masquerade""")
+    files.serve_dns({"files.corp.lab": "10.0.30.10", "www.example.com": "192.0.2.10"})
+    files.serve_http({"/": "<h1>Everything we make</h1>\n"})
+    www.serve_http({"/": "<h1>Hello from outside</h1>\n"})
+
+    net.connect(www, isp["g0/0"])
+    net.connect(isp["g0/1"], edge["ge-0/0/0"], latency=0.004)
+    net.connect(isp["g0/2"], branch["wan"], latency=0.009)
+    net.connect(edge["ge-0/0/1"], core["Ethernet1"])
+    net.connect(core["Ethernet2"], access["ether1"])
+    net.connect(core["Ethernet3"], access["ether2"])
+    net.connect(core["Ethernet4"], files)
+    net.connect(access["ether3"], pc1)
+    net.connect(access["ether4"], pc2)
+    net.connect(branch["lan"], pc3)
+    return net
+
+
 LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones, "branches": branches,
-        "wireless": wireless, "datacentre": datacentre, "world": world}
+        "wireless": wireless, "datacentre": datacentre, "world": world,
+        "vendors": vendors}

@@ -44,10 +44,16 @@ SOLUTIONS = {
     "The borrowed face": [*_at("r1"), ("r1", "ip access-list extended OUTSIDE"), ("r1", "deny ip 10.0.0.0 0.255.255.255 any"),
                           ("r1", "permit ip any any"), ("r1", "interface g0/2"), ("r1", "ip access-group OUTSIDE in")],
     "The sleeper": [*_at("sw2"), ("sw2", "interface g0/1"), ("sw2", "shutdown")],
+    "Open for business": [("edge", "configure"),
+                          ("edge", "set security nat static rule-set SHOW rule SECOND match destination-address 203.0.113.90/32"),
+                          ("edge", "set security nat static rule-set SHOW rule SECOND then static-nat prefix 10.0.30.10/32"),
+                          ("edge", "commit"), ("www", "curl http://203.0.113.90/")],
+    "Second thoughts": [("edge", "configure"), ("edge", "delete interfaces ge-0/0/0"), ("edge", "commit"),
+                        ("edge", "rollback 1"), ("edge", "commit"), ("", "wait 60"), ("pc1", "ping www.example.com")],
     "Walk through walls": [("", "walk laptop 26 8"), ("", "walk laptop 44 12")],
 }
 WRONG = ("Invalid input", "Incomplete command", "not found", "needs different words", "Something went wrong", "Lab commands:",
-         "no command line", "There is no")
+         "no command line", "There is no", "syntax error", "bad command name", "expected end")
 
 
 def _python(*args: str, cwd: Path) -> None:

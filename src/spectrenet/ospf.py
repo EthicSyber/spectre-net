@@ -129,6 +129,7 @@ class Imported:
     metric: int | None = None
     type2: bool = True
     subnets: bool = False
+    route_map: str = ""  # chooses among them
 
 
 def classful(network: IPv4Network) -> bool:
@@ -146,7 +147,7 @@ class Ospf:
         self.passive: set[str] = set()
         self.passive_default = False
         self.reference = 100  # the bandwidth in Mbit/s that costs 1
-        self.distance = 110
+        self.distance, self.external_distance = device.style.ospf, device.style.ospf_external
         self.redistribute: dict[str, Imported] = {}
         self.default: Imported | None = None  # "default-information originate"
         self.default_always = False
@@ -841,8 +842,9 @@ class Ospf:
                     route.source == SOURCES[source]
                     and route.distance != 200
                     and route.network not in inside
-                    and route.network.prefixlen
+                    and (route.network.prefixlen or self.device.os == "junos")  # elsewhere, the default route is separate
                     and (how.subnets or classful(route.network))
+                    and (not how.route_map or self.device.policy.allows(how.route_map, route.network, source))
                 ):
                     out[route.network] = ExternalBody(route.network.prefixlen, metric, how.type2)
         if self.default and (self.default_always or any(
@@ -913,7 +915,8 @@ class Ospf:
                   Path("O E1", via.cost + lsa.body.cost, via.hops))
         self.table = table
         self.device.stack.learn("ospf", [
-            Route(network, path.kind, hop, iface, self.distance, path.cost, self.now)
+            Route(network, path.kind, hop, iface, self.external_distance if path.kind[2:3] == "E" else self.distance,
+                  path.cost, self.now)
             for network, path in table.items() for iface, hop in sorted(path.hops, key=lambda h: (h[0].name, str(h[1])))
             if hop is not None and not any(link.network == network for link in self.links.values())])
         self.device.emit("ospf.routes", count=len(table))

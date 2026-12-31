@@ -46,7 +46,7 @@ from spectrenet import Network, SpectreError  # noqa: E402
 from spectrenet.__main__ import HELP, Shell  # noqa: E402
 from spectrenet.capture import describe  # noqa: E402
 from spectrenet.labs import LABS as SAMPLES  # noqa: E402
-from spectrenet.terminal import CiscoTerminal, HostTerminal  # noqa: E402
+from spectrenet.terminal import CiscoTerminal, HostTerminal, JunosTerminal, RouterOsTerminal  # noqa: E402
 from spectrenet.terminal.parser import complete as cisco_words  # noqa: E402
 
 from ghosts import HAUNTINGS, Ghosts, haunted, is_foe, FOES  # noqa: E402
@@ -85,6 +85,8 @@ PLACES: dict[str, dict[str, tuple[float, float]]] = {
                  "visitor": (92, 76)},
     "haunted": {"pc1": (6, 14), "wraith": (6, 50), "pc2": (6, 88), "sw1": (30, 32), "sw2": (30, 88), "r1": (52, 32),
                 "server": (52, 88), "internet": (74, 32), "customer": (94, 14), "phantom": (94, 62)},
+    "vendors": {"www": (7, 14), "isp": (30, 14), "edge": (54, 14), "core": (76, 40), "files": (94, 14), "access": (54, 66),
+                "pc1": (30, 52), "pc2": (30, 88), "branch": (7, 52), "pc3": (7, 88)},
     "wireless": {"core": (50, 88), "wlc1": (68, 95), "server": (30, 95), "www": (90, 95)},
 }
 KINDS = {"layer3switch": "switch3", "unmanaged": "switch", "homerouter": "home", "wlc": "controller"}
@@ -269,7 +271,7 @@ def picture(net: Network, lab: str) -> dict[str, Any]:
     nodes = []
     for device in net.devices.values():
         kind = KINDS.get(device.kind, device.kind)
-        if device.name in ("server", "web", "www") or kind == "pc" and getattr(device, "http_server", None):
+        if device.name in ("server", "web", "www", "files") or kind == "pc" and getattr(device, "http_server", None):
             kind = "server"
         address = next((str(i.address) for i in device.stack.interfaces if i.address), "")
         x, y = spots[device.name]
@@ -330,6 +332,12 @@ def _way_round(line: str, out: str) -> bool:
     return bool(cloud.cable("London", "New York").cut_at is not None and _by("pc2") and " (0% loss)" in out)
 
 
+def _second_thoughts(line: str, out: str) -> bool:
+    past = NET["net"]["edge"].front.history
+    broken = any("198.51.100.2/30" not in str(tree) for _, tree in past[:-1])
+    return broken and _by("pc1") and "ping" in line and "192.0.2.10" in out and " 100% packet loss" not in out
+
+
 CHALLENGES = [
     ("office", "First contact", "From pc1, ping www.office.lab and watch the names, addresses and echoes cross the wire.",
      "use pc1, then ping www.office.lab",
@@ -353,6 +361,16 @@ CHALLENGES = [
      lambda line, out: _by("driver") and " 0% packet loss" in out and NET["net"]["van"].tower.name == "tower2"),
     ("branches", "Lose a whole router", "Switch gw1 off, give the others a minute, and still reach the internet from pc1.",
      "power gw1 off, wait 60, use pc1, curl http://news.example.net/", _took_over),
+    ("vendors", "Open for business", "The website needs a second public address. Give files 203.0.113.90 on edge, the Juniper router, "
+     "in its rule-set SHOW, commit, and open http://203.0.113.90/ from www.",
+     "use edge, configure, set security nat static rule-set SHOW rule SECOND match destination-address 203.0.113.90/32, "
+     "set security nat static rule-set SHOW rule SECOND then static-nat prefix 10.0.30.10/32, commit, "
+     "then use www, curl http://203.0.113.90/", lambda line, out: _by("www") and "203.0.113.90" in line and "<h1>" in out),
+    ("vendors", "Second thoughts", "On edge, commit a change that cuts the internet off, then get everything back with rollback. "
+     "The neighbours need a minute to believe it.",
+     "use edge, configure, delete interfaces ge-0/0/0, commit, rollback 1, commit, wait 60 at the lab prompt, then use pc1, "
+     "ping www.example.com",
+     _second_thoughts),
     ("wireless", "Walk through walls", "Carry the laptop across the floor until it moves on to another access point.",
      "walk laptop 26 8, then walk laptop 44 12", _heard("wifi.roamed", device="laptop")),
     *(("haunted", h.title, f"{h.task} Let it loose with haunt {h.name}, before and after.", h.hint, _held(h.name))
@@ -404,6 +422,16 @@ TOURS: dict[str, list[tuple[str, list[tuple[str, str]]]]] = {
                  ("Meet the OSPF neighbours", [("gw1", "enable"), ("gw1", "show ip ospf neighbor")]),
                  ("Lose a gateway", [("", "power gw1 off"), ("", "wait 60"), ("pc1", "curl http://news.example.net/")]),
                  ("What BGP has learnt", [("gw2", "enable"), ("gw2", "show ip bgp")])],
+    "vendors": [("The Juniper way", [("edge", "show interfaces terse"), ("edge", "show route"),
+                                     ("edge", "show security flow session summary")]),
+                ("Change it, compare it, commit it", [("edge", "configure"), ("edge", "set system host-name border"),
+                                                      ("edge", "show | compare"), ("edge", "commit and-quit")]),
+                ("The MikroTik way", [("branch", "/ip route print"), ("branch", "/ip firewall filter print stats"),
+                                      ("branch", "/export")]),
+                ("The Arista way", [("core", "show ip route"), ("core", "show port-channel summary"),
+                                    ("core", "show lldp neighbors")]),
+                ("Across four vendors", [("pc3", "traceroute files.corp.lab"), ("pc1", "curl http://www.example.com/")]),
+                ("From the outside", [("www", "curl http://203.0.113.80/"), ("edge", "show security flow session")])],
     "wireless": [("Where everything is", [("", "map")]),
                  ("Take the laptop for a walk", [("", "walk laptop 26 8"), ("", "walk laptop 44 12")]),
                  ("Networks in range", [("laptop", "nmcli dev wifi")]),
@@ -435,7 +463,7 @@ def _answer(out: str, line: str = "", **more: Any) -> str:
     notes = [[round(e.time, 4), e.device, e.name,
               " ".join(f"{k}={v}" for k, v in e.data.items() if k != "raw")[:160]] for e in tap.notes[-60:]]
     answer = {"out": out, "prompt": shell.prompt, "at": shell.current.device.name if shell.current else "",
-              "cisco": isinstance(shell.current, CiscoTerminal), "net": picture(NET["net"], NET["lab"]),
+              "cisco": isinstance(shell.current, (CiscoTerminal, JunosTerminal, RouterOsTerminal)), "net": picture(NET["net"], NET["lab"]),
               "frames": _by_radio(frames_json(tap)), "count": tap.count, "events": notes,
               "solved": _solved(line, out) if line else [], "files": _files(), **more}
     tap.clear()
@@ -532,11 +560,13 @@ def complete(line: str) -> str:
             words = [w for w, _ in cisco_words(here._every_command()[here.mode], line) if w[0].islower()]
         except (SpectreError, KeyError):
             words = []
+    elif isinstance(here, (JunosTerminal, RouterOsTerminal)):
+        words = here.words(line)
     elif isinstance(here, HostTerminal) and not head:
         words = list(here.commands)
     else:
         words = [*NET["net"].devices, "www.office.lab"] if NET["lab"] == "office" else list(NET["net"].devices)
-    return json.dumps([w for w in words if w.startswith(last.lower() if here is None or not head else last)][:40])
+    return json.dumps([w for w in words if w.startswith(last.lower() if here is None or not head else last)][:60])
 
 
 def record(lab: str, steps: list[tuple[str, str]]) -> dict[str, Any]:

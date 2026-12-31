@@ -128,6 +128,8 @@ class Bgp:
         return self.device.clock.now
 
     def _later(self, name: str, seconds: float, action: Any) -> None:
+        if not self.device.network:
+            return  # still on the workbench: everything is looked at when it is plugged in
         if name not in self._timers or not self._timers[name].active:
             self._timers[name] = self.device.clock.after(seconds, action, background=True)
 
@@ -570,11 +572,11 @@ class Bgp:
         for network in self.paths:
             for path in self.used(network):
                 routes.append(Route(network, "B", path.attributes.next_hop, None,
-                                    200 if path.peer.asn == self.asn else 20, path.attributes.med or 0, self.now))
+                                    self.device.style.bgp[path.peer.asn == self.asn], path.attributes.med or 0, self.now))
             best = self.best(network)
             if best and best.peer is None and network in self.aggregates and best.attributes.atomic:
                 # traffic for the gaps in a summary is dropped here instead of going round in circles
-                routes.append(Route(network, "B", None, self.device.interfaces["Null0"], 200, 0, self.now))
+                routes.append(Route(network, "B", None, self.device.interfaces["Null0"], self.device.style.bgp[1], 0, self.now))
         self.device.stack.learn("bgp", routes)
 
     # --- passing it on -----------------------------------------------------
@@ -600,6 +602,13 @@ class Bgp:
             a = replace(a, next_hop=mine)
         return replace(a, local_pref=self.default_local_pref if a.local_pref is None else a.local_pref)
 
+    def source_of(self, path: BgpPath) -> str:
+        """Which kind of route became this path: "bgp" when a neighbour told us."""
+        if path.peer or path.attributes.atomic:
+            return "bgp" if path.peer else "aggregate"
+        source = next((r.source for r in self.device.stack.routes() if r.network == path.network), "")
+        return next((name for name, codes in SOURCES.items() if source in codes), "")
+
     def _news(self, peer: Peer, mine: IPv4Address) -> dict[IPv4Network, Attributes]:
         out: dict[IPv4Network, Attributes] = {}
         for network, (best, *_) in self.paths.items():
@@ -607,7 +616,7 @@ class Bgp:
             if a and peer.list_out and not self.device.policy.listed(peer.list_out, network):
                 continue
             if a and peer.map_out:
-                changed = self.device.policy.apply(peer.map_out, network, a)
+                changed = self.device.policy.apply(peer.map_out, network, a, source=self.source_of(best))
                 if changed is None:
                     continue
                 a = changed[0]

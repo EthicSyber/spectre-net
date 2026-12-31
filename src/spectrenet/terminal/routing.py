@@ -1,6 +1,7 @@
 """Commands for bigger networks: OSPF, BGP, rules about routes, shared gateways, DHCP relay and tunnels."""
 from __future__ import annotations
 
+import re
 from ipaddress import IPv4Address, IPv4Network
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -107,9 +108,11 @@ def _ospf(t: "CiscoTerminal") -> dict[str, list[Command]]:
         o.sync()
 
     def redistribute(source: str, text: str = "") -> str | None:
+        named = re.search(r"(?:^| )route-map (\S+)", text)
+        text = text.replace(named.group(), "") if named else text
         found = _options(text, ("subnets",), {"metric": (0, 16777214), "metric-type": (1, 2)})
         process().redistribute[source] = Imported(found.get("metric"), found.get("metric-type", 2) == 2,
-                                                  "subnets" in found)
+                                                  "subnets" in found, named.group(1) if named else "")
         process().sync()
         return None if "subnets" in found else "% Warning: Only classful networks will be redistributed"
 
@@ -133,9 +136,12 @@ def _ospf(t: "CiscoTerminal") -> dict[str, list[Command]]:
             process().sync()
         return change
 
-    def distance(new: int) -> None:
-        process().distance = new
-        process()._spf()
+    def distance(new: int | None, external: bool = False) -> None:
+        o = process()
+        if not external:
+            o.distance = new or d.style.ospf
+        o.external_distance = new or d.style.ospf_external
+        o._spf()
 
     def setting(name: str) -> Callable[[Any], None]:
         def change(new: Any) -> None:
@@ -166,7 +172,9 @@ def _ospf(t: "CiscoTerminal") -> dict[str, list[Command]]:
         *(Command(f"{no}passive-interface <iface>", lambda n, on=not no: passive(n, on)) for no in ("", "no ")),
         *(Command(f"{no}passive-interface default", lambda on=not no: passive(None, on)) for no in ("", "no ")),
         *_both_ways("auto-cost reference-bandwidth <mbits>", value("reference"), 100),
-        *_both_ways("distance <distance>", distance, 110),
+        *_both_ways("distance <distance>", distance, None),
+        Command("distance ospf external <distance>", lambda n: distance(n, True)),
+        Command("no distance ospf", lambda: distance(None)),
         Command("area <area> stub", lambda a: process().set_stub(a, True)),
         Command("area <area> stub no-summary", lambda a: process().set_stub(a, True, True)),
         Command("no area <area> stub", lambda a: process().set_stub(a, False)),
@@ -467,6 +475,9 @@ def _policy(t: "CiscoTerminal") -> dict[str, list[Command]]:
              Command("set as-path prepend <line>", prepend),
              Command("no set as-path prepend", lambda: setattr(t.step, "prepend", ())),
              Command("no set as-path prepend <line>", lambda _: setattr(t.step, "prepend", ()))]
+    for source in ("connected", "static", "ospf", "bgp", "aggregate"):
+        steps.append(Command(f"match source-protocol {source}", lambda s=source: setattr(t.step, "source", s)))
+    steps.append(Command("no match source-protocol", lambda: setattr(t.step, "source", "")))
     for words, param, name in (("local-preference", "number", "local_pref"), ("metric", "number", "med"),
                                ("weight", "weight", "weight")):
         steps += _both_ways(f"set {words} <{param}>", lambda n, name=name: setattr(t.step, name, n), None)
@@ -663,7 +674,8 @@ def running_interface(iface: Interface) -> list[str]:
 
 def _redistributed(options: "Imported") -> str:
     return (f" metric {options.metric}" if options.metric is not None else "") + (
-        "" if options.type2 else " metric-type 1") + (" subnets" if options.subnets else "")
+        "" if options.type2 else " metric-type 1") + (" subnets" if options.subnets else "") + (
+        f" route-map {options.route_map}" if options.route_map else "")
 
 
 def running(d: Any) -> list[str]:
@@ -688,8 +700,10 @@ def running(d: Any) -> list[str]:
         out += [f" network {n.network_address} {n.hostmask} area {show.area_text(a)}" for n, a in o.networks]
         if o.default:
             out.append(" default-information originate" + " always" * o.default_always + _redistributed(o.default))
-        if o.distance != 110:
+        if (o.distance, o.external_distance) != (d.style.ospf, d.style.ospf_external):
             out.append(f" distance {o.distance}")
+            if o.external_distance != o.distance:
+                out.append(f" distance ospf external {o.external_distance}")
     if b:
         out += ["!", f"router bgp {b.asn}"]
         if b.configured_id:

@@ -62,6 +62,26 @@ class DhcpServer:
         self.pools[pool.name] = pool
         return pool
 
+    def only(self, network: IPv4Network, ranges: "list[tuple[IPv4Address, IPv4Address]]") -> None:
+        """Hand out nothing but these addresses of a network. This replaces what was excluded there before."""
+        self.excluded = [(low, high) for low, high in self.excluded if low not in network]
+        first, last = int(network[0]), int(network[-1])
+        for low, high in sorted(ranges):
+            if int(low) > first:
+                self.excluded.append((IPv4Address(first), low - 1))
+            first = max(first, int(high) + 1)
+        if first <= last:
+            self.excluded.append((IPv4Address(first), IPv4Address(last)))
+
+    def ranges(self, network: IPv4Network) -> "list[tuple[IPv4Address, IPv4Address]]":
+        """What is left to hand out, as runs of addresses."""
+        out, start = [], int(network[0])
+        for low, high in sorted(e for e in self.excluded if e[0] in network):
+            if int(low) > start:
+                out.append((IPv4Address(start), low - 1))
+            start = max(start, int(high) + 1)
+        return out + [(IPv4Address(start), network[-1])] * (start <= int(network[-1]))
+
     def exclude(self, first: str, last: str | None = None) -> None:
         low, high = to_ip(first), to_ip(last or first)
         if low > high:

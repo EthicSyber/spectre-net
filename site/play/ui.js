@@ -149,7 +149,7 @@
         if (!words.length || input.value !== v) return;
         var stem = v.slice(0, v.length - v.split(" ").pop().length), common = words[0];
         words.forEach(function (w) { while (w.indexOf(common) !== 0) common = common.slice(0, -1); });
-        input.value = stem + (words.length === 1 ? words[0] + " " : common.length > v.length - stem.length ? common : v.slice(stem.length));
+        input.value = stem + (words.length === 1 ? words[0] + (/[=\/]$/.test(words[0]) ? "" : " ") : common.length > v.length - stem.length ? common : v.slice(stem.length));
         if (words.length > 1 && input.value === v) { echo(v); write(words.join("  "), "note"); }
       });
     } else if (e.key === "?" && state.cisco && !python && !busy) {  // as on the real thing, ? answers at once

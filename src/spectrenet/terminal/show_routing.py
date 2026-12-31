@@ -491,6 +491,8 @@ def prefix_lists(d: "CiscoDevice", only: str | None = None) -> str:
 
 def step_lines(step: "Step", start: str) -> list[str]:
     out = [f"{start}match ip address prefix-list {' '.join(step.prefix_lists)}"] if step.prefix_lists else []
+    if step.source:
+        out.append(f"{start}match source-protocol {step.source}")
     out += [f"{start}set {words} {value}" for words, value in (
         ("local-preference", step.local_pref), ("metric", step.med), ("weight", step.weight)) if value is not None]
     if step.prepend:

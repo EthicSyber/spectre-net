@@ -104,6 +104,18 @@ class CiscoJournal(Journal):
         super().add(text, severity, tag, facility)
 
 
+class StyledJournal(Journal):
+    """The log of a router or switch that is not Cisco's or Arista's."""
+
+    def line(self, note: Note) -> str:
+        if self.device.os == "junos":
+            return f"{note.stamp}  {self.device.hostname} {note.tag}: {note.text}"
+        return f"{note.stamp.split(' ')[-1]} {note.tag} {note.text}"
+
+    def wire(self, note: Note) -> str:
+        return self.line(note) if self.device.os == "junos" else f"{note.tag} {note.text}"
+
+
 @dataclass(frozen=True)
 class LogEntry:
     time: float  # when it arrived, in simulated time

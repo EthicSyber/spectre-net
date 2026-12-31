@@ -33,7 +33,7 @@ class StpPort:
         self.port = port
         self.role = "designated"
         self.state = "blocking"
-        self.edge = port.portfast and port.mode == "access"
+        self.edge = port.portfast and (port.mode == "access" or port.portfast_trunk)
         self.info: Bpdu | None = None  # the better BPDU heard here, if any
         self.corrected: tuple | None = None  # what we last answered worse news with, and when
         self.heard_at = 0.0
@@ -281,6 +281,8 @@ class SpanningTree:
         if priority % 4096 or not 0 <= priority <= 61440:
             raise ConfigurationError("Bridge priority must be a multiple of 4096, from 0 to 61440")
         self.priorities[vlan] = priority
+        if priority == 32768:  # nothing special
+            del self.priorities[vlan]
         if vlan in self.instances:
             instance = self.instances[vlan]
             if instance.is_root:

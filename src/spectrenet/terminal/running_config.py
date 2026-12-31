@@ -66,10 +66,9 @@ def running_config(device: "CiscoDevice") -> str:
             if pool.lease != 86400:
                 days, rest = divmod(pool.lease, 86400)
                 lines.append(f" lease {days} {rest // 3600} {rest % 3600 // 60}")
-    if not device.discovery.running["CDP"]:
-        lines.append("no cdp run")
-    if device.discovery.running["LLDP"]:
-        lines.append("lldp run")
+    for name, on in (("CDP", device.style.cdp), ("LLDP", device.style.lldp)):
+        if device.discovery.running[name] != on:
+            lines.append(f"{'no ' if on else ''}{name.lower()} run")
     for name, every, hold in (("CDP", 60, 180), ("LLDP", 30, 120)):
         if device.discovery.every[name] != every:
             lines.append(f"{name.lower()} timer {device.discovery.every[name]}")
@@ -179,7 +178,7 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
         if iface.mode == "trunk":
             out.append("switchport mode trunk")
         if iface.portfast:
-            out.append("spanning-tree portfast")
+            out.append("spanning-tree portfast trunk" if iface.portfast_trunk else "spanning-tree portfast")
         elif iface.voice_vlan:
             out.append("no spanning-tree portfast")
         if iface.bpduguard:

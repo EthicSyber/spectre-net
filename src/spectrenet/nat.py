@@ -326,7 +326,8 @@ class RouterGate(Gate):
 
     def leaving(self, packet: IPv4, came_in: "Interface", iface: "Interface") -> IPv4 | None:
         original = packet
-        if came_in.nat == "inside" and iface.nat == "outside" and self.nat.configured:
+        inside = came_in.nat == "inside" or self.device.os == "eos" and came_in.nat != "outside"
+        if inside and iface.nat == "outside" and self.nat.configured:
             whole = self.device.stack.whole(packet)
             changed = self._settle(packet, self.nat.outward(whole, iface)) if whole else None
             if changed is None:

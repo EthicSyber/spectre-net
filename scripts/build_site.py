@@ -92,7 +92,7 @@ MISSING: list[str] = []  # links to things that don't exist, found while rewriti
 # The hardware on the landing page: class, drawing, a word about it. Left out if this version doesn't have it.
 HARDWARE = [
     ("PC", "pc", "Linux or Windows"), ("Switch", "switch", "VLANs, spanning tree"), ("Layer3Switch", "switch3", "Routes between VLANs"),
-    ("Router", "router", "OSPF, BGP, NAT"), ("Firewall", "firewall", "ASA style"), ("HomeRouter", "home", "NAT, Wi-Fi, port forwarding"),
+    ("Router", "router", "Cisco, Juniper, Arista, MikroTik"), ("Firewall", "firewall", "ASA style"), ("HomeRouter", "home", "NAT, Wi-Fi, port forwarding"),
     ("AccessPoint", "ap", "2.4 and 5 GHz"), ("WirelessController", "controller", "Runs the access points"), ("Laptop", "laptop", "Roams between them"),
     ("Smartphone", "smartphone", "Wi-Fi only"), ("Phone", "phone", "SIP calls you can rate"), ("Camera", "camera", "Streams over RTSP"),
     ("Printer", "printer", "Runs out of paper"), ("Hub", "hub", "Collisions included"), ("UnmanagedSwitch", "hub", "No settings at all"),
@@ -711,7 +711,7 @@ def install_runtime(dest: Path) -> None:
 # --------------------------------------------------------------------------------------------
 
 VERSION = spectrenet.__version__
-PYTHON_PARTS = [("LoadBalancer(", "Data centre"), ("Internet(", "Modems, VPNs and the internet"), ("Printer(", "Printers, cameras and simple boxes"), ("HomeRouter(", "Firewalls and home routers"), ("Phone(", "Phones"),
+PYTHON_PARTS = [("os=\"junos\"", "Other vendors"), ("LoadBalancer(", "Data centre"), ("Internet(", "Modems, VPNs and the internet"), ("Printer(", "Printers, cameras and simple boxes"), ("HomeRouter(", "Firewalls and home routers"), ("Phone(", "Phones"),
                 ("router ospf", "Routing and IPv6"), ("Smartphone(", "Wi-Fi"), ("spanning_tree(", "Switches"), ("Network(seed", "A first network")]
 
 

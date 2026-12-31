@@ -19,7 +19,8 @@ needs Python 3.10 or newer.
 **Devices so far:** Linux and Windows PCs, switches, layer 3 switches, routers, firewalls, home routers, hubs, unmanaged
 switches, media converters, printers, cameras, IP phones, power injectors, Wi-Fi access points and their controllers,
 laptops and smartphones, load balancers, proxies, storage boxes, monitoring servers, modems and the provider's end of
-their lines, mobile towers, VPN gateways, and an internet with real distances.
+their lines, mobile towers, VPN gateways, and an internet with real distances. Switches and routers speak the command
+line of Cisco (IOS), Arista (EOS), Juniper (Junos) or MikroTik (RouterOS).
 
 ## Try it
 
@@ -33,6 +34,7 @@ spectre-net branches                 # two gateways, two internet providers and 
 spectre-net wireless                 # an office floor with three access points, to walk around with a laptop
 spectre-net datacentre               # a web shop on three servers, with load balancers, a proxy, storage and monitoring
 spectre-net world                    # five cities on one internet, with modems, a leased line, mobile internet and VPNs
+spectre-net vendors                  # Cisco, Juniper, Arista and MikroTik in one network, each with its own command line
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
 ```
@@ -130,6 +132,21 @@ In the `world` lab (`spectre-net world`), where one company works from five citi
 | `lab>` | `capture world.pcap internet`, `use pc2`, `ping files.corp.lab`, `exit`, `capture stop` | what the internet sees of it: only encrypted packets |
 
 `congest "New York" London 0.1` fills a cable up, `mend London "New York"` repairs it, and `fix` undoes everything.
+
+In the `vendors` lab (`spectre-net vendors`), where every router and switch comes from another company:
+
+| At | Type | What happens |
+|---|---|---|
+| `use edge` | `show interfaces terse`, `show route`, `show security flow session` | Juniper: what it has, knows and lets through |
+| `use edge` | `configure`, `set system host-name border`, `show \| compare`, `commit` | nothing changes until you commit |
+| `use edge` | `configure`, `delete interfaces ge-0/0/1`, `commit confirmed 2`, `exit`, `exit`, then `wait 130` | you locked everybody out, and it took the change back |
+| `use branch` | `/ip route print`, `/ip firewall filter print stats`, `/export` | MikroTik: menus, rules that count, and the whole configuration |
+| `use branch` | `/ip firewall filter add chain=forward protocol=icmp action=drop place-before=0`, then `ping www.example.com` on `pc3` | the first rule that matches wins; `/ip firewall filter remove 0` puts it right |
+| `use core` | `show ip route`, `show port-channel summary`, `show lldp neighbors` | Arista: nearly Cisco, and not quite |
+| `use pc3` | `traceroute files.corp.lab` | through a tunnel and three vendors, by routes they taught each other |
+| `use www` | `curl http://203.0.113.80/`, `ping 203.0.113.80` | the outside may read the website and nothing else |
+
+`?` helps in all of them. `exit` closes MikroTik's terminal too, where the real one only knows `/quit`.
 
 In the `shop` lab (`spectre-net shop`), full of simple boxes:
 
@@ -330,6 +347,48 @@ IPsec tunnel between two routers. `router.serve_pppoe(...)` and `router.dial(...
 `HomeRouter("home", user="anna", line_password="...")` logs in too. `MobileModem` and `CellTower` have a place, like
 everything wireless. Routers take serial ports: `Router("r1", {"s0/0/0": "10.9.0.1/30"})`.
 
+```python
+from spectrenet import Network, PC, Layer3Switch, Router
+
+net = Network()
+juniper = net.add(Router("juniper", os="junos"))                    # ports ge-0/0/0, ge-0/0/1, ...
+mikrotik = net.add(Router("mikrotik", os="routeros"))               # ether1, ether2, ...
+arista = net.add(Layer3Switch("arista", 8, os="eos"))               # Ethernet1, Ethernet2, ...
+pc, server = net.add(PC("pc", "dhcp")), net.add(PC("server", "10.2.0.9/24", "10.2.0.1"))
+net.connect("juniper:ge-0/0/0", "mikrotik:ether1")
+net.connect("mikrotik:ether2", pc)
+net.connect("juniper:ge-0/0/1", "arista:Ethernet1")
+net.connect("arista:Ethernet2", server)
+juniper.configure("""
+    set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30
+    set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.5/30
+    set protocols ospf area 0 interface all""")                     # committed at the end, or refused as a whole
+mikrotik.configure("""
+    /ip address add address=10.0.0.2/30 interface=ether1
+    /ip address add address=10.1.0.1/24 interface=ether2
+    /ip pool add name=desks ranges=10.1.0.100-10.1.0.199
+    /ip dhcp-server add name=desks interface=ether2 address-pool=desks
+    /ip dhcp-server network add address=10.1.0.0/24 gateway=10.1.0.1
+    /routing ospf instance add name=main
+    /routing ospf area add name=backbone instance=main
+    /routing ospf interface-template add area=backbone networks=10.0.0.0/8""")
+arista.configure("""
+    interface Ethernet1
+     no switchport
+     ip address 10.0.0.6/30
+    interface Vlan1
+     ip address 10.2.0.1/24
+    ip routing
+    router ospf 1
+     network 10.0.0.0/8 area 0""")
+net.run(60)
+print(pc.ping("10.2.0.9"))
+print(juniper.configuration)                                        # in the vendor's own words
+```
+
+`os` works for `Switch`, `Layer3Switch` and `Router`. Python calls such as `access()`, `trunk()` and `serve_dhcp()` do the
+same on all of them, and `net.save` keeps everything.
+
 * **Time is simulated.** `net.run(5)` advances five seconds instantly, `net.step()` runs one event, and
   `net.converge()` lets a new lab settle for a minute. Ping, traceroute and lookups run the clock themselves.
 * **The engine never prints.** Subscribe instead: `net.on("packet.dropped", handler)`, `"link.*"` or `"*"`.
@@ -418,7 +477,17 @@ everything wireless. Routers take serial ports: `Router("r1", {"s0/0/0": "10.9.0
 * WireGuard stays silent until there is something to send, and says nothing to strangers. Behind NAT, a computer
   has to keep the way open with `PersistentKeepalive`. `wg` and `wg-quick` work as on Linux.
 * Wireshark can decrypt recordings of both kinds of VPN when it is given the keys, as with real traffic.
-* Router ports without an address start shut down.
+* On Junos you edit a candidate, and `commit` checks it as a whole: a policy that does not exist or a neighbour without an
+  AS number is refused. `commit confirmed` takes itself back after 10 minutes unless you commit again. The last 49
+  configurations can be brought back with `rollback`.
+* A Junos router forwards everything until you give it security zones. From then on it follows connections, and what no
+  policy allows is refused, also towards the router itself.
+* RouterOS bridges its switch ports, but ignores VLAN settings until `vlan-filtering=yes`. Its firewall tries rules in
+  order and, unlike everybody else's, ends by accepting.
+* Each vendor has its own defaults. A route learnt by OSPF counts as 110 on Cisco, Arista and MikroTik and as 10 on Junos,
+  and one learnt by BGP from another company as 20 on Cisco and MikroTik, 170 on Junos and 200 on Arista. Lowest wins.
+  Cisco's switches start with the old spanning tree, everybody else's with the rapid one, and the two work together.
+* Router ports without an address start shut down, on Cisco-style devices. The others start with their ports on.
 * Starting TTL is 64 on Linux, 128 on Windows and 255 on network gear.
 
 ## What is not modelled
@@ -446,6 +515,14 @@ over TCP, NTP passwords, Windows file sharing (SMB), Fibre Channel, NVMe, NFS ve
 several paths to one disk, snapshots, virtual machines and containers. The settings files of the load balancer and the
 proxy take common HAProxy and Squid lines, not all.
 
+Of the other vendors: IPv6, IPsec, PPPoE servers, serial lines, phones, PoE and wireless in their command lines. More than
+one address per interface, routing instances (VRF) and a second OSPF or BGP process. Junos statements that are not on the
+[command list](https://ethicsyber.github.io/spectre-net/commands.html) are refused rather than kept, and so are
+RouterOS's. No Junos routers with aggregated interfaces, `load`, `groups` or `apply-groups`. No bridges with ports or bonding
+on RouterOS routers (use `Switch` or `Layer3Switch`), no output, prerouting and postrouting chains, `mangle`, `queue`,
+scripts or files, and `redirect` is missing. Removing something on RouterOS also removes what belonged to it. No software of
+Juniper, Arista or MikroTik is inside.
+
 Of the wide area: the way modems package data on the line itself (DOCSIS, ATM, GEM), mobile sign-in and roaming between
 providers, the CDP of serial lines, PPP for IPv6, PPP over several lines, frame relay, MPLS and SD-WAN. RADIUS for PPPoE
 logins. IPsec with certificates or IKE version 1, crypto maps, remote access to a router, IPsec on the firewall.
@@ -472,7 +549,8 @@ client's side of Wi-Fi and `wifi` the access point's, `ciphers` and `dragonfly` 
 `controller` and `gadgets` the devices. `clocks`, `files` and `duties` give every device a clock, files and server jobs.
 `balancer`, `servers`, `storage` and `monitor` are the data centre. `modems`, `mobile`, `ppp`, `pppoe` and `serial_line`
 are the ways to the internet, which is `internet`. `ipsec`, `wireguard` and `vpn` are the VPNs, and `vpn_ciphers` their
-mathematics. `devices` assembles them, and `terminal/` puts command lines on top. Run the
+mathematics. `styles` knows how each vendor names things, `junos` and `routeros` turn their configurations into ours,
+helped by `junos_schema`, `routeros_menus`, `junos_rules`, `routeros_rules`, `translate` and `stateful`. `devices` assembles them, and `terminal/` puts command lines on top. Run the
 tests with `pytest`.
 
 ## Licence

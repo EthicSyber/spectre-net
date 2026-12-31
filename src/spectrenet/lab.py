@@ -68,6 +68,8 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
         data["poe"] = device.supply.budget
     if isinstance(device, CiscoDevice):
         data["config"] = device.running_config
+        if device.os != "ios":
+            data["os"], data["style"] = device.os, device.front.saved()
         if device.startup_config is not None:
             data["startup_config"] = device.startup_config
         if isinstance(device, WirelessController):
@@ -115,7 +117,7 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
                            "tftp": [str(s) for s in p.tftp]}
                           for p in device.dhcp_server.pools.values() if p.network],
                 "excluded": [[str(a), str(b)] for a, b in device.dhcp_server.excluded]}
-    if device.dns_server and not isinstance(device, HomeRouter):
+    if device.dns_server and not isinstance(device, HomeRouter) and getattr(device, "os", "") != "routeros":
         data["dns_server"] = {
             "forwarder": str(device.dns_server.forwarder) if device.dns_server.forwarder else None,
             "records": [[r.name, r.type, r.value, r.ttl] for r in device.dns_server.records]}
@@ -222,8 +224,12 @@ def _device_from_dict(data: dict[str, Any]) -> Device:
                 server.add_pool(DhcpPool.make(**pool))
     else:
         extra = {"poe": data["poe"]} if data.get("poe") else data.get("options", {})
+        if "os" in data:
+            extra = {**extra, "os": data["os"]}
         device = kind(data["name"], data["ports"], **extra)
         device.configure(data["config"], saved=True)
+        if "os" in data:
+            device.front.load(data["style"])
         device.startup_config = data.get("startup_config")
         for name, band, *plan in data.get("radios", []):
             device.plans[name, band] = RadioPlan(*plan)

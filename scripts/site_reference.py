@@ -20,6 +20,8 @@ from spectrenet.devices import CiscoDevice
 from spectrenet.errors import SpectreError
 from spectrenet.faults import Faults
 from spectrenet.link import Link
+from spectrenet.junos_schema import SCHEMA, Leaf, Many
+from spectrenet.routeros_menus import MENUS
 from spectrenet.terminal import FirewallTerminal, HostTerminal, Terminal
 
 PACKAGE = Path(spectrenet.__file__).parent
@@ -204,7 +206,7 @@ FAMILIES = [
     ("Frames and packets", ("frame", "packet", "icmp")), ("Cables, ports and power", ("link", "device", "fault", "power", "port", "oven")),
     ("Switching", ("mac", "stp", "channel", "security", "snooping", "guard", "storm", "cdp", "neighbor")),
     ("Addresses and names", ("arp", "dhcp", "dns", "ipv6", "neighbour", "router")),
-    ("Routing", ("ospf", "bgp", "gateway", "tunnel")), ("Filtering and address translation", ("acl", "nat", "firewall", "connection")),
+    ("Routing", ("ospf", "bgp", "gateway", "tunnel")), ("Filtering and address translation", ("acl", "filter", "nat", "firewall", "connection")),
     ("Connections and services", ("tcp", "http", "tftp", "radius", "printer", "camera")),
     ("Phones", ("phone", "voice")), ("Wireless", ("wifi", "capwap")),
     ("Data centre", ("balancer", "proxy", "storage", "nfs", "iscsi", "monitor", "snmp", "syslog", "ntp")),
@@ -246,6 +248,8 @@ MEANING = {
     "gateway.mismatch": "Two gateways of one group use different addresses.", "tunnel.recursion": "A tunnel's route to its far end leads through itself.",
     "acl.denied": "An access list refused a packet.", "acl.logged": "A rule with `log` matched.", "nat.created": "A new address translation.",
     "firewall.denied": "A firewall or home router refused something.", "firewall.log": "A line in the firewall's log.",
+    "filter.logged": "A term of a Junos firewall filter with `log` or `syslog` matched.",
+    "firewall.logged": "A RouterOS rule with `log=yes`, or a Junos policy with `log`, matched.",
     "connection.opened": "A firewall or home router started following a connection.", "connection.closed": "It stopped following one.",
     "tcp.state": "A TCP connection moved to another state.", "tcp.retransmit": "TCP sent something again.",
     "http.request": "A web server was asked for a page.", "tftp.request": "A TFTP server was asked for a file.",
@@ -353,7 +357,7 @@ MODES = {"user": "Before `enable`", "exec": "After `enable`", "config": "`config
          "class": "`class NAME`, under a policy map", "bba": "`bba-group pppoe NAME`", "ikeproposal": "`crypto ikev2 proposal NAME`",
          "ikepolicy": "`crypto ikev2 policy NAME`", "keyring": "`crypto ikev2 keyring NAME`", "keypeer": "`peer NAME`, in a keyring",
          "ikeprofile": "`crypto ikev2 profile NAME`", "transform": "`crypto ipsec transform-set NAME ...`",
-         "ipsecprofile": "`crypto ipsec profile NAME`"}
+         "ipsecprofile": "`crypto ipsec profile NAME`", "dhcpserver": "`dhcp server`", "dhcpsubnet": "`subnet NETWORK`, under `dhcp server`"}
 SHORT = {"switch": "switches", "layer3switch": "layer 3 switches", "router": "routers", "ap": "access points", "wlc": "controllers"}
 
 
@@ -375,6 +379,71 @@ def _patterns(tables: dict[str, Any], kinds: dict[str, str]) -> list[str]:
     return out
 
 
+def _statements(level: dict[str, Any], depth: int = 0) -> list[str]:
+    """What Junos can be told, as a tree. ``<name>`` is yours to fill in, and [ ] takes several values."""
+    out = []
+    for key, below in level.items():
+        name = "    " * depth + re.sub(r"\*([\w-]+)", r"<\1>", key)
+        if isinstance(below, (Leaf, Many)):
+            value = str(below) if "|" in below or below in ("p2p", "self") else f"<{below}>"
+            out.append(f"{name} {f'[ {value} ]' if isinstance(below, Many) else value}")
+        else:
+            out += [name, *_statements(below or {}, depth + 1)]
+    return out
+
+
+def _menus() -> list[str]:
+    out = []
+    for path, menu in sorted(MENUS.items()):
+        line = path.replace("/", " ").strip()
+        out.append(f"/{line}")
+        row = "   "
+        for name, prop in menu.props.items():
+            choices = f"{name}={prop.more.replace(',', '|')}" if prop.kind == "enum" else f"{name}="
+            if len(row) + len(choices) > 104:
+                out.append(row)
+                row = "   "
+            row += f" {choices}"
+        out.append(row)
+    return out
+
+
+def _vendors() -> list[str]:
+    net = spectrenet.Network()
+    make = {os: [net.add(cls(f"{os}{n}", os=os)) for n, cls in enumerate((spectrenet.Router, spectrenet.Switch,
+                                                                           spectrenet.Layer3Switch))]
+            for os in ("ios", "eos", "junos")}
+
+    def patterns(os: str) -> dict[str, set[str]]:
+        found: dict[str, set[str]] = {}
+        for device in make[os]:
+            for mode, table in device.terminal()._every_command().items():
+                found.setdefault(mode, set()).update(c.pattern for c in table)
+        return found
+    ios, eos = patterns("ios"), patterns("eos")
+    out = ["## On Arista switches and routers", "", "Any router or switch made with `os=\"eos\"`. Most commands are those of the "
+           "Cisco list above. These are new or written another way. Addresses may be written as `10.0.0.1/24`.", ""]
+    for mode, found in eos.items():
+        if mode in ("range", "subif"):  # the same as one interface
+            continue
+        new = sorted(found - ios.get(mode, set()) - (eos["user"] if mode == "exec" else set()))
+        if new:
+            out += [f"### Arista, {MODES.get(mode, f'`{mode}`')}", "", "```text", *new, "```", ""]
+    out += ["CDP and HSRP are Cisco's own, so they are not there: use LLDP and VRRP. IPsec, PPPoE, call server and power commands are not either.", "",
+            "## On Juniper switches and routers", "", "Any router or switch made with `os=\"junos\"`. Nothing you `set` counts until you "
+            "`commit`. Any output can go through `| match`, `| except`, `| find`, `| count` and `| last`.", ""]
+    tables = [d.terminal() for d in make["junos"]]
+    out += ["### Looking around", "", "```text", *sorted({c.pattern for t in tables for c in t.table}), "```", "",
+            "### After `configure`", "", "```text", *sorted({c.pattern for t in tables for c in t.config_table}), "```", "",
+            "`show | compare` prints what `commit` would change, and `show | display set` prints the lines to type.", "",
+            "### What can be set", "", "```text", *_statements(SCHEMA), "```", "",
+            "## On MikroTik switches and routers", "", "Any router or switch made with `os=\"routeros\"`. Every menu knows `print`, with "
+            "`detail`, `stats`, `count-only` and `where NAME=VALUE`, and `export`. Lists also know `add`, `set`, `remove`, `enable`, "
+            "`disable`, `comment`, `find` and, for firewall rules, `move`. `/ping`, `/tool traceroute` and `/quit` work anywhere.", "",
+            "### Menus and what can be set in them", "", "```text", *_menus(), "```", ""]
+    return out
+
+
 def commands() -> str:
     pc, router = spectrenet.PC("pc"), spectrenet.Router("r1")
     net = spectrenet.Network()
@@ -389,9 +458,10 @@ def commands() -> str:
            "| Command | What it does |", "|---|---|"]
     terminal = HostTerminal(pc)
     out += [f"| `{name}` | {text.replace('|', chr(92) + '|')} |" for name, (_, text) in terminal.commands.items()]
-    out += ["", "## On switches, routers and access points", "", "In the style of Cisco IOS. Words in `<angle brackets>` are yours to fill in. "
+    out += ["", "## On switches, routers and access points", "", "In the style of Cisco IOS, which they use unless told otherwise. Words in `<angle brackets>` are yours to fill in. "
             "Where a command exists only on some devices, they are named beside it.", ""]
     out += _patterns(router.terminal()._every_command(), SHORT)  # type: ignore[attr-defined]
     out += ["## On firewalls", "", "In the style of a Cisco ASA.", ""]
     out += _patterns(FirewallTerminal(firewall)._every_command(), SHORT)
+    out += _vendors()
     return "\n".join(out)

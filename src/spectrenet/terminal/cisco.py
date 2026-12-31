@@ -334,6 +334,7 @@ class CiscoTerminal(Terminal):
             Command("ip default-gateway <ip>", lambda ip: d.set_gateway(str(ip))),
             Command("no ip default-gateway", lambda: d.set_gateway(None)),
             Command("ip domain-name <word>", lambda w: setattr(d.resolver, "domain", w.lower())),
+            Command("no ip domain-name", lambda: setattr(d.resolver, "domain", "")),
             Command("ip name-server <line>", lambda text: d.set_dns(*text.split())),
             Command("no ip name-server", lambda: d.set_dns()),
             Command("ip host <word> <ip>", lambda name, ip: d.resolver.add_host(name, str(ip))),
@@ -407,6 +408,7 @@ class CiscoTerminal(Terminal):
                 ("switchport trunk allowed vlan remove <word>", lambda t: self._allowed(t, "remove")),
                 ("no switchport trunk allowed vlan", lambda: self._port_set("allowed_vlans", None)),
                 ("spanning-tree portfast", lambda: self._portfast(True)),
+                ("spanning-tree portfast trunk", lambda: self._portfast(True, trunk=True)),
                 ("no spanning-tree portfast", lambda: self._portfast(False)),
                 ("spanning-tree bpduguard enable", lambda: self._port_set("bpduguard", True)),
                 ("no spanning-tree bpduguard", lambda: self._port_set("bpduguard", False)),
@@ -477,6 +479,7 @@ class CiscoTerminal(Terminal):
             "vlan": [
                 Command("exit", lambda: self._go("config")), Command("end", lambda: self._go("exec")),
                 Command("name <word>", lambda name: d.bridge.add_vlan(self.vlan, name) and None),
+                Command("no name", lambda: d.bridge.add_vlan(self.vlan, f"VLAN{self.vlan:04d}") and None),
                 Command("shutdown", lambda: self._vlan_state(True)),
                 Command("no shutdown", lambda: self._vlan_state(False))],
             "dhcp": [
@@ -879,9 +882,9 @@ class CiscoTerminal(Terminal):
                 now = listed if how == "set" else now | listed if how == "add" else now - listed
             self.device.bridge.set_port(port, allowed_vlans=None if now == everything else frozenset(now))
 
-    def _portfast(self, on: bool) -> str | None:
+    def _portfast(self, on: bool, trunk: bool = False) -> str | None:
         for port in self._switch_ports():
-            self.device.portfast(port.name, on)
+            self.device.portfast(port.name, on, trunk=trunk)
         return ("%Warning: portfast should only be enabled on ports connected to a single\n"
                 " host. Connecting hubs, concentrators, switches, bridges, etc... to this\n"
                 " interface  when portfast is enabled, can cause temporary bridging loops.\n"

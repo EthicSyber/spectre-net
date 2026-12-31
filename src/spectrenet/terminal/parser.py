@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
 from typing import Any, Callable
 
 from ..addresses import Mac, is_ip, to_ip
@@ -16,6 +16,7 @@ from ..errors import (InvalidMacError, AmbiguousCommandError, IncompleteCommandE
                       TerminalError)
 from ..interfaces import KINDS, full_name
 
+_VENDOR = re.compile(r"(ge|xe|et|fe|mge)-\d+/\d+/\d+(\.\d+)?|(q?sfp[a-z-]*|combo)\d+(\.\d+)?")  # see styles.py
 _KIND_WORDS = [k.lower() for k in KINDS]
 
 
@@ -34,7 +35,10 @@ def _percent(text: str) -> float:
 
 
 def _interface(text: str) -> str:
-    name = full_name(text)
+    if _VENDOR.fullmatch(text):
+        return text
+    short = re.fullmatch(r"(lo|eth)(\d+)", text.lower())  # names that full_name leaves to computers
+    name = {"lo": "Loopback", "eth": "Ethernet"}[short.group(1)] + short.group(2) if short else full_name(text)
     if not re.match(rf"({'|'.join(KINDS)})\d", name):
         raise ValueError
     return name
@@ -91,6 +95,12 @@ def _cidr(text: str) -> IPv4Network:
     return IPv4Network(text)
 
 
+def _host_cidr(text: str) -> IPv4Interface:
+    if not re.fullmatch(r"[\d.]+/\d+", text):
+        raise ValueError
+    return IPv4Interface(text)
+
+
 def _slash6(kind: Callable[..., Any], **options: Any) -> Callable[[str], Any]:
     def parse(text: str) -> Any:
         if "/" not in text or ":" not in text or "%" in text:
@@ -137,7 +147,7 @@ PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "size": (_number(36, 18024), "<36-18024>"),
     "ip6": (_ip6, "X:X:X:X::X"), "net6": (_slash6(IPv6Interface), "X:X:X:X::X/<0-128>"),
     "net6route": (_slash6(IPv6Network, strict=False), "X:X:X:X::X/<0-128>"),
-    "cidr": (_cidr, "A.B.C.D/nn"), "wildcard": (_wildcard, "A.B.C.D  wildcard bits"),
+    "cidr": (_cidr, "A.B.C.D/nn"), "hostcidr": (_host_cidr, "A.B.C.D/nn"), "wildcard": (_wildcard, "A.B.C.D  wildcard bits"),
     "area": (_area, "<0-4294967295>  area number or A.B.C.D"), "asn": (_number(1, 4294967295), "<1-4294967295>"),
     "process": (_number(1, 65535), "<1-65535>"), "ospfcost": (_number(1, 65535), "<1-65535>  cost"),
     "byte": (_number(0, 255), "<0-255>"), "vrid": (_number(1, 255), "<1-255>"), "rank": (_number(1, 254), "<1-254>"),

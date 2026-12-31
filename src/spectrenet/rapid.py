@@ -12,6 +12,8 @@ from dataclasses import replace
 from .packets.stp import Bpdu
 from .spanning_tree import FORWARD_DELAY, HELLO, MAX_AGE, Instance, StpPort
 
+MIGRATE = 3.0  # how long a port listens before it takes the other end for a computer
+
 
 class RapidPort(StpPort):
     def __init__(self, port) -> None:  # noqa: ANN001 - Port
@@ -21,6 +23,7 @@ class RapidPort(StpPort):
         self.legacy = False  # an 802.1D switch is attached
         self.was_root_until = -1.0
         self.tc_until = -1.0
+        self.since = port.device.clock.now  # when it came up, or last heard another switch
 
 
 class RapidInstance(Instance):
@@ -98,6 +101,10 @@ class RapidInstance(Instance):
         self.timer = self.device.clock.after(HELLO, self._tick, background=True)
         now = self.device.clock.now
         for entry in list(self.ports.values()):
+            if self.device.style.rapid and entry.role == "designated" and entry.state == "blocking" \
+                    and not (entry.edge or entry.port.half_duplex) and now - entry.since >= MIGRATE:
+                entry.edge = True  # nobody there speaks spanning tree, so it must be a computer
+                self._apply(entry)
             if entry.role == "designated" or entry.role == "root" and entry.tc_until > now:
                 self._announce(entry)
 
@@ -125,7 +132,7 @@ class RapidInstance(Instance):
         self._send(entry, bpdu)
 
     def receive(self, entry: StpPort, bpdu: Bpdu) -> None:
-        entry.edge = False
+        entry.edge, entry.since = False, self.device.clock.now
         entry.legacy = not bpdu.rapid
         if bpdu.tcn:
             if entry.role == "designated":

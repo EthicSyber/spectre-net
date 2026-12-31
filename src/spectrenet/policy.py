@@ -74,6 +74,7 @@ class Step:
     med: int | None = None
     weight: int | None = None
     prepend: tuple[int, ...] = ()
+    source: str = ""  # "match source-protocol": only routes that came from "connected", "static", "ospf" or "bgp"
 
 
 class Policy:
@@ -87,13 +88,23 @@ class Policy:
         """A list that does not exist allows everything."""
         return name not in self.prefix_lists or self.prefix_lists[name].permits(network)
 
+    def allows(self, name: str, network: IPv4Network, source: str) -> bool:
+        """Whether a route map would let a route through, for protocols that cannot carry the changes."""
+        for _, step in sorted(self.route_maps.get(name, {}).items()):
+            if step.source in ("", source) and (
+                    not step.prefix_lists or any(self.listed(p, network) for p in step.prefix_lists)):
+                return step.permit
+        return False
+
     def apply(self, name: str, network: IPv4Network, attributes: "Attributes",
-              weight: int = 0) -> "tuple[Attributes, int] | None":
+              weight: int = 0, source: str = "bgp") -> "tuple[Attributes, int] | None":
         """Run a route map. None means the route is refused; so is every route when the map does not exist."""
         steps: Mapping[int, Step] = self.route_maps.get(name, {})
         for seq in sorted(steps):
             step = steps[seq]
             if step.prefix_lists and not any(self.listed(p, network) for p in step.prefix_lists):
+                continue
+            if step.source and step.source != source:
                 continue
             if not step.permit:
                 return None

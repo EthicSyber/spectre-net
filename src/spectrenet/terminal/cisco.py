@@ -301,9 +301,7 @@ class CiscoTerminal(Terminal):
                 for command in (
                     Command(f"{name.lower()} run", lambda name=name: d.discovery.set_running(name, True)),
                     Command(f"no {name.lower()} run", lambda name=name: d.discovery.set_running(name, False)),
-                    Command(
-                        f"{name.lower()} timer <seconds>", lambda n, name=name: d.discovery.every.__setitem__(name, n)
-                    ),
+                    Command(f"{name.lower()} timer <seconds>", lambda n, name=name: d.discovery.set_timer(name, n)),
                     Command(
                         f"{name.lower()} holdtime <holdtime>",
                         lambda n, name=name: d.discovery.hold.__setitem__(name, n),

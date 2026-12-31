@@ -72,6 +72,29 @@ def test_cdp_counts_an_odd_last_byte_its_own_way(version, total):
         decode_cdp(data[:-1] + b"y", len(data))
 
 
+@pytest.mark.parametrize("protocol", ["CDP", "LLDP"])
+def test_a_changed_timer_counts_at_once(protocol):
+    net = Network()
+    r1, r2 = (net.add(Router(name, {"g0/0": f"10.0.0.{n}/24"})) for n, name in enumerate(("r1", "r2"), 1))
+    for r in (r1, r2):
+        r.configure("lldp run")
+    net.connect(r1, r2)
+    net.run(1)
+    word = protocol.lower()
+    r1.configure(f"{word} timer 5")
+    r2.discovery.clear()
+    net.run(4)
+    assert not r2.discovery.neighbors(protocol)
+    net.run(2)
+    assert [n.info.device for n in r2.discovery.neighbors(protocol)] == ["r1"]
+    r1.configure(f"{word} timer 20")  # the old timer must not go off as well
+    r2.discovery.clear()
+    net.run(19)
+    assert not r2.discovery.neighbors(protocol)
+    net.run(2)
+    assert r2.discovery.neighbors(protocol)
+
+
 def test_a_frame_tagged_with_vlan_0_is_untagged():
     raw = bytes(12) + b"\x81\0" + b"\xa0\0" + b"\x08\0" + bytes(50)
     frame = Ethernet.decode(raw + zlib.crc32(raw).to_bytes(4, "little"))

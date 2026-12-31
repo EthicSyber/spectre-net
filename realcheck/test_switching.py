@@ -140,7 +140,7 @@ def test_neighbours_find_each_other_with_lldpd(live, protocol, options, name):
     sw = live.add(Switch("sw1", 4))
     sw.configure("lldp run\nlldp timer 5\ncdp timer 5")
     r = live.add(Router("r1", {"g0/0": "10.0.0.1/24"}))
-    r.configure("lldp run")
+    r.configure("lldp run\nlldp timer 5\ncdp timer 5")
     host = live.host("lldpd")
     live.wire("sw1:g0/1", host, "eth1", "10.0.0.9/24")
     live.wire("r1:g0/0", host, "eth2")
@@ -157,8 +157,9 @@ def test_neighbours_find_each_other_with_lldpd(live, protocol, options, name):
         heard = json.loads(host.run(f"{ctl} show neighbors")).get("lldp", {}).get("interface", [])
         heard = {(card, about["via"], *about["chassis"]) for one in ([heard] if isinstance(heard, dict) else heard)
                  for card, about in one.items()}
-        return heard == {("eth1", protocol, "sw1"), ("eth2", protocol, "r1")} and re.search(rf"^{name}\b", cli(sw, show), re.M) is not None
-    assert live.until(met, 90), (host.run(f"{ctl} show neighbors"), cli(sw, show), host.log[-1500:])
+        return heard == {("eth1", protocol, "sw1"), ("eth2", protocol, "r1")} \
+            and re.search(rf"^{name}\b", cli(sw, show), re.M) is not None
+    assert live.until(met, 40), (host.run(f"{ctl} show neighbors"), cli(sw, show), host.log[-1500:])
     detail = cli(sw, show + " detail")
     card = json.loads(host.run("ip -j link show eth1"))[0]["address"].replace(":", "")
     port = f"{card[:4]}.{card[4:8]}.{card[8:]}" if protocol == "LLDP" else "eth1"

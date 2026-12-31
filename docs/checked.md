@@ -48,6 +48,7 @@ These differences were found this way and are fixed. A test keeps each of them f
 * A DNS question for a type we do not know stopped our server's answer. Long answers did not fit, and there was no DNS
   over TCP.
 * CDP messages with an odd number of bytes were thrown away, because CDP has its own way of counting the last byte.
+* A changed `cdp timer` or `lldp timer` only counted once the old one had run out.
 * SNMP version 1 was not understood.
 * Real clients of shared folders and network disks make calls that we refused.
 * When two IPsec routers called each other at the same moment, the tunnel could take a minute to come up.
@@ -78,7 +79,7 @@ Nobody has compared these with the real thing. They follow standards, public man
 * Radio: ranges, walls, speeds, roaming, WPA2 and WPA3 between a real card and ours, and CAPWAP.
 * PPP, PPPoE, serial lines, GRE, modems, mobile networks, and the times and distances on the simulated internet.
 * RAID rebuild times, printers, phones beyond the calls above, and the monitoring pages.
-* Two checks for IPv6 are written, but the computer used for the comparison had no IPv6. They run on GitHub.
+* Two checks for IPv6 need a computer that has IPv6. They pass on GitHub.
 * There is no simulated Mac, so there is nothing to compare with macOS.
 
 ## Run it yourself

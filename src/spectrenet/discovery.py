@@ -10,6 +10,7 @@ from .packets import Ethernet
 from .packets.discovery import CDP_MAC, ETH_LLDP, LLDP_MAC, Introduction, decode_cdp, decode_lldp
 
 if TYPE_CHECKING:
+    from .clock import Timer
     from .devices import Device
 
 
@@ -29,11 +30,18 @@ class Discovery:
         self.every = {"CDP": 60, "LLDP": 30}
         self.hold = {"CDP": 180, "LLDP": 120}
         self._table: dict[tuple, Neighbor] = {}
+        self._timers: dict[str, Timer] = {}
 
     # --- settings ----------------------------------------------------------
     def start(self) -> None:
         for protocol in self.running:
-            self.device.clock.after(self.every[protocol], self._tick, protocol, background=True)
+            self._wait(protocol)
+
+    def set_timer(self, protocol: str, seconds: int) -> None:
+        """Say hello every so many seconds, counted from now."""
+        self.every[protocol] = seconds
+        if self.device.network:
+            self._wait(protocol)
 
     def set_running(self, protocol: str, on: bool) -> None:
         if on == self.running[protocol]:
@@ -51,9 +59,14 @@ class Discovery:
         self._table = {k: n for k, n in self._table.items() if protocol not in (None, n.info.protocol)}
 
     # --- sending -----------------------------------------------------------
+    def _wait(self, protocol: str) -> None:
+        if protocol in self._timers:
+            self._timers[protocol].cancel()
+        self._timers[protocol] = self.device.clock.after(self.every[protocol], self._tick, protocol, background=True)
+
     def _tick(self, protocol: str) -> None:
         if self.device.network:
-            self.device.clock.after(self.every[protocol], self._tick, protocol, background=True)
+            self._wait(protocol)
             self.announce(protocol)
 
     def announce(self, protocol: str) -> None:

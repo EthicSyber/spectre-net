@@ -19,6 +19,13 @@ def cli(device, *lines):
     return "\n".join(t.execute(line) for line in lines)
 
 
+def said(live, session, line, answer):
+    """Type a line, if there is one, and give a real server the time it needs to answer."""
+    out = session.execute(line) if line else ""
+    live.until(lambda: session.closed or answer in out + session._text + session._line)
+    return out + session._text + session._line
+
+
 @pytest.fixture
 def desk(live):
     """A simulated router and PC, next to a real computer."""
@@ -42,7 +49,7 @@ def ada():
     name = f"rc{os.getpid() % 100000}"
     sh(f"useradd -m -s /bin/bash {name}; printf '{name}:engine' | chpasswd")
     yield name
-    sh(f"userdel -r {name}", check=False)
+    sh(f"pkill -9 -u {name}; userdel -f -r {name}", check=False)  # it may still be signed in
 
 
 # --- real clients, our devices ------------------------------------------------------------------------
@@ -104,14 +111,13 @@ def test_our_pc_and_router_sign_in_to_openssh(desk, ada):
         UsePAM yes
         PidFile none
         """)
-    real.start(f"/usr/sbin/sshd -D -e -f {real.dir}/sshd.conf")
-    live.run(1)
+    real.serve(f"/usr/sbin/sshd -D -e -f {real.dir}/sshd.conf", 22)
     out = screen.run(f"ssh {ada}@10.0.0.2 'echo we are in; whoami'\nyes")
     assert "we are in" in out and f"\n{ada}" in out, out + real.log
     real_print = real.run("ssh-keygen -lf host.pub").split()[1]
     assert real_print in out, out
     session = r.ssh("10.0.0.2", ada, "engine")
-    assert "42" in session.execute("echo $((6*7))"), real.log
+    assert "42" in said(live, session, "echo $((6*7))", "42"), real.log
     session.close()
     with pytest.raises(SignInError):
         r.ssh("10.0.0.2", ada, "wrong")
@@ -121,13 +127,13 @@ def test_our_pc_and_router_sign_in_to_openssh(desk, ada):
 def test_our_pc_uses_a_real_telnet_server(desk, ada):
     live, _, pc, real = desk
     real.file("inetd.conf", "2323 stream tcp nowait root /usr/sbin/telnetd telnetd\n")
-    real.start(f"/usr/sbin/inetutils-inetd -d {real.dir}/inetd.conf")
-    live.run(1)
+    real.serve(f"/usr/sbin/inetutils-inetd -d {real.dir}/inetd.conf", 2323)
     t = pc.terminal()
     out = t.run("telnet 10.0.0.2 2323")
-    live.run(3)
-    out += t.run(f"{ada}\nengine\necho $((6*7))\nexit")
-    assert "Connected to 10.0.0.2" in out and "\n42" in out.replace("\r", ""), out + real.log
+    assert "Connected to 10.0.0.2" in out, out + real.log
+    for line, answer in (("", "login:"), (ada, "assword:"), ("engine", "$ "), ("echo $((6*7))", "42")):
+        out = said(live, t.away, line, answer)
+        assert answer in out, out + real.log
 
 
 # --- company logins --------------------------------------------------------------------------------------------
@@ -169,8 +175,7 @@ def test_our_router_asks_freeradius(desk):
     real.file("raddb/mods-config/files/authorize", 'grace Cleartext-Password := "a long password of 33 characters!"\n'
               '      Service-Type = NAS-Prompt-User,\n      Cisco-AVPair = "shell:priv-lvl=15"\n')
     real.run("sed -i -E \"s/^\\s*(user|group) = freerad/#/\" raddb/radiusd.conf", check=False)
-    real.start(f"freeradius -X -d {d}/raddb")
-    live.run(3)
+    real.serve(f"freeradius -X -d {d}/raddb", 1812, "udp")
     r.configure("aaa new-model\naaa authentication login default group radius local\naaa authorization exec default group radius local\n"
                 "radius server main\n address ipv4 10.0.0.2 auth-port 1812 acct-port 1813\n key between-us")
     session = pc.ssh("10.0.0.1", "grace", "a long password of 33 characters!")
@@ -216,8 +221,7 @@ def test_tftp_client_uses_our_server(desk):
 def test_our_router_saves_to_a_real_tftp_server(desk):
     live, r, _, real = desk
     real.run("mkdir box; chmod 777 box")
-    real.start(f"/usr/sbin/in.tftpd -L -4 -a 10.0.0.2 -c -u root -s {real.dir}/box")
-    live.run(1)
+    real.serve(f"/usr/sbin/in.tftpd -L -4 -a 10.0.0.2 -c -u root -s {real.dir}/box", 69, "udp")
     out = cli(r, "copy running-config tftp://10.0.0.2/r1.cfg", "", "")
     saved = (real.dir / "box" / "r1.cfg").read_text()
     assert "bytes copied" in out and "hostname r1" in saved, out

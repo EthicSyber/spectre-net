@@ -120,6 +120,18 @@ class Host:
         self.programs.append((command, program))
         return program
 
+    def serve(self, command: str, port: int, kind: str = "tcp", limit: float = 30) -> subprocess.Popen:
+        """Start a server, and let the simulator run until it listens. A busy computer can take seconds for that."""
+        program = self.start(command)
+
+        def listening() -> bool:
+            if program.poll() is not None:
+                raise RuntimeError(f"{command} stopped with {program.returncode}\n{self.log}")
+            return bool(self.run(f"ss -Hln --{kind} sport = :{port}").strip())
+        if not self.live.until(listening, limit):
+            raise RuntimeError(f"{command} does not listen on port {port}\n{self.log}")
+        return program
+
     def talk(self, command: str, timeout: float = 40) -> str:
         """Run a command that talks to the simulator, while the simulator runs. Returns what it printed."""
         with tempfile.TemporaryFile("w+") as out:

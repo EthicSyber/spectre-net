@@ -5,7 +5,7 @@ import re
 import pytest
 from live import sh
 
-from spectrenet import PC, Router, Switch
+from spectrenet import PC, Router, Switch, remote
 from spectrenet.errors import SignInError
 from spectrenet.keys import fingerprint
 
@@ -44,10 +44,11 @@ def desk(live):
 
 
 @pytest.fixture
-def ada():
+def ada(tmp_path):
     """An account on this computer, for as long as the check takes."""
     name = f"rc{os.getpid() % 100000}"
-    sh(f"useradd -m -s /bin/bash {name}; printf '{name}:engine' | chpasswd")
+    # its home starts empty: GitHub's computers keep whole toolchains in /etc/skel, which is a lot to copy
+    sh(f"useradd -m -k {tmp_path} -s /bin/bash {name}; printf '{name}:engine' | chpasswd")
     yield name
     sh(f"pkill -9 -u {name}; userdel -f -r {name}", check=False)  # it may still be signed in
 
@@ -96,8 +97,9 @@ def test_telnet_signs_in_to_our_router(desk):
 
 # --- our clients, real servers ---------------------------------------------------------------------------
 @pytest.mark.needs("/usr/sbin/sshd", "ssh-keygen")
-def test_our_pc_and_router_sign_in_to_openssh(desk, ada):
+def test_our_pc_and_router_sign_in_to_openssh(desk, ada, monkeypatch):
     live, r, pc, real = desk
+    monkeypatch.setattr(remote, "QUIET", 5.0)  # a busy computer can think for seconds before it answers
     real.run("ssh-keygen -q -t ed25519 -N \"\" -f host; ssh-keygen -q -t rsa -b 2048 -N \"\" -f host2")
     screen = pc.terminal()
     screen.run("ssh-keygen\n\n\n")

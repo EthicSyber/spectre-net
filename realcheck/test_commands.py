@@ -157,9 +157,10 @@ def linux():
     time.sleep(1.5)
 
     def run(command: str) -> str:
-        # resolv.conf belongs to this program alone, not to the whole computer
+        # resolv.conf belongs to this program alone, not to the whole computer, nor to checks that run at the same time
+        settings = f"/run/sn-resolv-{os.getpid()}"
         done = subprocess.run([*inside["me"], "unshare", "-m", "sh", "-c",
-                               "echo nameserver 10.0.2.10 > /run/sn-resolv; mount --bind /run/sn-resolv "
+                               f"echo nameserver 10.0.2.10 > {settings}; mount --bind {settings} "
                                f"$(readlink -f /etc/resolv.conf); exec stdbuf -oL {command}"],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
                               env={**CLEAN, "LC_ALL": "C"})

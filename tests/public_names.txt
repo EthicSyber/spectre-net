@@ -3,7 +3,7 @@ AccessPoint.radio: radio(band: float) -> RadioPort
 AccessPoint.remove_ssid: remove_ssid(name: str)
 AccessPoint.ssid: ssid( name: str, password: str = '', *, security: str | None = None, vlan: int | None = None, bands: Iterable[float] = (2.4, 5), hidden: bool = False, limit: int = 255, )
 AccessPoint: AccessPoint( name: str, ports: list[str] | None = None, *, managed: bool = False, controller: str | None = None, adapter: bool = True, ip: str | None = 'dhcp', )
-Camera: Camera( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, bitrate: int = 500000, adapter: bool = True, )
+Camera: Camera( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, bitrate: int = 500000, adapter: bool = True, ip6: str | None = None, gateway6: str | None = None, )
 Capture.save: save(path: str | Path) -> Path
 Capture.stop: stop() -> Capture
 Capture.to_pcap: to_pcap() -> bytes
@@ -19,6 +19,7 @@ CiscoDevice.shown_name: shown_name(name: str, unit: bool = True) -> str
 Device.add_ip6: add_ip6(interface: str, address: str = 'auto')
 Device.add_route: add_route(network: str, via: str, distance: int = 1)
 Device.add_user: add_user(name: str, password: str, privilege: int = 15)
+Device.ask_dhcp6: ask_dhcp6( interface: str, address: bool = True, prefix: str = '', rapid: bool = False, ) -> Dhcp6Client
 Device.attach_disk: attach_disk(server: str | IP, target: str, *, later: bool = False) -> str
 Device.enable_snmp: enable_snmp(community: str = 'public', rights: str = 'ro') -> Agent
 Device.engine_name: engine_name(name: str) -> str
@@ -49,6 +50,7 @@ Device.remove_route: remove_route(network: str, via: str | None = None)
 Device.resolve: resolve(name: str | IP, version: int | None = None) -> IP
 Device.resolve_all: resolve_all(name: str, version: int | None = None) -> list[IP]
 Device.reverse: reverse(ip: str | IP) -> str
+Device.serve_dhcp6: serve_dhcp6( network: str | None = None, dns: str | list[str] | None = None, *, name: str = 'LAN', domain: str = '', lease: int = 2592000, prefixes: str | None = None, size: int = 56, tftp: str | list[str] | None = None, ) -> Dhcp6Server
 Device.serve_dhcp: serve_dhcp( network: str | None = None, router: str | None = None, dns: str | list[str] | None = None, *, name: str = 'LAN', domain: str = '', lease: int = 86400, exclude: Iterable[tuple[str, str]] = (), tftp: str | list[str] | None = None, ) -> DhcpServer
 Device.serve_dns: serve_dns( records: dict[str, str] | None = None, forwarder: str | None = None, ) -> DnsServer
 Device.serve_http: serve_http( pages: dict[str, Any] | None = None, port: int = 80, **options: Any, ) -> HttpServer
@@ -63,6 +65,7 @@ Device.set_dns: set_dns(*servers: str)
 Device.set_gateway: set_gateway(gateway: str | None)
 Device.set_ip: set_ip(interface: str, address: str | None)
 Device.set_proxy: set_proxy(server: str | None, skip: list[str] | tuple[str, ...] = ())
+Device.sftp: sftp(target: str | IP, user: str, password: str = '', *, port: int = 22) -> FileSession
 Device.snmp_get: snmp_get(target: str | IP, *names: str, community: str = 'public') -> list[Any]
 Device.snmp_set: snmp_set(target: str | IP, name: str, value: int | str, community: str = 'private')
 Device.snmp_walk: snmp_walk(target: str | IP, *names: str, community: str = 'public') -> dict[str, str]
@@ -90,6 +93,16 @@ Faults.plug: plug(a: str, b: str) -> Link
 Faults.power_off: power_off(device: str) -> Device
 Faults.power_on: power_on(device: str) -> Device
 Faults.unplug: unplug(a: str, b: str) -> Link
+FileSession.close: close()
+FileSession.go: go(path: str)
+FileSession.list: list(path: str = '.') -> list[Entry]
+FileSession.look: look(path: str) -> Entry
+FileSession.make_folder: make_folder(path: str)
+FileSession.path: path(name: str) -> str
+FileSession.read: read(path: str) -> bytes
+FileSession.remove: remove(path: str)
+FileSession.rename: rename(path: str, new: str)
+FileSession.write: write(path: str, data: bytes | str)
 Firewall.access_list: access_list(name: str) -> AccessList
 Firewall.running_config: running_config: str
 Firewall.zone: zone(interface: str, name: str, address: str | None = None, level: int | None = None)
@@ -98,13 +111,15 @@ Firewall: Firewall(name: str, ports: int | list[str] | dict[str, str | None] = 4
 HeadEnd.plan: plan(line: str, down: float, up: float, metres: float | None = None)
 HeadEnd.rates: rates(port: Port) -> tuple[float, float]
 HeadEnd: HeadEnd( name: str, kind: str = 'cable', lines: int | list[str] = 4, plans: dict[str, list[float]] | None = None, )
+HomeRouter.close_port: close_port(port: int, to: str, protocol: str = 'tcp')
 HomeRouter.expose: expose(address: str | None)
 HomeRouter.forward: forward(port: int, to: str, to_port: int | None = None, protocol: str = 'tcp')
 HomeRouter.login: login(user: str | None, password: str = '')
+HomeRouter.open_port: open_port(port: int, to: str, protocol: str = 'tcp')
 HomeRouter.remove_forward: remove_forward(port: int, protocol: str = 'tcp')
 HomeRouter.set_lan: set_lan(address: str)
 HomeRouter.set_wifi: set_wifi(name: str | None, password: str = '', security: str | None = None)
-HomeRouter: HomeRouter( name: str, lan: str = '192.168.1.1/24', wan: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, ports: int | list[str] = 4, answer_ping: bool = False, dmz_host: str | None = None, forwards: Iterable[tuple[str, int, str, int]] = (), wifi: str | None = None, password: str = '', security: str | None = None, user: str | None = None, line_password: str = '', )
+HomeRouter: HomeRouter( name: str, lan: str = '192.168.1.1/24', wan: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, ports: int | list[str] = 4, answer_ping: bool = False, dmz_host: str | None = None, forwards: Iterable[tuple[str, int, str, int]] = (), wifi: str | None = None, password: str = '', security: str | None = None, user: str | None = None, line_password: str = '', ipv6: bool = True, openings: Iterable[tuple[str, int, str]] = (), )
 Hub: Hub(name: str, ports: int | list[str] = 8, *, speed: int = 10)
 Internet.address_of: address_of(where: str, version: int = 4) -> IP
 Internet.away: away(ip: IP, iface: Interface) -> float
@@ -189,7 +204,7 @@ Phone.dial: dial(number: str | Phone)
 Phone.hang_up: hang_up()
 Phone.state: state: str
 Phone.voice_vlan: voice_vlan: int | None
-Phone: Phone( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, number: str = '', server: str | None = None, adapter: bool = False, answer_after: float | None = 2.0, )
+Phone: Phone( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, number: str = '', server: str | None = None, adapter: bool = False, answer_after: float | None = 2.0, ip6: str | None = None, gateway6: str | None = None, )
 PingReply.ok: ok: bool
 PingResult.loss: loss: float
 PingResult.received: received: int
@@ -198,7 +213,7 @@ PingResult.sent: sent: int
 PowerInjector: PowerInjector(name: str, ports: list[str] | None = None)
 Printer.jobs: jobs: list
 Printer.refill: refill(paper: int = 100, toner: int = 1000)
-Printer: Printer( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, paper: int = 100, toner: int = 1000, )
+Printer: Printer( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, paper: int = 100, toner: int = 1000, ip6: str | None = None, gateway6: str | None = None, )
 ProxyServer.block: block(*domains: str)
 ProxyServer: ProxyServer( name: str, ip: str | None = None, gateway: str | None = None, dns: str | list[str] | None = None, *, allow: str | Iterable[str] = (), **options: Any, )
 RemoteTerminal.close: close()
@@ -332,6 +347,8 @@ event channel.suspended: channel interface reason
 event config.changed: by where
 event connection.closed: bytes client client_out in_interface number out_interface proto reason seconds server server_out
 event connection.opened: client client_out in_interface number out_interface proto server server_out
+event copy.read: bytes client file user
+event copy.stored: bytes client file user
 event device.power: on
 event dhcp.bound: interface ip server
 event dhcp.exhausted: mac pool
@@ -342,6 +359,14 @@ event dhcp.refused: interface
 event dhcp.relayed: dst interface kind mac
 event dhcp.released: ip mac
 event dhcp.untrusted_relay: kind mac
+event dhcp6.bound: interface what
+event dhcp6.exhausted: client pool
+event dhcp6.expired: interface
+event dhcp6.failed: interface
+event dhcp6.leased: client pool what
+event dhcp6.refused: interface
+event dhcp6.relayed: dst interface kind
+event dhcp6.released: client what
 event dns.failed: client reason
 event dns.query: answers client query type
 event fault.changed: link

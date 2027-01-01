@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import zlib
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Interface, IPv6Network, ip_network
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..access_lists import port_text
@@ -12,8 +12,9 @@ from ..errors import SpectreError, TerminalError
 from ..firewall import TIMEOUTS, NetworkObject, Translate, connection_flags, duration
 from ..flows import PROTOCOLS, SYN
 from ..interfaces import Interface, Port, SubInterface
-from ..packets import ICMP, TCP, UDP, Icmp, IPv4, TcpSegment, UdpDatagram
-from . import access, monitoring, show, show_routing
+from ..packets import ICMP, ICMP6, TCP, UDP, Icmp, Icmp6, IPv4, IPv6, TcpSegment, UdpDatagram
+from ..services.dhcp6 import Dhcp6Pool, Dhcp6Server
+from . import access, dhcp6, ipv6, monitoring, show, show_routing
 from .base import table
 from .cisco import CiscoTerminal, error_text
 from .parser import Command
@@ -44,7 +45,7 @@ class FirewallTerminal(CiscoTerminal):
     @property
     def _usual_prompt(self) -> str:
         suffix = {"user": ">", "exec": "#", "config": "(config)#", "if": "(config-if)#", "subif": "(config-subif)#",
-                  "object": "(config-network-object)#", "policy": "(config-pmap)#",
+                  "object": "(config-network-object)#", "policy": "(config-pmap)#", "dhcp6": "(config-dhcpv6)#",
                   "class": "(config-pmap-c)#"}[self.mode]
         return f"{self.device.hostname}{suffix} "
 
@@ -56,8 +57,8 @@ class FirewallTerminal(CiscoTerminal):
     def _access(self) -> "tuple[list[Command], list[Command]]":
         d, logins = self.device, self.device.logins
 
-        def may(how: str, on: bool, network: IPv4Address, prefix: int, zone: str) -> None:
-            entry = (how, IPv4Network((network, prefix), strict=False), zone)
+        def may(how: str, on: bool, network: Any, prefix: int, zone: str) -> None:
+            entry = (how, ip_network((network, prefix), strict=False), zone)
             self._zone(zone)
             if entry in d.managers:
                 d.managers.remove(entry)
@@ -98,11 +99,13 @@ class FirewallTerminal(CiscoTerminal):
               for way in ("ssh", "telnet", "serial", "enable") for no in ("", "no ")),
             *(Command(f"{no}{way} <netip> <netmask> <word>", lambda ip, mask, zone, way=way, on=not no: may(way, on, ip, mask, zone))
               for way in ("ssh", "telnet") for no in ("", "no ")),
+            *(Command(f"{no}{way} <net6route> <word>", lambda net, zone, way=way, on=not no: may(way, on, net[0], net.prefixlen, zone))
+              for way in ("ssh", "telnet") for no in ("", "no ")),
             Command("telnet timeout <minutes>", lambda n: None), Command("ssh timeout <minutes>", lambda n: None),
             Command("ssh version <sshversion>", lambda n: None),
             Command("banner motd <line>", self._banner), Command("no banner motd", lambda: logins.banners.pop("motd", None) and None),
         ]
-        return config, [Command("show ssh", lambda: "\n".join(f"{n.network_address} {n.netmask} {zone}" for how, n, zone in
+        return config, [Command("show ssh", lambda: "\n".join(f"{_written(n)} {zone}" for how, n, zone in
                                                               d.managers if how == "ssh")),
                         Command("show ssh sessions", lambda: access.ssh_sessions(d)),
                         Command("show curpriv", lambda: f"Username : {self.user or 'enable_15'}\n"
@@ -173,6 +176,11 @@ class FirewallTerminal(CiscoTerminal):
             Command("show interface", shown(interface)), Command("show interface <iface>", shown(interface)),
             Command("show interface ip brief", shown(show.ip_interface_brief)),
             Command("show route", shown(show_routing.ip_route)),
+            Command("show ipv6 interface", shown(interface6)), Command("show ipv6 interface <word>", shown(interface6)),
+            Command("show ipv6 interface brief", lambda: ipv6.show_brief(d)),
+            Command("show ipv6 neighbor", shown(neighbours6)), Command("show ipv6 route", lambda: ipv6.show_routes(d)),
+            Command("show ipv6 dhcp pool", lambda: dhcp6.show_pools(d)),
+            Command("clear ipv6 neighbors", d.stack.v6.clear_neighbours),
             Command("show conn", shown(conn)), Command("show conn count", shown(conn_count)),
             Command("show xlate", shown(xlate)), Command("show nat", shown(nat)),
             Command("show access-list", shown(access_list)), Command("show access-list <word>", shown(access_list)),
@@ -182,11 +190,11 @@ class FirewallTerminal(CiscoTerminal):
             Command("clear xlate", lambda: self._clear(True)),
             Command("clear arp", lambda: d.stack.arp_table.clear()),
             Command("clear access-list <word> counters", self._clear_hits),
-            Command("packet-tracer input <word> tcp <ip> <port> <ip> <port>",
+            Command("packet-tracer input <word> tcp <peer> <port> <peer> <port>",
                     lambda zone, *ends: self._trace(zone, TCP, *ends)),
-            Command("packet-tracer input <word> udp <ip> <port> <ip> <port>",
+            Command("packet-tracer input <word> udp <peer> <port> <peer> <port>",
                     lambda zone, *ends: self._trace(zone, UDP, *ends)),
-            Command("packet-tracer input <word> icmp <ip> <icmpnumber> <icmpnumber> <ip>", self._trace_icmp),
+            Command("packet-tracer input <word> icmp <peer> <icmpnumber> <icmpnumber> <peer>", self._trace_icmp),
         ]
 
         def rule_help(text: str) -> list[str]:
@@ -215,6 +223,12 @@ class FirewallTerminal(CiscoTerminal):
             Command("route <word> <netip> <netmask> <ip> <distance>", self._zone_route),
             Command("no route <word> <netip> <netmask>", self._no_zone_route),
             Command("no route <word> <netip> <netmask> <ip>", self._no_zone_route),
+            Command("ipv6 dhcp pool <word>", self._open_pool6),
+            Command("no ipv6 dhcp pool <word>", lambda name: d.dhcp6_server and d.dhcp6_server.pools.pop(name, None) and None),
+            Command("ipv6 route <word> <net6route> <ip6>", self._zone_route6),
+            Command("ipv6 route <word> <net6route> <ip6> <distance>", self._zone_route6),
+            Command("no ipv6 route <word> <net6route>", lambda _, net: d.stack.v6.remove_route(net)),
+            Command("no ipv6 route <word> <net6route> <ip6>", lambda _, net, via: d.stack.v6.remove_route(net, via)),
             *(Command(f"{no}same-security-traffic permit {way}-interface",
                       lambda on=not no, way=way: setattr(d, f"same_security_{way}", on))
               for way in ("inter", "intra") for no in ("", "no ")),
@@ -245,6 +259,7 @@ class FirewallTerminal(CiscoTerminal):
             Command("ip address dhcp", lambda: self._by_dhcp(False)),
             Command("ip address dhcp setroute", lambda: self._by_dhcp(True)),
             Command("no ip address", lambda: d.set_ip(self.targets[0].name, None)),
+            *self._six(),
         ]
         translations = []
         for start, static in (("static", True), ("dynamic", False)):
@@ -266,16 +281,81 @@ class FirewallTerminal(CiscoTerminal):
             "object": [
                 *ends, *translations,
                 Command("host <ip>", lambda ip: self._object_network(IPv4Network((ip, 32)))),
+                Command("host <ip6>", lambda ip: self._object_network(IPv6Network(ip))),
+                Command("subnet <net6route>", self._object_network),
                 Command("subnet <netip> <netmask>",
                         lambda ip, prefix: self._object_network(self._network(ip, prefix))),
                 Command("description <line>", lambda text: setattr(self.object, "description", text)),
                 Command("no nat", lambda: self._no_nat())],
+            "dhcp6": self._pool6(ends),
             "policy": [*ends, Command("class inspection_default", lambda: self._go("class"))],
             "class": [
                 Command("exit", lambda: self._go("policy")), Command("end", lambda: self._go("exec")),
                 Command("inspect icmp", lambda: setattr(d, "inspect_icmp", True)),
                 Command("no inspect icmp", lambda: setattr(d, "inspect_icmp", False))],
         }
+
+    def _open_pool6(self, name: str) -> None:
+        d = self.device
+        d.dhcp6_server = d.dhcp6_server or Dhcp6Server(d)
+        self.pool = d.dhcp6_server.pools.setdefault(name, Dhcp6Pool(name))
+        self.mode = "dhcp6"
+
+    def _pool6(self, ends: list[Command]) -> list[Command]:
+        """What computers that made their own address ask for: name servers, and the domain."""
+        def dns(ip: Any, on: bool = True) -> None:
+            self.pool.dns = tuple(x for x in self.pool.dns if x != ip) + (ip,) * on
+        return [*ends, Command("dns-server <ip6>", dns), Command("no dns-server <ip6>", lambda ip: dns(ip, False)),
+                Command("domain-name <word>", lambda name: setattr(self.pool, "domain", name)),
+                Command("no domain-name", lambda: setattr(self.pool, "domain", ""))]
+
+    def _serve6(self, name: str = "") -> None:
+        d = self.device
+        d.dhcp6_server = d.dhcp6_server or Dhcp6Server(d)
+        d.dhcp6_server.interfaces.pop(self.targets[0].name, None)
+        if name:
+            d.dhcp6_server.interfaces[self.targets[0].name] = name
+
+    def _six(self) -> list[Command]:
+        """What an interface can be told about IPv6."""
+        d, six = self.device, self.device.stack.v6
+
+        def put(name: str, value: bool) -> None:
+            setattr(self.targets[0].v6, name, value)
+            six.advertise_soon()
+
+        def address(value: IPv6Interface, eui64: bool = False) -> None:
+            six.add_address(self.targets[0], value, eui64=eui64)
+
+        def ask(what: str, value: Any) -> None:
+            iface = self.targets[0]
+            old = d.dhcp6_clients.get(iface.name)
+            had = {"address": old.address, "prefix": old.prefix} if old else {"address": False, "prefix": ""}
+            d.ask_dhcp6(iface.name, **{**had, what: value})
+
+        def part(name: str, value: IPv6Interface, on: bool = True) -> None:
+            iface = self.targets[0]
+            iface.v6.from_prefix = [p for p in iface.v6.from_prefix if p != (name, value)] + [(name, value)] * on
+            six.split_prefixes(iface)
+        return [
+            Command("ipv6 enable", lambda: six.set_enabled(self.targets[0], True)),
+            Command("no ipv6 enable", lambda: six.set_enabled(self.targets[0], False)),
+            Command("ipv6 address <net6>", address), Command("ipv6 address <net6> eui-64", lambda a: address(a, True)),
+            Command("ipv6 address <ip6> link-local", lambda a: address(IPv6Interface((a, 64)))),
+            Command("no ipv6 address", lambda: six.remove_address(self.targets[0])),
+            Command("no ipv6 address <net6>", lambda a: six.remove_address(self.targets[0], a)),
+            Command("ipv6 address autoconfig", lambda: six.set_autoconf(self.targets[0], True)),
+            Command("no ipv6 address autoconfig", lambda: six.set_autoconf(self.targets[0], False)),
+            Command("ipv6 address dhcp", lambda: ask("address", True)), Command("no ipv6 address dhcp", lambda: ask("address", False)),
+            Command("ipv6 dhcp client pd <word>", lambda name: ask("prefix", name)),
+            Command("no ipv6 dhcp client pd <word>", lambda _: ask("prefix", "")),
+            Command("ipv6 dhcp server <word>", self._serve6), Command("no ipv6 dhcp server", self._serve6),
+            Command("no ipv6 dhcp server <word>", lambda _: self._serve6()),
+            Command("ipv6 address <word> <net6>", part), Command("no ipv6 address <word> <net6>", lambda n, a: part(n, a, False)),
+            *(Command(f"{no}ipv6 nd {words}", lambda name=name, on=not no: put(name, on)) for words, name in (
+                ("suppress-ra", "suppress"), ("managed-config-flag", "managed"), ("other-config-flag", "other"))
+              for no in ("", "no ")),
+        ]
 
     # --- exec commands -----------------------------------------------------
     def _configure(self) -> None:
@@ -288,14 +368,22 @@ class FirewallTerminal(CiscoTerminal):
             table_.forget(entry, "cleared")
         return "" if translated else f"{len(chosen)} connection(s) deleted."
 
-    def _trace_icmp(self, zone: str, src: IPv4Address, kind: int, code: int, dst: IPv4Address) -> str:
+    def _trace_icmp(self, zone: str, src: Any, kind: int, code: int, dst: Any) -> str:
+        self._same_kind(src, dst)
+        if src.version == 6:
+            return self._explain(zone, IPv6(src, dst, ICMP6, Icmp6(kind, code, 1).encode(src, dst)))
         return self._explain(zone, IPv4(src, dst, ICMP, Icmp(kind, code, 1).encode()))
 
-    def _trace(self, zone: str, proto: int, src: IPv4Address, sport: int, dst: IPv4Address, dport: int) -> str:
-        made = TcpSegment(sport, dport, 0, 0, SYN) if proto == TCP else UdpDatagram(sport, dport, b"")
-        return self._explain(zone, IPv4(src, dst, proto, made.encode(src, dst)))
+    def _same_kind(self, src: Any, dst: Any) -> None:
+        if src.version != dst.version:
+            raise TerminalError("Both addresses must be IPv4, or both IPv6")
 
-    def _explain(self, zone: str, packet: IPv4) -> str:
+    def _trace(self, zone: str, proto: int, src: Any, sport: int, dst: Any, dport: int) -> str:
+        self._same_kind(src, dst)
+        made = TcpSegment(sport, dport, 0, 0, SYN) if proto == TCP else UdpDatagram(sport, dport, b"")
+        return self._explain(zone, (IPv6 if src.version == 6 else IPv4)(src, dst, proto, made.encode(src, dst)))
+
+    def _explain(self, zone: str, packet: Any) -> str:
         """What would happen to a packet, without sending one."""
         iface = self._zone(zone)
         gate = self.device.gate
@@ -386,7 +474,7 @@ class FirewallTerminal(CiscoTerminal):
         del self.device.objects[name]
         self.device.gate.connections.clear()
 
-    def _object_network(self, network: IPv4Network) -> None:
+    def _object_network(self, network: "IPv4Network | IPv6Network") -> None:
         self.object.network = network
         self.device.gate.connections.clear()
 
@@ -400,6 +488,8 @@ class FirewallTerminal(CiscoTerminal):
                 self._zone(zone)
         if self.object.network is None:
             raise TerminalError("The object needs a host or subnet first")
+        if self.object.network.version == 6:
+            raise TerminalError("This firewall does not translate IPv6 addresses")
         if mapped is None and found.group(2) == "any":
             raise TerminalError("\"interface\" needs a named zone to take the address from")
         if static and mapped is None and self.object.network.prefixlen != 32:
@@ -416,6 +506,12 @@ class FirewallTerminal(CiscoTerminal):
         if not iface.address or via not in iface.address.network:
             raise TerminalError(f"Invalid next hop address {via}, it is not on the {zone} network")
         self.device.stack.add_route(self._network(network, prefix), via, iface, distance)
+
+    def _zone_route6(self, zone: str, network: IPv6Network, via: Any, distance: int = 1) -> None:
+        iface = self._zone(zone)
+        if not via.is_link_local and not any(via in a.network for a in iface.v6.addresses):
+            raise TerminalError(f"Invalid next hop address {via}, it is not on the {zone} network")
+        self.device.stack.v6.add_route(network, via, iface, distance)
 
     def _no_zone_route(self, _: str, network: IPv4Address, prefix: int, via: IPv4Address | None = None) -> None:
         self._no_route(network, prefix, via)
@@ -473,6 +569,50 @@ def interface(d: "Firewall", name: str | None = None) -> str:
             out += [f"        {i.counters['rx_packets']} packets input, {i.counters['rx_bytes']} bytes",
                     f"        {i.counters['tx_packets']} packets output, {i.counters['tx_bytes']} bytes"]
     return "\n".join(out)
+
+
+def _written(network: Any) -> str:
+    return str(network) if network.version == 6 else f"{network.network_address} {network.netmask}"
+
+
+def interface6(d: "Firewall", zone: str | None = None) -> str:
+    out = []
+    for i in d.interfaces.values():
+        if not i.v6.active or not i.zone or zone not in (None, i.zone):
+            continue
+        state, protocol = show._status(i)
+        link = d.stack.v6.links.get(i)
+        out += [f"{i.zone} is {state}, line protocol is {protocol}",
+                f"  IPv6 is enabled, link-local address is {link.ip if link else 'unassigned'}"]
+        out.append("  Global unicast address(es):" if i.v6.addresses else "  No global unicast address is configured")
+        marks = {"tentative": " [TENTATIVE]", "duplicate": " [DUPLICATE]"}
+        out += [f"    {a.ip}, subnet is {a.network}{marks.get(a.state, '')}" for a in i.v6.addresses]
+        out.append("  ND router advertisements are suppressed" if i.v6.suppress else
+                   f"  ND router advertisements are sent every {i.v6.interval} seconds")
+    return "\n".join(out)
+
+
+def neighbours6(d: "Firewall") -> str:
+    rows = [("IPv6 Address", "Age", "Link-layer Addr", "State", "Interface")]
+    for (i, ip), n in d.stack.v6.neighbours.items():
+        age = int(d.clock.now - n.confirmed)
+        rows.append((ip, age // 60, n.mac.cisco, "REACH" if age < 30 and not n.probes else "STALE", i.zone or i.name))
+    return table(rows, (40, 4, 16, 6, 12))
+
+
+def _running6(d: "Firewall", i: Interface) -> list[str]:
+    v6, client = i.v6, d.dhcp6_clients.get(i.name)
+    out = [f"ipv6 address {v6.link_local} link-local"] if v6.link_local else []
+    out += [f"ipv6 address {a.network} eui-64" if a.origin == "eui-64" else f"ipv6 address {a}"
+            for a in v6.addresses if a.origin in ("manual", "eui-64")]
+    out += ["ipv6 address autoconfig"] * v6.autoconf + ["ipv6 enable"] * v6.enabled
+    if client:
+        out += ["ipv6 address dhcp"] * client.address + [f"ipv6 dhcp client pd {client.prefix}"] * bool(client.prefix)
+    out += [f"ipv6 address {name} {rest}" for name, rest in v6.from_prefix]
+    server = d.dhcp6_server
+    out += [f"ipv6 dhcp server {server.interfaces[i.name]}"] if server and i.name in server.interfaces else []
+    return out + [f"ipv6 nd {words}" for words, on in (("suppress-ra", v6.suppress), ("managed-config-flag", v6.managed),
+                                                       ("other-config-flag", v6.other)) if on]
 
 
 def arp(d: "Firewall") -> str:
@@ -589,14 +729,15 @@ def running_config(d: "Firewall") -> str:
             out.append(" ip address dhcp" + " setroute" * d.dhcp_clients[i.name].default_route)
         else:
             out.append(f" ip address {i.ip} {i.address.netmask}" if i.address else " no ip address")
+        out += [f" {line}" for line in _running6(d, i)]
         out.append("!")
     out += [f"same-security-traffic permit {way}-interface" for way, on in (("inter", d.same_security_inter),
                                                                            ("intra", d.same_security_intra)) if on]
     for thing in d.objects.values():
         out.append(f"object network {thing.name}")
         if thing.network:
-            out.append(f" host {thing.network.network_address}" if thing.network.prefixlen == 32 else
-                       f" subnet {thing.network.network_address} {thing.network.netmask}")
+            out.append(f" host {thing.network.network_address}" if thing.network.num_addresses == 1 else
+                       f" subnet {_written(thing.network)}")
         if thing.description:
             out.append(f" description {thing.description}")
     for entries in d.access_lists.values():
@@ -613,6 +754,9 @@ def running_config(d: "Firewall") -> str:
                 for name, way in ((i.access_in, "in"), (i.access_out, "out")) if name and i.zone]
     out += [f"route {r.interface.zone} {r.network.network_address} {r.network.netmask} {r.next_hop} {r.distance}"
             for r in d.stack.static_routes if r.source == "S" and r.interface]
+    out += [line for line in dhcp6.running(d) if line != "!"]
+    out += [f"ipv6 route {r.interface.zone} {r.network} {r.next_hop} {r.distance}"
+            for r in d.stack.v6.static_routes if r.interface and r.interface.zone]
     timeouts = d.gate.connections.timeouts
     out += [f"timeout {name} {duration(value)}" for name, value in timeouts.items() if value != TIMEOUTS[name]]
     if d.dhcp_options["dns"]:
@@ -632,7 +776,7 @@ def running_config(d: "Firewall") -> str:
             for name, secret in logins.secrets.items()]
     out += ["aaa authentication serial console LOCAL"] if logins.lines["con0"].login else []
     out += [f"aaa authentication {way} console LOCAL" for way in ("ssh", "telnet", "enable") if way in d.checked]
-    out += [f"{how} {network.network_address} {network.netmask} {zone}" for how, network, zone in d.managers]
+    out += [f"{how} {_written(network)} {zone}" for how, network, zone in d.managers]
     out += [f"banner motd {row}" for row in logins.banners.get("motd", "").splitlines()]
     out += ["!", "policy-map global_policy", " class inspection_default", *["  inspect icmp"] * d.inspect_icmp,
             "!", "end"]

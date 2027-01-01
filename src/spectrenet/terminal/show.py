@@ -486,6 +486,17 @@ def access_lists(d: "CiscoDevice", name: str | None = None) -> str:
                     + " log" * rule.log
             hits = f" ({rule.hits} match{'es' if rule.hits != 1 else ''})" if rule.hits else ""
             out.append(f"    {number} {text}{hits}")
+    return "\n".join([*out, *access_lists6(d, name).splitlines()])
+
+
+def access_lists6(d: "CiscoDevice", name: str | None = None) -> str:
+    out = []
+    for access_list in d.access_lists6.values():
+        if name in (None, access_list.name):
+            out.append(f"IPv6 access list {access_list.name}")
+            for number, rule in access_list:
+                hits = f" ({rule.hits} match{'es' if rule.hits != 1 else ''})" if rule.hits else ""
+                out.append(f"    {rule.text(six=True)}{hits} sequence {number}")
     return "\n".join(out)
 
 

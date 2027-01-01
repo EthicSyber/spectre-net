@@ -97,6 +97,11 @@ def without_zone(ip: IP) -> IP:
     return IPv6Address(ip.packed) if ip.version == 6 and ip.scope_id else ip
 
 
+def in_url(ip: "IP | str") -> str:
+    """How an address is written where a port may follow."""
+    return f"[{ip}]" if ":" in str(ip) else str(ip)
+
+
 def endpoint(ip: IP, port: int) -> str:
     return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
 
@@ -176,13 +181,22 @@ def is_any(value: str) -> bool:
     return is_ip(value) or is_ip6(value)
 
 
-def to_any_network(value: "IPv4Network | IPv6Network | str") -> "IPv4Network | IPv6Network":
-    if ":" not in str(value):
-        return to_network(value)
+def to_interface6(value: "IPv6Interface | str") -> IPv6Interface:
+    try:
+        return IPv6Interface(value)
+    except ValueError as exc:
+        raise InvalidIPError(f"{value!r} is not an IPv6 address with a prefix: {exc}", value=value) from None
+
+
+def to_network6(value: "IPv6Network | str") -> IPv6Network:
     try:
         return IPv6Network(value)
     except ValueError as exc:
         raise InvalidIPError(f"{value!r} is not an IPv6 network: {exc}", value=value) from None
+
+
+def to_any_network(value: "IPv4Network | IPv6Network | str") -> "IPv4Network | IPv6Network":
+    return to_network6(value) if ":" in str(value) else to_network(value)
 
 
 def to_host_interface6(value: "IPv6Interface | str") -> IPv6Interface:

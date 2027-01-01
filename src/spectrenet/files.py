@@ -307,6 +307,11 @@ class FileSystem:
         spot = max((m for m in self.mounts if m == "/" or path == m or path.startswith(m + "/")), key=len)
         return self.mounts[spot], tidy(path if spot == "/" else path[len(spot):])
 
+    @staticmethod
+    def at(name: str) -> str:
+        """Where a name leads that somebody gave who signed in over the network."""
+        return tidy(posixpath.join("/home/user", name[2:] if name[:2] == "~/" else "" if name == "~" else name))
+
     def _use(self, path: str, done: Done, action: "Callable[[Files, str, Done], None]") -> None:
         """Do something with a path, after mounting what belongs there."""
         path = tidy(path)

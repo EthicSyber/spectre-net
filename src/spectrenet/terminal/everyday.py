@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import re
-from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Callable
 
-from ..addresses import is_ip
 from ..errors import SpectreError, TerminalError
-from ..services.tftp import Fetch, Put
 from .base import table
+from .copying import copy, delete, folder, more
 from .parser import Command
 
 if TYPE_CHECKING:
@@ -75,9 +73,12 @@ def commands(t: "CiscoTerminal") -> "dict[str, list[Command]]":
         Command("reload in <minutes>", lambda n: plan(t, n)), Command("show reload", lambda: planned(d)),
         Command("erase startup-config", lambda: erase(t)), Command("write erase", lambda: erase(t)),
         Command("erase nvram:", lambda: erase(t)), Command("delete vlan.dat", lambda: vlans(t), "switch,layer3switch"),
-        Command("copy startup-config running-config", lambda: merge(t, d.startup_config or "")),
-        *(Command(f"copy {what}-config <word>", lambda url, what=what: put(t, what, url)) for what in ("running", "startup")),
-        *(Command(f"copy <word> {what}-config", lambda url, what=what: get(t, what, url)) for what in ("running", "startup")),
+        Command("copy startup-config running-config", lambda: merge(d, d.startup_config or "")),
+        *(Command(f"copy {a} {b}", lambda *names, a=a, b=b: copy(t, *(names[0] if x == "<word>" else x for x in (a, b))))
+          for a, b in (("running-config", "<word>"), ("startup-config", "<word>"), ("<word>", "running-config"),
+                       ("<word>", "startup-config"))),
+        Command("copy <word> <word>", lambda a, b: copy(t, a, b)), Command("more <word>", lambda name: more(d, name)),
+        Command("delete <word>", lambda name: delete(t, name)),
         Command("clear counters", lambda: clear(d)), Command("clear counters <iface>", lambda name: clear(d, name)),
         Command("dir", lambda: folder(d)), Command("dir <word>", lambda _: folder(d)),
         Command("show processes cpu", lambda: processor(d)),
@@ -167,74 +168,12 @@ def vlans(t: "CiscoTerminal") -> None:
     t._ask("Delete filename [vlan.dat]? ", lambda _: t._ask("Delete flash:/vlan.dat? [confirm]", lambda _: None))
 
 
-# --- copies on a server ------------------------------------------------------------------------------
-def _where(t: "CiscoTerminal", url: str, usual: str, then: "Callable[[IPv4Address, str], str]", word: str) -> "str | None":
-    """Ask for whatever the address "tftp://SERVER/FILE" leaves out."""
-    found = re.fullmatch(r"tftp:(?://([^/]+)(?:/(.*))?)?", url, re.I)
-    if not found:
-        raise TerminalError(f"Unknown place {url!r}. Use tftp: or tftp://SERVER/FILE")
-
-    def name(server: str, given: str = "") -> "str | None":
-        if not server.strip():
-            return "?No address or name of remote host given"
-        ip = IPv4Address(server) if is_ip(server.strip()) else t._target(server.strip(), 4)
-        if given:
-            return then(ip, given)
-        t._ask(f"{word} filename [{usual}]? ", lambda answer: then(ip, answer.strip() or usual))
-        return None
-
-    if found[1]:
-        return name(found[1], found[2] or "")
-    t._ask("Address or name of remote host []? ", name)
-    return None
-
-
-def put(t: "CiscoTerminal", what: str, url: str) -> "str | None":
-    d = t.device
-    text = d.running_config if what == "running" else d.startup_config
-    if text is None:
-        return "%% Non-volatile configuration memory is not present"
-    data = (text + "\n").encode()
-
-    def send(ip: IPv4Address, name: str) -> str:
-        done: "list[str]" = []
-        start = d.clock.now
-        Put(d, ip, name, data, done.append)
-        d.clock.run(until=lambda: done)
-        if not done or done[0]:
-            return f"%Error opening tftp://{ip}/{name} ({done[0] if done else 'Timed out'})"
-        took = max(0.001, d.clock.now - start)
-        return f"!!\n{len(data)} bytes copied in {took:.3f} secs ({round(len(data) / took)} bytes/sec)"
-    return _where(t, url, f"{d.hostname.lower()}-confg", send, "Destination")
-
-
-def get(t: "CiscoTerminal", what: str, url: str) -> "str | None":
-    d = t.device
-
-    def fetch(ip: IPv4Address, name: str) -> str:
-        done: "list[bytes | None]" = []
-        start = d.clock.now
-        Fetch(d, ip, name, done.append)
-        d.clock.run(until=lambda: done)
-        if not done or not done[0]:
-            return f"%Error opening tftp://{ip}/{name} ({'No such file or directory' if done and done[0] == b'' else 'Timed out'})"
-        text, took = done[0].decode("utf-8", "replace"), max(0.001, d.clock.now - start)
-        head = f"Accessing tftp://{ip}/{name}...\nLoading {name} from {ip}: !\n[OK - {len(done[0])} bytes]\n"
-        if what == "startup":
-            d.startup_config = text.rstrip("\n")
-            problems = ""
-        else:
-            problems = merge(t, text)
-        return head + problems + f"\n{len(done[0])} bytes copied in {took:.3f} secs ({round(len(done[0]) / took)} bytes/sec)"
-    return _where(t, url, f"{d.hostname.lower()}-confg", fetch, "Source")
-
-
-def merge(t: "CiscoTerminal", text: str) -> str:
+def merge(d: "CiscoDevice", text: str) -> str:
     """Type a configuration line by line, on top of what is there."""
     if not text:
         return "%% Non-volatile configuration memory is not present"
     from .cisco import CiscoTerminal
-    other, out = CiscoTerminal(t.device), []
+    other, out = CiscoTerminal(d), []
     other.mode = "config"
     try:
         for line in text.splitlines():
@@ -302,12 +241,6 @@ def protocols(d: "CiscoDevice") -> str:
         out.append(f"{i.name} is {status}, line protocol is {line}")
         out += [f"  Internet address is {i.address}"] if i.address else []
     return "\n".join(out)
-
-
-def folder(d: "CiscoDevice") -> str:
-    rows = ["Directory of flash:/", "", f"    1  -rw-    {len(d.startup_config or ''):>9}  startup-config"] if d.startup_config \
-        else ["Directory of flash:/", "", "No files in directory"]
-    return "\n".join([*rows, "", "256000000 bytes total (255000000 bytes free)"])
 
 
 def processor(d: "CiscoDevice") -> str:

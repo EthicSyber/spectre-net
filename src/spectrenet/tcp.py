@@ -384,7 +384,8 @@ class TcpLayer:
             if conn._unacked:
                 conn._resend()
         elif conn and conn.state == "SYN_SENT" and icmp.type == type(icmp).UNREACHABLE:
-            conn._finish(TcpUnreachableError(f"{original.dst}: {icmp.text}"))
+            refused = isinstance(icmp, Icmp6) and icmp.code == Icmp6.PROHIBITED
+            conn._finish(TcpUnreachableError(f"{original.dst}: {icmp.text}", prohibited=refused))
 
     def reset(self) -> None:
         for conn in list(self.connections.values()):

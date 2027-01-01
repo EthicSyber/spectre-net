@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Any
 
+from .addresses import IP, in_url, to_any
 from .appliances import Appliance
 from .clock import Timer
 from .discovery import Discovery
 from .errors import ConfigurationError, VoiceError
 from .interfaces import Interface, Port
 from .packets import DhcpMessage, Ethernet
+from .packets.dhcp6 import Dhcp6Message
 from .packets.sip import SipMessage, make_sdp, read_sdp
 from .packets.stp import IEEE_MAC
 from .services.sip import Endpoint, Leg
@@ -62,22 +63,23 @@ class Phone(Appliance):
 
     def __init__(self, name: str, ip: str | None = "dhcp", gateway: str | None = None,
                  dns: "str | list[str] | None" = None, *, number: str = "", server: str | None = None,
-                 adapter: bool = False, answer_after: float | None = 2.0) -> None:
-        super().__init__(name, ip, gateway, dns)
+                 adapter: bool = False, answer_after: float | None = 2.0, ip6: str | None = None,
+                 gateway6: str | None = None) -> None:
+        self.registered, self.leg, self._known = False, None, frozenset()
+        super().__init__(name, ip, gateway, dns, ip6=ip6, gateway6=gateway6)
         if answer_after is not None and not 0 <= answer_after <= 3600:
             raise ConfigurationError("answer_after must be from 0 to 3600 seconds, or None")
         self.add_port("pc")
         self.discovery = Discovery(self, self.platform, ("host", "phone"), cdp=True, lldp=True)
         self.own_number = check_number(number) if number else ""
-        self.own_server = IPv4Address(server) if server else None
+        self.own_server = to_any(server) if server else None
         self.answer_after = answer_after
         self.adapter = self.powered = adapter
         self.number, self.label, self.server = "", "", None
         self.calls: list[Call] = []
-        self.leg: Leg | None = None
+        self.leg: Leg | None
         self.audio: Audio | None = None
         self.trouble = ""
-        self.registered = False
         self._fetch: Fetch | None = None
         self._timers: dict[str, Timer] = {}
         self._gave_up = False
@@ -145,6 +147,25 @@ class Phone(Appliance):
         if iface is self.lan and not self.registered and not self.leg:
             self._later("server", 0.0, self._find_server)
 
+    def dhcp6_bound(self, iface: Interface, lease: Dhcp6Message) -> None:
+        if iface is self.lan and lease.tftp and not self.registered and not self.leg and not self._fetch:
+            self._later("server", 0.0, self._find_server)
+
+    def addresses_changed(self) -> None:
+        """With a new IPv6 address of its own it may reach a call server that it could not reach before."""
+        super().addresses_changed()
+        if not self.network or not self.ports or not self.lan.v6.active:
+            return
+        known = frozenset(ip for ip in self.ip6(self.lan.name) if not ip.is_link_local)
+        new, self._known = known - self._known, known
+        if new and not self.registered and not self.leg and self.own_server and self.own_server.version == 6:
+            self.sip.reset()
+            self._later("server", 0.0, self._find_server)
+
+    def _own(self, to: IP) -> IP:
+        """The address others see when this phone talks to ``to``."""
+        return self.lan.ip if to.version == 4 and self.lan.ip else self.sip.source(to)
+
     def _disconnected(self) -> None:
         """The cable, the power or the address went away."""
         for what in list(self._timers):
@@ -163,7 +184,11 @@ class Phone(Appliance):
     def _find_server(self) -> None:
         client = self.dhcp_clients.get(self.lan.name)
         lease = client.lease if client else None
-        self.server = self.own_server or (lease.tftp[0] if lease and lease.tftp else None)
+        client6 = self.dhcp6_clients.get(self.lan.name)
+        offered = [*(lease.tftp if lease else ()), *(client6.lease.tftp if client6 and client6.lease else ())]
+        if len(offered) > 1 and self.server == offered[0] and self.trouble:
+            offered.reverse()  # the other kind of address may work better
+        self.server = self.own_server or next(iter(offered), None)
         if not self.server:
             self._wait("nobody said where the call server is")
         elif self.own_number:
@@ -183,14 +208,15 @@ class Phone(Appliance):
             self._wait("the call server did not answer" if content is None else
                        "the call server has no number for this phone")
             return
-        self.server = IPv4Address(found["callManager"].group(1))
+        self.server = to_any(found["callManager"].group(1))
         self.number = found["name"].group(1)
         self.label = found["displayName"].group(1) if found["displayName"] else ""
         self._register()
 
     def _register(self) -> None:
-        here, uri = self.lan.ip, f"<sip:{self.number}@{self.server}>"
-        self.sip.request(SipMessage(f"REGISTER sip:{self.server} SIP/2.0", (
+        here, there = in_url(self._own(self.server)), in_url(self.server)
+        uri = f"<sip:{self.number}@{there}>"
+        self.sip.request(SipMessage(f"REGISTER sip:{there} SIP/2.0", (
             ("Via", f"SIP/2.0/UDP {here}:5060;branch=z9hG4bK{self.sip.new_id()}"), ("Max-Forwards", "70"),
             ("From", f"{uri};tag={self.sip.new_id()}"), ("To", uri), ("Call-ID", f"{self.sip.new_id()}@{here}"),
             ("CSeq", "1 REGISTER"), ("Expires", str(EXPIRES)), ("Contact", f"<sip:{self.number}@{here}:5060>;"
@@ -220,7 +246,7 @@ class Phone(Appliance):
             return "not connected"
         if self.registered:
             return "idle"
-        return self.trouble or ("getting an address" if not self.lan.ip else "looking for the call server")
+        return self.trouble or ("getting an address" if not self.lan.ip and not self._known else "looking for the call server")
 
     def dial(self, number: "str | Phone") -> None:
         """Start a call and return at once. ``call`` also waits for it to finish."""
@@ -236,7 +262,7 @@ class Phone(Appliance):
         leg.on_answer, leg.on_over = self._talk, self._over
         self._microphone = Audio(self)
         self.emit("phone.calling", number=number)
-        leg.invite(make_sdp(self.lan.ip, self._microphone.port))
+        leg.invite(make_sdp(self._own(self.server), self._microphone.port))
 
     def _ringing(self, leg: Leg) -> None:
         if self.leg or read_sdp(leg.remote_sdp) is None:
@@ -255,7 +281,7 @@ class Phone(Appliance):
         if self.state != "ringing":
             raise VoiceError(f"{self.name} is not ringing")
         self._microphone = Audio(self)
-        self.leg.answer(make_sdp(self.lan.ip, self._microphone.port))
+        self.leg.answer(make_sdp(self._own(self.leg.peer[0]), self._microphone.port))
         self._talk(self.leg.remote_sdp)
 
     def _talk(self, sdp: str) -> None:
@@ -321,6 +347,7 @@ class Phone(Appliance):
         number = f"{self.number or self.own_number or 'none'}" + (f" ({self.label})" if self.label else "")
         talking = f" with {self.leg.theirs}" if self.leg else ""
         vlan = f"voice VLAN {self.voice_vlan}" if self.voice_vlan else "no voice VLAN"
+        here = ", ".join(map(str, [*([self.lan.ip] if self.lan.ip else []), *sorted(self._known)])) or "none"
         return "\n".join([f"Phone: {self.state}{talking}", f"Number: {number}",
-                          f"Address: {self.lan.ip or 'none'}, {vlan}", f"Call server: {self.server or 'unknown'}",
+                          f"Address: {here}, {vlan}", f"Call server: {self.server or 'unknown'}",
                           f"Power: {power}", *(str(c) for c in self.calls[-5:])])

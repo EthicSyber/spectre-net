@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import struct
 from dataclasses import dataclass, replace
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv6Address
 
 from ..errors import MalformedPacketError
 from ._util import need, pack
@@ -83,19 +83,19 @@ def user_of(uri: str) -> str:
     return found.group(1) if found else ""
 
 
-def make_sdp(ip: IPv4Address, port: int) -> str:
+def make_sdp(ip: "IPv4Address | IPv6Address", port: int) -> str:
     """Where to send the sound, and in which form: G.711 u-law, 20 ms at a time."""
-    return (f"v=0\r\no=- 0 0 IN IP4 {ip}\r\ns=call\r\nc=IN IP4 {ip}\r\nt=0 0\r\n"
+    return (f"v=0\r\no=- 0 0 IN IP{ip.version} {ip}\r\ns=call\r\nc=IN IP{ip.version} {ip}\r\nt=0 0\r\n"
             f"m=audio {port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\n")
 
 
-def read_sdp(text: str) -> tuple[IPv4Address, int] | None:
-    ip = re.search(r"(?m)^c=IN IP4 (\d+\.\d+\.\d+\.\d+)", text)
+def read_sdp(text: str) -> "tuple[IPv4Address | IPv6Address, int] | None":
+    ip = re.search(r"(?m)^c=IN IP([46]) ([\d.:a-fA-F]+)", text)
     port = re.search(r"(?m)^m=audio (\d{1,5}) RTP/AVP", text)
     if not ip or not port or not 0 < int(port.group(1)) < 65536:
         return None
     try:
-        return IPv4Address(ip.group(1)), int(port.group(1))
+        return (IPv6Address if ip.group(1) == "6" else IPv4Address)(ip.group(2)), int(port.group(1))
     except ValueError:
         return None
 

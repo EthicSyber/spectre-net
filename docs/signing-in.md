@@ -103,5 +103,45 @@ it from Python.
 
 `copy running-config tftp:` keeps a copy on a PC that runs `serve_tftp()`, and `copy tftp: running-config` brings it back.
 
+## Copy files
+
+A computer that lets people in with SSH also lets them copy files. `scp` copies, and `sftp` opens a prompt of its own with
+`ls`, `cd`, `get` and `put`.
+
+```
+scp notes.txt ada@server:               to ada's home folder there
+scp -r ada@server:/var/www backup       a whole folder, to here
+scp notes.txt ada@[2001:db8::5]:/tmp    an IPv6 address needs the brackets
+sftp ada@server
+```
+
+From Python, with the same rules about passwords:
+
+```python
+from spectrenet import Network, PC
+
+net = Network()
+pc, server = net.add(PC("pc", "10.0.0.5/24")), net.add(PC("server", "10.0.0.9/24"))
+net.connect(pc, server)
+server.serve_ssh({"ada": "engine"})
+net.on("copy.*", print)
+with pc.sftp("10.0.0.9", "ada", "engine") as files:
+    files.write("notes.txt", "remember the milk")
+    print(files.list(), files.read("notes.txt"))
+```
+
+Routers and switches copy too: `copy running-config scp://ada:engine@10.0.0.9/r1.cfg`, or only `copy running-config scp:`, which
+asks for the rest. `sftp:` and `tftp:` work the same way, and `flash:NAME` is the device's own memory, with `dir`, `more` and
+`delete`. To fetch from a router instead, type `ip scp server enable` there and use an account with privilege 15:
+
+```
+scp -O ada@10.0.0.1:running-config r1.cfg
+```
+
+The `-O` asks for the older way of copying, the only one that routers know. Without it `scp` says "subsystem request failed",
+as it does in front of many real devices. Copying a file to `running-config` adds its lines to what is there.
+
+## About the passwords
+
 Passwords are kept the way real devices keep them, and the encryption is real enough for OpenSSH and Wireshark. It is there
 to learn from, not to protect real data. Do not use a password here that you use elsewhere.

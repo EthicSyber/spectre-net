@@ -4,7 +4,7 @@ from __future__ import annotations
 from ipaddress import IPv4Address
 from typing import TYPE_CHECKING
 
-from ..addresses import Mac
+from ..addresses import Mac, endpoint
 from ..errors import TerminalError
 from ..services.voice import CallServer, Line, PhoneEntry, check_number
 from .base import table
@@ -95,6 +95,9 @@ def commands(t: "CiscoTerminal") -> dict[str, list[Command]]:
         "vglobal": [*leave, Command("mode cme", lambda: None), Command("create profile", lambda: None),
                     Command("source-address <ip>", lambda ip: server().set_address(ip)),
                     Command("source-address <ip> port 5060", lambda ip: server().set_address(ip)),
+                    Command("ipv6 source-address <ip6>", lambda ip: server().set_address6(ip)),
+                    Command("ipv6 source-address <ip6> port 5060", lambda ip: server().set_address6(ip)),
+                    Command("no ipv6 source-address", lambda: server().set_address6(None)),
                     Command("no source-address", lambda: server().set_address(None)),
                     Command("max-dn <tag>", lambda n: set_limit("max_dn", n)),
                     Command("max-pool <tag>", lambda n: set_limit("max_pool", n))],
@@ -127,6 +130,8 @@ def running(d: "CiscoDevice") -> list[str]:
     out += ["voice register global", " mode cme"]
     if server.address:
         out.append(f" source-address {server.address} port 5060")
+    if server.address6:
+        out.append(f" ipv6 source-address {str(server.address6).upper()} port 5060")
     out += [f" {word} {most}" for word, most in (("max-dn", server.max_dn), ("max-pool", server.max_pool))
             if most is not None]
     for tag, line in sorted(server.lines.items()):
@@ -157,7 +162,7 @@ def register_pools(d: "CiscoDevice", only: int | None = None) -> str:
         for button, line_tag in sorted(entry.lines.items()):
             line = server.lines.get(line_tag, Line())
             r = server.current().get(line.number)
-            where = f"REGISTERED, {r.ip}:{r.port}" if r else "UNREGISTERED"
+            where = f"REGISTERED, {endpoint(r.ip, r.port)}" if r else "UNREGISTERED"
             out.append(f"  Number list {button} : DN {line_tag}, {line.number or 'no number'}"
                        + (f" ({line.name})" if line.name else "") + f", {where}")
         out.append("")
@@ -167,8 +172,9 @@ def register_pools(d: "CiscoDevice", only: int | None = None) -> str:
 def registrar_status(d: "CiscoDevice") -> str:
     rows = [("Line", "destination", "expires(sec)", "contact"), ("=" * 14, "=" * 16, "=" * 14, "=" * 16)]
     for number, r in (d.call_server.current() if d.call_server else {}).items():
-        rows.append((number, r.ip, f"{r.expires - d.clock.now:.0f}", f"{r.ip}:{r.port}"))
-    return table(rows, (15, 17, 15, 21))
+        rows.append((number, r.ip, f"{r.expires - d.clock.now:.0f}", f"{endpoint(r.ip, r.port)}"))
+    wide = max(16, *(len(str(row[1])) for row in rows)) + 1
+    return table(rows, (15, wide, 15, 21))
 
 
 def active_calls(d: "CiscoDevice") -> str:

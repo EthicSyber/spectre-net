@@ -23,7 +23,7 @@ from .routing import Route
 
 if TYPE_CHECKING:
     from .devices import CiscoDevice
-    from .interfaces import Interface
+    from .interfaces import Interface, OspfSettings
 
 BACKBONE = IPv4Address("0.0.0.0")
 DOWN, INIT, TWO_WAY, EX_START, EXCHANGE, LOADING, FULL = range(7)
@@ -54,6 +54,12 @@ class Neighbor:
     requests: dict[Key, LsaHeader] = field(default_factory=dict)
     unacked: dict[Key, LsaHeader] = field(default_factory=dict)
     timers: dict[str, Timer] = field(default_factory=dict)
+    number: int = 0  # the neighbour's own number for its interface, in version 3
+
+    @property
+    def name(self) -> IPv4Address:
+        """How a network's designated router is named: by its address, or by its router ID in version 3."""
+        return self.id if self.link.by_id else self.ip
 
     def stop(self, *names: str) -> None:
         for name in names or tuple(self.timers):
@@ -87,13 +93,23 @@ class Link:
     acks: dict[Key, LsaHeader] = field(default_factory=dict)
     timers: dict[str, Timer] = field(default_factory=dict)
 
+    by_id = False
+
+    @property
+    def name(self) -> IPv4Address:
+        return self.ip
+
+    @property
+    def settings(self) -> "OspfSettings":
+        return self.iface.ospf
+
     @property
     def hello(self) -> int:
-        return self.iface.ospf.hello or 10
+        return self.settings.hello or 10
 
     @property
     def dead(self) -> int:
-        return self.iface.ospf.dead or 4 * self.hello
+        return self.settings.dead or 4 * self.hello
 
     @property
     def full(self) -> list[Neighbor]:
@@ -101,7 +117,7 @@ class Link:
 
     def close_to(self, n: Neighbor) -> bool:
         """Whether to swap databases with this neighbour, or only know of it."""
-        return self.kind == "point-to-point" or self.state in ("DR", "BDR") or n.ip in (self.dr, self.bdr)
+        return self.kind == "point-to-point" or self.state in ("DR", "BDR") or n.name in (self.dr, self.bdr)
 
 
 @dataclass
@@ -138,6 +154,15 @@ def classful(network: IPv4Network) -> bool:
 
 
 class Ospf:
+    """One router's process. Version 3 (``ospf3``) changes what the methods under "what version 3 does differently" do."""
+
+    protocol = "ospf"  # its name in the routing table
+    groups: tuple = (ALL_SPF, ALL_DR)
+    room = 48, 52  # what the headers take from an update and from a description
+    ROUTER, NETWORK, SUMMARY, ASBR, EXTERNAL = ROUTER, NETWORK, SUMMARY, ASBR, EXTERNAL
+    Hello, Description, Request, Update, Ack = Hello, Description, Request, Update, Ack
+    everywhere: Any = IPv4Network("0.0.0.0/0")
+
     def __init__(self, device: "CiscoDevice", number: int = 1) -> None:
         self.device, self.number = device, number
         self.configured_id: IPv4Address | None = None
@@ -162,9 +187,7 @@ class Ospf:
         self._force: set[tuple[IPv4Address | None, Key]] = set()
         self._timers: dict[str, Timer] = {}
         self._sequence = 0
-        stack = device.stack
-        stack.protocols[OSPF] = self._receive
-        stack.groups |= {ALL_SPF, ALL_DR}
+        self._listen(True)
 
     # --- running -----------------------------------------------------------
     @property
@@ -186,15 +209,15 @@ class Ospf:
     def is_passive(self, iface: "Interface") -> bool:
         return (iface.name in self.passive) != self.passive_default
 
-    @staticmethod
-    def kind_of(iface: "Interface") -> str:
-        if isinstance(iface, Loopback) and iface.ospf.network != "point-to-point":
+    def kind_of(self, iface: "Interface") -> str:
+        chosen = self.settings(iface).network
+        if isinstance(iface, Loopback) and chosen != "point-to-point":
             return "loopback"
-        return iface.ospf.network or ("point-to-point" if iface.point_to_point else "broadcast")
+        return chosen or ("point-to-point" if iface.point_to_point else "broadcast")
 
     def cost_of(self, iface: "Interface") -> int:
-        if iface.ospf.cost:
-            return iface.ospf.cost
+        if self.settings(iface).cost:
+            return self.settings(iface).cost
         if isinstance(iface, Loopback):
             return 1
         return min(65535, max(1, self.reference * 1_000_000 // getattr(iface, "speed", iface.bandwidth)))
@@ -205,12 +228,13 @@ class Ospf:
             return
         if self.id is None:
             self.id = self.configured_id or self._pick_id()
-        wanted = {}
+        wanted: "dict[Interface, Link]" = {}
         for iface in self.device.interfaces.values():
             area = self.area_of(iface)
-            if self.id and iface.is_up and iface.address and area is not None:
-                wanted[iface] = Link(iface, area, self.kind_of(iface), iface.ip, iface.address.network,
-                                     self.is_passive(iface))
+            if self.id and iface.is_up and area is not None:
+                link = self._link(iface, area)
+                if link:
+                    wanted[iface] = link
         for iface, link in list(self.links.items()):
             new = wanted.get(iface)
             if not new or (new.area, new.kind, new.ip, new.network, new.passive) != (
@@ -225,7 +249,7 @@ class Ospf:
         if self.links:
             self._later("age", 60.0, self._tick)
             self.refresh()
-        elif self.device.stack.learned.get("ospf"):
+        elif self.routing.learned.get(self.protocol):
             self._spf()
 
     def _pick_id(self) -> IPv4Address | None:
@@ -246,7 +270,7 @@ class Ospf:
         self._force.clear()
         self.table, self.borders, self.asbrs = {}, {}, {}
         self.id = None
-        self.device.stack.learn("ospf", [])
+        self.routing.learn(self.protocol, [])
 
     def restart(self) -> None:
         """"clear ip ospf process"."""
@@ -257,8 +281,7 @@ class Ospf:
     def close(self) -> None:
         self._goodbye()
         self.reset()
-        self.device.stack.protocols.pop(OSPF, None)
-        self.device.stack.groups -= {ALL_SPF, ALL_DR}
+        self._listen(False)
 
     def _goodbye(self) -> None:
         for link in self.links.values():
@@ -286,19 +309,122 @@ class Ospf:
             timer.cancel()
         del self.links[link.iface]
 
+    # --- what version 3 does differently -----------------------------------
+    @property
+    def routing(self) -> Any:
+        """The routing table it fills."""
+        return self.device.stack
+
+    @staticmethod
+    def settings(iface: "Interface") -> "OspfSettings":
+        return iface.ospf
+
+    def _listen(self, on: bool) -> None:
+        stack = self.device.stack
+        if on:
+            stack.protocols[OSPF] = self._receive
+            stack.groups |= set(self.groups)
+        else:
+            stack.protocols.pop(OSPF, None)
+            stack.groups -= set(self.groups)
+
+    def _link(self, iface: "Interface", area: IPv4Address) -> Link | None:
+        return Link(iface, area, self.kind_of(iface), iface.ip, iface.address.network, self.is_passive(iface))
+
+    def _packet(self, link: Link, message: Any, dst: Any) -> bytes:
+        return OspfPacket(self.id, link.area, message).encode()
+
+    def _read(self, packet: Any) -> OspfPacket:
+        return OspfPacket.decode(packet.payload)
+
+    def _stranger(self, packet: Any, link: Link) -> bool:
+        """A sender that does not belong on this link."""
+        return link.kind != "point-to-point" and packet.src not in link.network
+
+    def _agree(self, link: Link, hello: Any) -> Iterable[tuple[str, int, int]]:
+        """What both ends have to set alike: its name, here and there."""
+        if link.kind != "point-to-point":
+            yield "mask", link.network.prefixlen, hello.prefix
+
+    def _make_hello(self, link: Link) -> Any:
+        return Hello(link.network.prefixlen, link.hello, link.dead, link.settings.priority, link.dr, link.bdr,
+                     tuple(link.neighbors), self._options(link.area))
+
+    def _place(self, link: Link, kind: int) -> Any:
+        """How far an advertisement of this kind travels: None for everywhere, or the area."""
+        return None if kind == self.EXTERNAL else link.area
+
+    def _reaches(self, link: Link, place: Any) -> bool:
+        return link.area == place if place is not None else link.area not in self.stubs
+
+    def _stores(self) -> list[tuple[Any, dict[Key, Entry]]]:
+        """Every part of the database, by how far it travels."""
+        return [*self.areas.items(), (None, self.external)]
+
+    def _make(self, key: Key, body: Any, seq: int, place: Any) -> Lsa:
+        return Lsa(key[0], key[1], self.id, body, seq, 0, OPTION_E if place is None else self._options(place))
+
+    def _summary(self, network: Any, cost: int, used: set) -> tuple[Key, Any]:
+        return (SUMMARY, self._name(network, used), self.id), SummaryBody(network.prefixlen, cost)
+
+    def _asbr_summary(self, router: IPv4Address, cost: int) -> tuple[Key, Any]:
+        return (ASBR, router, self.id), SummaryBody(0, cost)
+
+    @staticmethod
+    def _asbr_in(lsa: Lsa) -> IPv4Address:
+        """The router that an advertisement about a distant border router is about."""
+        return lsa.id
+
+    def _external(self, network: Any, used: set, *body: Any) -> tuple[Key, Any]:
+        return (EXTERNAL, self._name(network, used), self.id), ExternalBody(network.prefixlen, *body)
+
+    def _ours(self) -> set:
+        """The networks this router is on itself."""
+        return {link.network for link in self.links.values()}
+
+    def _leaves(self, live: dict[Key, Lsa], tree: dict[Key, tuple[int, frozenset]]) -> Iterable[tuple]:
+        """The networks that hang on each router and shared network of the tree: network, cost, ways there."""
+        for vertex, (dist, hops) in tree.items():
+            lsa = live[vertex]
+            if lsa.kind == NETWORK:
+                yield lsa.network, dist, hops
+                continue
+            for k in lsa.body.links:
+                if k.kind == STUB:
+                    yield IPv4Network((k.id, str(k.data)), strict=False), dist + k.cost, hops
+
+    def _ways(self, live: dict[Key, Lsa], shared: dict, key: Key) -> Iterable[tuple[Key, int, Any]]:
+        """Where one can go from a router or a shared network, at what cost, and over which link."""
+        lsa = live[key]
+        if lsa.kind == self.NETWORK:
+            yield from (((self.ROUTER, r, r), 0, None) for r in lsa.body.routers)
+            return
+        for k in lsa.body.links:
+            to = (self.ROUTER, k.id, k.id) if k.kind == P2P else shared.get(k.id) if k.kind == TRANSIT else None
+            if to:
+                yield to, k.cost, k
+
+    def _start(self, link: Any) -> tuple[Link | None, Neighbor | None]:
+        """For one of our own links in the database: what it is here, and who is at the other end."""
+        own = next((mine for mine in self.links.values() if mine.ip == link.data), None)
+        return own, own.neighbors.get(link.id) if own and link.kind == P2P else None
+
+    def _there(self, live: dict[Key, Lsa], shared: dict, key: Key, to: Key, iface: "Interface") -> list[Any]:
+        """The addresses of a router on a shared network."""
+        return [k.data for k in live[to].body.links if k.kind == TRANSIT and shared.get(k.id) == key]
+
     # --- sending -----------------------------------------------------------
-    def _send(self, link: Link, message: Any, dst: IPv4Address) -> None:
-        packet = OspfPacket(self.id, link.area, message)
+    def _send(self, link: Link, message: Any, dst: Any) -> None:
         try:
-            self.device.stack.send(OSPF, packet.encode(), dst, src=link.ip, ttl=1, interface=link.iface, dscp=48)
+            self.device.stack.send(OSPF, self._packet(link, message, dst), dst, src=link.ip, ttl=1, interface=link.iface, dscp=48)
         except NetworkError as exc:
             self.device.stack.drop(str(exc), dst=dst)
 
     def _to(self, n: Neighbor) -> IPv4Address:
-        return ALL_SPF if n.link.kind == "point-to-point" else n.ip
+        return self.groups[0] if n.link.kind == "point-to-point" else n.ip
 
     def _group(self, link: Link) -> IPv4Address:
-        return ALL_SPF if link.state in ("P2P", "DR", "BDR") else ALL_DR
+        return self.groups[link.state not in ("P2P", "DR", "BDR")]
 
     def _options(self, area: IPv4Address) -> int:
         return 0 if area in self.stubs else OPTION_E
@@ -310,38 +436,37 @@ class Ospf:
     def _send_hello(self, link: Link) -> None:
         if link.passive or link.kind == "loopback" or not link.iface.is_up:
             return
-        self._send(link, Hello(link.network.prefixlen, link.hello, link.dead, link.iface.ospf.priority, link.dr,
-                               link.bdr, tuple(link.neighbors), self._options(link.area)), ALL_SPF)
+        self._send(link, self._make_hello(link), self.groups[0])
 
     def _updates(self, link: Link, keys: Iterable[Key], dst: IPv4Address) -> None:
         """Send advertisements from the database, as many packets as it takes."""
         batch, size = [], 0
         for key in keys:
-            entry = self._find(link.area, key)
+            entry = self._find(link, key)
             if entry is None:
                 continue
             lsa = replace(entry.lsa, age=min(self.age(entry) + 1, MAX_AGE))
-            if batch and size + entry.header.size > link.iface.mtu - 48:
-                self._send(link, Update(tuple(batch)), dst)
+            if batch and size + entry.header.size > link.iface.mtu - self.room[0]:
+                self._send(link, self.Update(tuple(batch)), dst)
                 batch, size = [], 0
             batch.append(lsa)
             size += entry.header.size
         if batch:
-            self._send(link, Update(tuple(batch)), dst)
+            self._send(link, self.Update(tuple(batch)), dst)
 
     # --- receiving ---------------------------------------------------------
     def _receive(self, packet: IPv4, iface: "Interface | None") -> None:
         link = self.links.get(iface)
         if not link or link.passive or link.kind == "loopback" or packet.src == link.ip:
             return
-        if packet.dst == ALL_DR and link.state not in ("DR", "BDR"):
+        if packet.dst == self.groups[1] and link.state not in ("DR", "BDR"):
             return
         try:
-            ospf = OspfPacket.decode(packet.payload)
+            ospf = self._read(packet)
         except PacketDecodeError as exc:
             self.device.stack.drop(str(exc), packet)
             return
-        if link.kind != "point-to-point" and packet.src not in link.network:
+        if self._stranger(packet, link):
             return
         if ospf.area != link.area:
             self._mismatch(link, packet.src, f"area {ospf.area} there, {link.area} here")
@@ -350,23 +475,23 @@ class Ospf:
             self.device.emit("ospf.duplicate_id", interface=iface.name, ip=packet.src, id=self.id)
             return
         message = ospf.message
-        if isinstance(message, Hello):
+        if isinstance(message, self.Hello):
             self._hello(link, ospf.router, packet.src, message)
             return
         n = link.neighbors.get(ospf.router)
         if not n:
             return
-        if isinstance(message, Description):
+        if isinstance(message, self.Description):
             self._description(n, message)
         elif n.state < EXCHANGE:
             return
-        elif isinstance(message, Request):
-            keys = [k for k in message.keys if self._find(link.area, k)]
+        elif isinstance(message, self.Request):
+            keys = [k for k in message.keys if self._find(link, k)]
             if len(keys) < len(message.keys):
                 self._start_over(n)
             else:
                 self._updates(link, keys, self._to(n))
-        elif isinstance(message, Update):
+        elif isinstance(message, self.Update):
             for lsa in message.lsas:
                 self._advertisement(n, lsa)
             self._requested(n)
@@ -385,10 +510,10 @@ class Ospf:
         for name, mine, theirs in (
             ("hello interval", link.hello, hello.interval),
             ("dead interval", link.dead, hello.dead),
-            ("mask", link.network.prefixlen, hello.prefix),
-            ("stub area setting", self._options(link.area), hello.options & OPTION_E),
+            *self._agree(link, hello),
+            ("stub area setting", self._options(link.area) & OPTION_E, hello.options & OPTION_E),
         ):
-            if mine != theirs and not (name == "mask" and link.kind == "point-to-point"):
+            if mine != theirs:
                 self._mismatch(link, ip, f"{name} {theirs} there, {mine} here")
                 return
         n = link.neighbors.get(router)
@@ -399,8 +524,9 @@ class Ospf:
         n.stop("dead")
         n.expires = self.now + link.dead
         n.timers["dead"] = self.device.clock.after(link.dead, self._lose, n, "Dead timer expired", background=True)
-        before = (n.priority, n.dr == n.ip, n.bdr == n.ip)
+        before = (n.priority, n.dr == n.name, n.bdr == n.name)
         n.ip, n.priority, n.dr, n.bdr = ip, hello.priority, hello.dr, hello.bdr
+        n.number = getattr(hello, "number", 0)
         if self.id not in hello.neighbors:
             if n.state >= TWO_WAY:
                 n.clear()
@@ -412,9 +538,9 @@ class Ospf:
         if arrived:
             self._state(n, TWO_WAY, "2-Way Received")
         if link.state == "Waiting":
-            if n.bdr == n.ip or n.dr == n.ip and n.bdr == UNSPECIFIED:
+            if n.bdr == n.name or n.dr == n.name and n.bdr == UNSPECIFIED:
                 self._elect(link)  # somebody already holds the posts, so there is nothing to wait for
-        elif arrived or before != (n.priority, n.dr == n.ip, n.bdr == n.ip):
+        elif arrived or before != (n.priority, n.dr == n.name, n.bdr == n.name):
             self._neighbors_changed(link)
         self._consider(n)
 
@@ -450,27 +576,27 @@ class Ospf:
         timer = link.timers.pop("wait", None)
         if timer:
             timer.cancel()
-        mine, others = link.iface.ospf.priority, [n for n in link.neighbors.values()
+        mine, others = link.settings.priority, [n for n in link.neighbors.values()
                                                   if n.state >= TWO_WAY and n.priority > 0]
         before = link.dr, link.bdr, link.state
 
         def choose(dr: IPv4Address, bdr: IPv4Address) -> tuple[IPv4Address, IPv4Address]:
-            routers = [(n.priority, int(n.id), n.ip, n.dr == n.ip, n.bdr == n.ip) for n in others]
+            routers = [(n.priority, int(n.id), n.name, n.dr == n.name, n.bdr == n.name) for n in others]
             if mine > 0:
-                routers.append((mine, int(self.id), link.ip, dr == link.ip, bdr == link.ip))
+                routers.append((mine, int(self.id), link.name, dr == link.name, bdr == link.name))
             rest = [r for r in routers if not r[3]]
             backup = max([r for r in rest if r[4]] or rest, default=None)
             chief = max([r for r in routers if r[3]], default=None) or backup
             return chief[2] if chief else UNSPECIFIED, backup[2] if backup else UNSPECIFIED
 
         dr, bdr = choose(link.dr, link.bdr)
-        roles = (link.dr == link.ip, link.bdr == link.ip)
-        if (dr == link.ip, bdr == link.ip) != roles:
+        roles = (link.dr == link.name, link.bdr == link.name)
+        if (dr == link.name, bdr == link.name) != roles:
             dr, bdr = choose(dr, bdr if bdr != dr else UNSPECIFIED)
         if bdr == dr:
             bdr = UNSPECIFIED
         link.dr, link.bdr = dr, bdr
-        link.state = "DR" if dr == link.ip else "BDR" if bdr == link.ip else "DROther"
+        link.state = "DR" if dr == link.name else "BDR" if bdr == link.name else "DROther"
         if before != (link.dr, link.bdr, link.state):
             self.device.emit("ospf.elected", interface=link.iface.name, dr=dr, bdr=bdr, state=link.state)
             for n in list(link.neighbors.values()):
@@ -492,7 +618,7 @@ class Ospf:
         self._state(n, EX_START, reason)
         self._sequence += 1
         n.leading, n.dd_seq = True, int(self.now) * 16 + self._sequence
-        n.sent = Description(n.link.iface.mtu, n.dd_seq, True, True, True, (), self._options(n.link.area))
+        n.sent = self.Description(n.link.iface.mtu, n.dd_seq, True, True, True, (), self._options(n.link.area))
         self._repeat_description(n)
 
     def _start_over(self, n: Neighbor) -> None:
@@ -507,17 +633,15 @@ class Ospf:
 
     def _describe(self, n: Neighbor) -> None:
         """Send the next part of the list of what is in the database."""
-        room = max(1, (n.link.iface.mtu - 52) // 20)
+        room = max(1, (n.link.iface.mtu - self.room[1]) // 20)
         part, n.summary = n.summary[:room], n.summary[room:]
-        n.sent = Description(n.link.iface.mtu, n.dd_seq, False, bool(n.summary), n.leading, tuple(part),
+        n.sent = self.Description(n.link.iface.mtu, n.dd_seq, False, bool(n.summary), n.leading, tuple(part),
                              self._options(n.link.area))
         self._repeat_description(n)
 
     def _negotiated(self, n: Neighbor) -> None:
         self._state(n, EXCHANGE, "NegotiationDone")
-        entries = list(self.areas.get(n.link.area, {}).values())
-        if n.link.area not in self.stubs:
-            entries += self.external.values()
+        entries = [entry for place, db in self._stores() if self._reaches(n.link, place) for entry in db.values()]
         for entry in entries:
             if self.age(entry) >= MAX_AGE:
                 self._owe(n, entry.header)
@@ -525,7 +649,7 @@ class Ospf:
                 n.summary.append(replace(entry.header, age=self.age(entry)))
 
     def _description(self, n: Neighbor, m: Description) -> None:
-        if m.mtu > n.link.iface.mtu and not n.link.iface.ospf.mtu_ignore:
+        if m.mtu > n.link.iface.mtu and not n.link.settings.mtu_ignore:
             self._mismatch(n.link, n.ip, f"MTU {m.mtu} there, {n.link.iface.mtu} here")
             return
         if n.state == INIT:
@@ -559,7 +683,7 @@ class Ospf:
     def _next_part(self, n: Neighbor, m: Description) -> None:
         n.received = m
         for header in m.headers:
-            held = self._find(n.link.area, header.key)
+            held = self._find(n.link, header.key)
             if not held or header.newer_than(replace(held.header, age=self.age(held))) > 0:
                 n.requests[header.key] = header
         if n.leading:
@@ -584,7 +708,7 @@ class Ospf:
         """Ask for the advertisements we lack, until we have them all."""
         n.stop("request")
         if n.requests:
-            self._send(n.link, Request(tuple(list(n.requests)[:100])), self._to(n))
+            self._send(n.link, self.Request(tuple(list(n.requests)[:100])), self._to(n))
             n.timers["request"] = self.device.clock.after(RETRANSMIT, self._ask, n, background=True)
         else:  # another neighbour may have told us meanwhile
             self._requested(n)
@@ -596,17 +720,17 @@ class Ospf:
             self.refresh()
 
     # --- the database ------------------------------------------------------
-    def _db(self, area: IPv4Address | None, kind: int) -> dict[Key, Entry]:
-        return self.external if kind == EXTERNAL else self.areas.setdefault(area, {})
+    def _db(self, place: Any) -> dict[Key, Entry]:
+        return self.external if place is None else self.areas.setdefault(place, {})
 
-    def _find(self, area: IPv4Address, key: Key) -> Entry | None:
-        return self._db(area, key[0]).get(key)
+    def _find(self, link: Link, key: Key) -> Entry | None:
+        return self._db(self._place(link, key[0])).get(key)
 
     def age(self, entry: Entry) -> int:
         return min(MAX_AGE, entry.lsa.age + int(self.now - entry.at)) if entry.lsa.age < MAX_AGE else MAX_AGE
 
     def _install(self, area: IPv4Address | None, lsa: Lsa) -> Entry:
-        db = self._db(area, lsa.kind)
+        db = self._db(area)
         old = db.get(lsa.key)
         db[lsa.key] = entry = Entry(lsa, lsa.header, self.now)
         if not old or old.lsa.body != lsa.body or (old.lsa.age >= MAX_AGE) != (lsa.age >= MAX_AGE):
@@ -629,7 +753,7 @@ class Ospf:
         """Pass news on to everyone but its source. True when it also went back where it came from."""
         back, key = False, entry.header.key
         for link in self.links.values():
-            if link.area in self.stubs if key[0] == EXTERNAL else link.area != area:
+            if not self._reaches(link, area):
                 continue
             told = False
             for n in link.neighbors.values():
@@ -649,7 +773,7 @@ class Ospf:
             if not told:
                 continue
             if source and source.link is link:
-                if source.ip in (link.dr, link.bdr) or link.state == "BDR":
+                if source.name in (link.dr, link.bdr) or link.state == "BDR":
                     continue
                 back = True
             link.queue[key] = None
@@ -664,7 +788,7 @@ class Ospf:
 
     def _confirm(self, n: Neighbor, header: LsaHeader, now: bool = False) -> None:
         if now:
-            self._send(n.link, Ack((header,)), self._to(n))
+            self._send(n.link, self.Ack((header,)), self._to(n))
             return
         n.link.acks[header.key] = header
         if "ack" not in n.link.timers:
@@ -674,14 +798,14 @@ class Ospf:
         link.timers.pop("ack", None)
         headers, link.acks = list(link.acks.values()), {}
         for start in range(0, len(headers), 70):
-            self._send(link, Ack(tuple(headers[start:start + 70])), self._group(link))
+            self._send(link, self.Ack(tuple(headers[start:start + 70])), self._group(link))
 
     def _advertisement(self, n: Neighbor, lsa: Lsa) -> None:
         """RFC 2328, 13: decide whether a received advertisement is news."""
-        area, key = None if lsa.kind == EXTERNAL else n.link.area, lsa.key
-        if lsa.kind == EXTERNAL and n.link.area in self.stubs:
+        area, key = self._place(n.link, lsa.kind), lsa.key
+        if not self._reaches(n.link, area):
             return
-        header, held = lsa.header, self._find(n.link.area, key)
+        header, held = lsa.header, self._find(n.link, key)
         if lsa.age >= MAX_AGE and not held and not any(
                 m.state in (EXCHANGE, LOADING) for link in self.links.values() for m in link.neighbors.values()):
             self._confirm(n, header, now=True)
@@ -692,12 +816,12 @@ class Ospf:
                 return  # too soon; it will be sent again
             entry = self._install(area, lsa)
             for link in self.links.values():
-                if area in (None, link.area):  # a border router's own key is the same in every area
+                if area is None or self._reaches(link, area):  # a border router's own key is the same in every area
                     for m in link.neighbors.values():
                         m.unacked.pop(key, None)
             n.requests.pop(key, None)
             back = self._flood(area, entry, n)
-            if not back and (n.link.state != "BDR" or n.ip == n.link.dr):
+            if not back and (n.link.state != "BDR" or n.name == n.link.dr):
                 self._confirm(n, header)
             if lsa.router == self.id:  # an echo from before a restart, or somebody aged it out
                 self._force.add((area, key))
@@ -708,7 +832,7 @@ class Ospf:
         elif order == 0:
             if key in n.unacked:
                 del n.unacked[key]
-                if n.link.state == "BDR" and n.ip == n.link.dr:
+                if n.link.state == "BDR" and n.name == n.link.dr:
                     self._confirm(n, header)
             else:
                 self._confirm(n, header, now=True)
@@ -720,14 +844,14 @@ class Ospf:
         neighbors = [n for link in self.links.values() for n in link.neighbors.values()]
         if any(n.state in (EXCHANGE, LOADING) for n in neighbors):
             return
-        owed = {(None if key[0] == EXTERNAL else n.link.area, key) for n in neighbors for key in n.unacked}
-        for area, db in [*self.areas.items(), (None, self.external)]:
+        owed = {(self._place(n.link, key[0]), key) for n in neighbors for key in n.unacked}
+        for area, db in self._stores():
             for key in [k for k, e in db.items() if e.lsa.age >= MAX_AGE and (area, k) not in owed]:
                 del db[key]
 
     def _tick(self) -> None:
         """Once a minute: renew our own advertisements and let abandoned ones go."""
-        for area, db in [*self.areas.items(), (None, self.external)]:
+        for area, db in self._stores():
             for key, entry in list(db.items()):
                 if key[2] != self.id and entry.lsa.age < MAX_AGE <= self.age(entry):
                     self._flood(area, self._install(area, replace(entry.lsa, age=MAX_AGE)))
@@ -744,7 +868,7 @@ class Ospf:
         wanted = self._wanted()
         for (area, key), body in wanted.items():
             self._originate(area, key, body)
-        for area, db in [*self.areas.items(), (None, self.external)]:
+        for area, db in self._stores():
             for key, entry in list(db.items()):
                 if key[2] == self.id and (area, key) not in wanted and entry.lsa.age < MAX_AGE:
                     self._force.discard((area, key))
@@ -752,7 +876,7 @@ class Ospf:
         self._reap()
 
     def _originate(self, area: IPv4Address | None, key: Key, body: Any) -> None:
-        place, old = (area, key), self._db(area, key[0]).get(key)
+        place, old = (area, key), self._db(area).get(key)
         if old and old.lsa.body == body and self.age(old) < REFRESH and place not in self._force:
             return
         wait = self._changed.get(place, -MIN_INTERVAL) + MIN_INTERVAL - self.now
@@ -761,11 +885,10 @@ class Ospf:
             return
         self._force.discard(place)
         self._changed[place] = self.now
-        options = OPTION_E if area is None else self._options(area)
-        lsa = Lsa(key[0], key[1], self.id, body, old.lsa.seq + 1 if old else FIRST_SEQ, 0, options)
+        lsa = self._make(key, body, old.lsa.seq + 1 if old else FIRST_SEQ, area)
         for link in self.links.values():
             for n in link.neighbors.values():
-                n.unacked.pop(key, None) if area in (None, link.area) else None
+                n.unacked.pop(key, None) if area is None or self._reaches(link, area) else None
         self._flood(area, self._install(area, lsa))
 
     @property
@@ -801,8 +924,9 @@ class Ospf:
             if self.is_border:
                 out.update({(area, key): body for key, body in self._summaries(area)})
         used: set[IPv4Address] = set()
-        for network, body in sorted(self._externals().items(), key=lambda e: e[0].prefixlen):
-            out[None, (EXTERNAL, self._name(network, used), self.id)] = body
+        for network, facts in sorted(self._externals().items(), key=lambda e: e[0].prefixlen):
+            key, body = self._external(network, used, *facts)
+            out[None, key] = body
         return out
 
     @staticmethod
@@ -816,25 +940,25 @@ class Ospf:
         """What a border router tells one area about the others."""
         used: set[IPv4Address] = set()
         if area in self.stubs:
-            yield (SUMMARY, UNSPECIFIED, self.id), SummaryBody(0, 1)
-            used.add(UNSPECIFIED)
+            yield self._summary(self.everywhere, 1, used)
             if self.stubs[area]:
                 return
         for network, path in sorted(self.table.items(), key=lambda e: e[0].prefixlen):
             if path.area != area and (path.kind == "O" or path.kind == "O IA" and area != BACKBONE) \
                     and path.cost < INFINITY:
-                yield (SUMMARY, self._name(network, used), self.id), SummaryBody(network.prefixlen, path.cost)
+                yield self._summary(network, path.cost, used)
         if area not in self.stubs:
             for router, path in self.asbrs.items():
                 if path.area != area and (path.kind == "O" or area != BACKBONE) and router != self.id:
-                    yield (ASBR, router, self.id), SummaryBody(0, path.cost)
+                    yield self._asbr_summary(router, path.cost)
 
-    def _externals(self) -> dict[IPv4Network, ExternalBody]:
-        out: dict[IPv4Network, ExternalBody] = {}
+    def _externals(self) -> dict[Any, tuple]:
+        """What to bring in from elsewhere: cost, kind, and the address and mark that go with it."""
+        out: dict[Any, tuple] = {}
         if not self.is_asbr or all(area in self.stubs for area in self.areas):
             return out
-        inside = {link.network for link in self.links.values()}
-        routes = self.device.stack.routes()
+        inside = self._ours()
+        routes = self.routing.routes()
         for source, how in self.redistribute.items():
             metric = how.metric if how.metric is not None else 1 if source == "bgp" else 20
             for route in routes:
@@ -846,11 +970,11 @@ class Ospf:
                     and (how.subnets or classful(route.network))
                     and (not how.route_map or self.device.policy.allows(how.route_map, route.network, source))
                 ):
-                    out[route.network] = ExternalBody(route.network.prefixlen, metric, how.type2)
+                    out[route.network] = metric, how.type2
         if self.default and (self.default_always or any(
                 not r.network.prefixlen and not r.source.startswith("O") for r in routes)):
-            out[IPv4Network("0.0.0.0/0")] = ExternalBody(
-                0, 1 if self.default.metric is None else self.default.metric, self.default.type2, tag=self.number)
+            out[self.everywhere] = (1 if self.default.metric is None else self.default.metric, self.default.type2,
+                                    UNSPECIFIED, self.number)
         return out
 
     def routes_changed(self) -> None:
@@ -877,16 +1001,12 @@ class Ospf:
 
         for area, db in self.areas.items():
             live = {k: e.lsa for k, e in db.items() if self.age(e) < MAX_AGE}
-            for vertex, (dist, hops) in self._tree(area, live).items():
+            tree = self._tree(live)
+            for network, cost, hops in self._leaves(live, tree):
+                offer(table, network, Path("O", cost, hops, area))
+            for vertex, (dist, hops) in tree.items():
                 lsa = live[vertex]
-                if lsa.kind == NETWORK:
-                    offer(table, lsa.network, Path("O", dist, hops, area))
-                    continue
-                for k in lsa.body.links:
-                    if k.kind == STUB:
-                        network = IPv4Network((k.id, str(k.data)), strict=False)
-                        offer(table, network, Path("O", dist + k.cost, hops, area))
-                if lsa.router == self.id:
+                if lsa.kind == self.NETWORK or lsa.router == self.id:
                     continue
                 if lsa.body.border:
                     self.borders[area, lsa.router] = Path("O", dist, hops, area)
@@ -895,18 +1015,18 @@ class Ospf:
         for area in [BACKBONE] if self.is_border else list(self.areas):
             for entry in self.areas[area].values():
                 lsa, border = entry.lsa, self.borders.get((area, entry.lsa.router))
-                if lsa.kind not in (SUMMARY, ASBR) or not border or self.age(entry) >= MAX_AGE \
+                if lsa.kind not in (self.SUMMARY, self.ASBR) or not border or self.age(entry) >= MAX_AGE \
                         or lsa.body.cost >= INFINITY:
                     continue
                 path = Path("O IA", border.cost + lsa.body.cost, border.hops, area)
-                if lsa.kind == SUMMARY:
+                if lsa.kind == self.SUMMARY:
                     offer(table, lsa.network, path)
-                elif lsa.id != self.id:
-                    offer(self.asbrs, lsa.id, path)
+                elif self._asbr_in(lsa) != self.id:
+                    offer(self.asbrs, self._asbr_in(lsa), path)
         for entry in self.external.values():
             lsa = entry.lsa
             via = self.asbrs.get(lsa.router)
-            if lsa.body.forward != UNSPECIFIED:
+            if int(lsa.body.forward):
                 inside = [n for n in table if lsa.body.forward in n and table[n].kind in ("O", "O IA")]
                 via = table[max(inside, key=lambda n: n.prefixlen)] if inside else None
             if lsa.router == self.id or not via or self.age(entry) >= MAX_AGE or lsa.body.cost >= INFINITY:
@@ -914,31 +1034,24 @@ class Ospf:
             offer(table, lsa.network, Path("O E2", lsa.body.cost, via.hops, None, via.cost) if lsa.body.type2 else
                   Path("O E1", via.cost + lsa.body.cost, via.hops))
         self.table = table
-        self.device.stack.learn("ospf", [
+        ours = self._ours()
+        self.routing.learn(self.protocol, [
             Route(network, path.kind, hop, iface, self.external_distance if path.kind[2:3] == "E" else self.distance,
                   path.cost, self.now)
             for network, path in table.items() for iface, hop in sorted(path.hops, key=lambda h: (h[0].name, str(h[1])))
-            if hop is not None and not any(link.network == network for link in self.links.values())])
+            if hop is not None and network not in ours])
         self.device.emit("ospf.routes", count=len(table))
         self.refresh()
 
-    def _tree(self, area: IPv4Address, live: dict[Key, Lsa]) -> dict[Key, tuple[int, frozenset]]:
+    def _tree(self, live: dict[Key, Lsa]) -> dict[Key, tuple[int, frozenset]]:
         """Dijkstra's algorithm over one area's routers and shared networks."""
-        root = (ROUTER, self.id, self.id)
-        if root not in live:
+        root = next((key for key in live if key[0] == self.ROUTER and key[2] == self.id), None)
+        if root is None:
             return {}
-        shared = {lsa.id: key for key, lsa in live.items() if lsa.kind == NETWORK}
-        mine = {link.ip: link for link in self.links.values()}
+        shared = {lsa.id: key for key, lsa in live.items() if lsa.kind == self.NETWORK}
 
-        def ways(key: Key) -> Iterable[tuple[Key, int, RouterLink | None]]:
-            lsa = live[key]
-            if lsa.kind == NETWORK:
-                yield from (((ROUTER, r, r), 0, None) for r in lsa.body.routers if (ROUTER, r, r) in live)
-                return
-            for k in lsa.body.links:
-                to = (ROUTER, k.id, k.id) if k.kind == P2P else shared.get(k.id) if k.kind == TRANSIT else None
-                if to in live:
-                    yield to, k.cost, k
+        def ways(key: Key) -> Iterable[tuple[Key, int, Any]]:
+            return ((to, cost, link) for to, cost, link in self._ways(live, shared, key) if to in live)
 
         done: dict[Key, tuple[int, frozenset]] = {}
         best: dict[Key, tuple[int, frozenset]] = {root: (0, frozenset())}
@@ -953,14 +1066,13 @@ class Ospf:
                 if to in done or not any(back == key for back, _, _ in ways(to)):
                     continue
                 if key == root:
-                    own = mine.get(link.data)
+                    own, n = self._start(link)
                     if own is None:
                         continue
-                    n = own.neighbors.get(link.id) if link.kind == P2P else None
                     step = frozenset({(own.iface, n.ip if n else None)})
-                elif live[key].kind == NETWORK and any(hop is None for _, hop in hops):
-                    there = [k.data for k in live[to].body.links if k.kind == TRANSIT and shared.get(k.id) == key]
-                    step = frozenset((iface, ip) for iface, hop in hops if hop is None for ip in there) \
+                elif live[key].kind == self.NETWORK and any(hop is None for _, hop in hops):
+                    step = frozenset((iface, ip) for iface, hop in hops if hop is None
+                                     for ip in self._there(live, shared, key, to, iface)) \
                         | frozenset(h for h in hops if h[1] is not None)
                 else:
                     step = hops
@@ -968,7 +1080,7 @@ class Ospf:
                 old = best.get(to)
                 if old is None or total < old[0]:
                     best[to] = total, step
-                    heapq.heappush(heap, (total, to[0] != NETWORK, to))
+                    heapq.heappush(heap, (total, to[0] != self.NETWORK, to))
                 elif total == old[0]:
                     best[to] = total, old[1] | step
         return done

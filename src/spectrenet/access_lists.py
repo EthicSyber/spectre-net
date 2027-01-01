@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import Any, Callable, Iterator
 
 from .errors import ConfigurationError
-from .flows import ACK, PROTOCOLS, RST, tcp_flags
-from .packets import ICMP, TCP, UDP, IPv4
+from .flows import ACK, ECHOES, PROTOCOLS, RST, is_discovery, tcp_flags
+from .packets import ICMP6, TCP, UDP, IPv4, IPv6
 
 EVERYTHING = 0xFFFFFFFF
 TCP_PORTS = {"ftp-data": 20, "ftp": 21, "telnet": 23, "smtp": 25, "domain": 53, "www": 80, "pop3": 110, "bgp": 179}
@@ -18,6 +18,11 @@ ICMP_TYPES = {"echo-reply": (0, None), "unreachable": (3, None), "net-unreachabl
               "host-unreachable": (3, 1), "port-unreachable": (3, 3), "packet-too-big": (3, 4),
               "administratively-prohibited": (3, 13), "echo": (8, None), "time-exceeded": (11, None),
               "ttl-exceeded": (11, 0)}
+
+ICMP6_TYPES = {"echo-reply": (129, None), "echo-request": (128, None), "destination-unreachable": (1, None),
+               "unreachable": (1, None), "no-route": (1, 0), "no-admin": (1, 1), "port-unreachable": (1, 4),
+               "packet-too-big": (2, None), "time-exceeded": (3, None), "hop-limit": (3, 0), "nd-na": (136, None),
+               "nd-ns": (135, None), "router-advertisement": (134, None), "router-solicitation": (133, None)}
 
 Lookup = Callable[[str], "IPv4Network | None"]
 
@@ -46,7 +51,9 @@ class Where:
         if self.object:
             network = lookup(self.object) if lookup else None
             return network is not None and ip in network
-        return not (int(ip) ^ self.value) & ~self.wildcard & EVERYTHING
+        if self.wildcard == EVERYTHING:
+            return True
+        return ip.version == 4 and not (int(ip) ^ self.value) & ~self.wildcard & EVERYTHING
 
     def text(self, firewall: bool = False) -> str:
         if self.object:
@@ -56,6 +63,38 @@ class Where:
         if self.wildcard == 0:
             return f"host {IPv4Address(self.value)}"
         return f"{IPv4Address(self.value)} {IPv4Address(self.wildcard ^ (EVERYTHING if firewall else 0))}"
+
+
+@dataclass(frozen=True)
+class Where6(Where):
+    """An IPv6 network."""
+
+    within: IPv6Network = IPv6Network("::/0")
+
+    def covers(self, ip: Any, lookup: Lookup | None = None) -> bool:
+        return ip.version == 6 and ip in self.within
+
+    def text(self, firewall: bool = False) -> str:
+        if not self.within.prefixlen:
+            return "any6" if firewall else "any"
+        if self.within.prefixlen == 128:
+            return f"host {self._show(self.within.network_address, firewall)}"
+        return self._show(self.within, firewall)
+
+    @staticmethod
+    def _show(what: "IPv6Address | IPv6Network", firewall: bool) -> str:
+        return str(what) if firewall else str(what).upper()
+
+
+@dataclass(frozen=True)
+class Any4(Where):
+    """"any4" on a firewall, whose lists hold rules for both kinds of address."""
+
+    def covers(self, ip: Any, lookup: Lookup | None = None) -> bool:
+        return ip.version == 4
+
+    def text(self, firewall: bool = False) -> str:
+        return "any4"
 
 
 @dataclass(frozen=True)
@@ -106,13 +145,14 @@ class Rule:
         return (not self.sport or self.sport.covers(sport)) and (not self.dport or self.dport.covers(dport)) \
             and (not self.established or bool(tcp_flags(packet) & (ACK | RST)))
 
-    def text(self, extended: bool = True, firewall: bool = False) -> str:
-        """The rule as it is typed."""
+    def text(self, extended: bool = True, firewall: bool = False, six: bool = False) -> str:
+        """The rule as it is typed. ``six`` is for a router's IPv6 lists, which have their own words."""
         action = "permit" if self.permit else "deny"
         if not extended:
             words = [action, self.src.text().removeprefix("host ")]
         else:
-            words = [action, "ip" if self.proto is None else PROTOCOLS.get(self.proto, str(self.proto)),
+            names = {**PROTOCOLS, None: "ipv6" if six else "ip", **({ICMP6: "icmp"} if six else {})}
+            words = [action, names.get(self.proto, str(self.proto)),
                      self.src.text(firewall)]
             if self.sport:
                 words.append(self.sport.text(self.proto, firewall))
@@ -121,7 +161,8 @@ class Rule:
                 words.append(self.dport.text(self.proto, firewall))
             if self.icmp:
                 number, code = self.icmp
-                name = next((n for n, known in ICMP_TYPES.items() if known == self.icmp), None)
+                types = ICMP6_TYPES if self.proto == ICMP6 else ICMP_TYPES
+                name = next((n for n, known in types.items() if known == self.icmp), None)
                 words.append(name or f"{number}" + ("" if code is None else f" {code}"))
             if self.established:
                 words.append("established")
@@ -173,6 +214,23 @@ class AccessList:
         return rule is not None and rule.permit
 
 
+class AccessList6(AccessList):
+    """For IPv6 on a router. Neighbour discovery gets through unless a rule refuses it."""
+
+    def decide(self, packet: IPv6) -> tuple[bool, Rule | None]:
+        rule = self.find(packet)
+        return (rule.permit if rule else is_discovery(packet) and packet.payload[0] in (135, 136)), rule
+
+    def lines(self) -> list[str]:
+        """The rules as they are typed, with their numbers where those are not the usual ones."""
+        out, usual = [], 10
+        for number, rule in self:
+            out += [f"remark {text}" for text in rule.remarks]
+            out.append(rule.text(six=True) + (f" sequence {number}" if number != usual else ""))
+            usual = number + 10
+        return out + [f"remark {text}" for text in self.remarks]
+
+
 def is_number(name: str) -> bool | None:
     """For a numbered list: is it an extended one? None when the number is out of range or not a number."""
     number = int(name) if name.isdigit() else 0
@@ -186,6 +244,6 @@ def describe(packet: IPv4) -> dict[str, Any]:
     data = packet.payload
     ports = struct.unpack("!HH", data[:4]) if packet.proto in (TCP, UDP) and len(data) >= 4 \
         and not packet.offset else (0, 0)
-    kind = tuple(data[:2]) if packet.proto == ICMP and len(data) >= 2 and not packet.offset else (0, 0)
+    kind = tuple(data[:2]) if packet.proto in ECHOES and len(data) >= 2 and not packet.offset else (0, 0)
     return {"proto": PROTOCOLS.get(packet.proto, str(packet.proto)), "src": packet.src, "dst": packet.dst,
             "sport": ports[0], "dport": ports[1], "icmp": kind}

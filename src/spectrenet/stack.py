@@ -102,6 +102,10 @@ class IPStack(RoutingTable):
             iface.send(BROADCAST_MAC, ETH_ARP,
                        Arp(ARP_REQUEST, iface.mac, iface.ip, Mac(0), iface.ip).encode())
 
+    def table(self, version: int) -> RoutingTable:
+        """The routing table for IPv4 or IPv6."""
+        return self if version == 4 else self.v6
+
     def is_local(self, ip: IP) -> bool:
         if ip.version == 6:
             return self.v6.is_local(ip)
@@ -470,7 +474,8 @@ class IPStack(RoutingTable):
         if len(data) > 65507:
             raise MessageTooLongError(f"{len(data)} bytes do not fit in one UDP datagram")
         if src is None:
-            src = (interface.ip or UNSPECIFIED) if interface and dst.version == 4 else self.source_for(dst, avoid)
+            src = self.source_for(dst, avoid) if not interface else (interface.ip or UNSPECIFIED) \
+                if dst.version == 4 else self.v6.source_for(without_zone(dst), interface)
         self.send(UDP, UdpDatagram(sport, dport, data).encode(src, without_zone(dst)), dst, src=src, ttl=ttl,
                   interface=interface, dscp=dscp, mac=mac, avoid=avoid)
 

@@ -19,7 +19,7 @@ from ..port_security import VIOLATIONS, PortSecurity
 from ..services.dhcp import DhcpPool
 from ..snooping import ArpList
 from ..tools import Ping, Traceroute
-from . import access, everyday, ipv6, messages, monitoring, ports, routing, show, show_routing, voice, vpn, wan, wireless
+from . import access, dhcp6, everyday, ipv6, messages, monitoring, ports, routing, show, show_routing, voice, vpn, wan, wireless
 from .base import Terminal
 from .parser import Command, complete, match
 from .rules import expected, parse_rule
@@ -102,11 +102,12 @@ class CiscoTerminal(Terminal):
     def _usual_prompt(self) -> str:
         suffix = {"user": ">", "exec": "#", "config": "(config)#", "if": "(config-if)#",
                   "subif": "(config-subif)#", "range": "(config-if-range)#", "vlan": "(config-vlan)#",
-                  "dhcp": "(dhcp-config)#", "stdacl": "(config-std-nacl)#", "extacl": "(config-ext-nacl)#",
+                  "dhcp": "(dhcp-config)#", "dhcp6": "(config-dhcpv6)#", "dhcp6phones": "(config-dhcpv6-vs)#", "stdacl": "(config-std-nacl)#", "acl6": "(config-ipv6-acl)#", "extacl": "(config-ext-nacl)#",
                   "arpacl": "(config-arp-nacl)#", "voip": "(conf-voi-serv)#", "voipsip": "(conf-serv-sip)#",
                   "vglobal": "(config-register-global)#", "vdn": "(config-register-dn)#",
                   "vpool": "(config-register-pool)#", "ospf": "(config-router)#",
-                  "bgp": "(config-router)#", "routemap": "(config-route-map)#", "track": "(config-track)#",
+                  "bgp": "(config-router)#", "ospf6": "(config-rtr)#",
+                  "bgp4": "(config-router-af)#", "bgp6": "(config-router-af)#", "routemap": "(config-route-map)#", "track": "(config-track)#",
                   **wireless.PROMPTS, **wan.PROMPTS, **vpn.PROMPTS, **access.PROMPTS}[self.mode]
         return self.device.hostname + suffix
 
@@ -167,7 +168,7 @@ class CiscoTerminal(Terminal):
                     raise
                 warnings.warn(f"{self.device.name}: left out {text!r}: {exc.message}", stacklevel=3)
                 continue
-            if out.startswith("%") and not any(word in out for word in ("Warning", "Creating", "Login disabled")):
+            if out.startswith("%") and not any(word in out for word in ("Warning", "Creating", "Login disabled", "NORTRID")):
                 raise TerminalError(f"Line {number}: {text!r}: {out.lstrip('% ')}")
         self.mode, self._starting = "exec", False
 
@@ -231,7 +232,7 @@ class CiscoTerminal(Terminal):
         for more in (
             ports.commands(self, parse_vlans),
             voice.commands(self),
-            ipv6.commands(self),
+            ipv6.commands(self), dhcp6.commands(self),
             routing.commands(self),
             wireless.commands(self),
             monitoring.commands(self),
@@ -786,10 +787,12 @@ class CiscoTerminal(Terminal):
         d = self.device
         d.stack.forwarding = on
         if not on:  # the routing protocols go with it
-            for protocol in (d.ospf, d.bgp):
-                if protocol:
-                    protocol.close()
-            d.ospf = d.bgp = None
+            if d.ospf:
+                d.ospf.close()
+            if d.bgp and not d.stack.v6.forwarding:
+                d.bgp.close()
+                d.bgp = None
+            d.ospf = None
 
     def _server(self) -> Any:
         return self.device.dhcp_server or self.device.serve_dhcp()
@@ -834,9 +837,9 @@ class CiscoTerminal(Terminal):
         self.device.bridge.stp.set_priority(vlan, priority)
 
     # --- access lists and NAT ----------------------------------------------
-    def _read_rule(self, text: str, extended: bool, start: str = "", firewall: bool = False) -> Rule:
+    def _read_rule(self, text: str, extended: bool, start: str = "", firewall: bool = False, six: bool = False) -> Rule:
         try:
-            return parse_rule(start + text, extended, firewall)
+            return parse_rule(start + text, extended, firewall, six)
         except InvalidInputError as exc:
             column = self._line.rstrip().rfind(text) + exc.details["column"] - len(start)
             raise InvalidInputError(self._line, column=column, position=99) from None
@@ -861,7 +864,7 @@ class CiscoTerminal(Terminal):
         self.device.access_lists.pop(name, None)
 
     def _clear_hits(self, name: str | None = None) -> None:
-        for access_list in self.device.access_lists.values():
+        for access_list in [*self.device.access_lists.values(), *self.device.access_lists6.values()]:
             if name in (None, access_list.name):
                 for _, rule in access_list:
                     rule.hits = 0

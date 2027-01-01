@@ -11,9 +11,10 @@ from .errors import PacketError
 from .packets import (ARP_REQUEST, ETH_ARP, ETH_IPV4, ETH_IPV6, ICMP, ICMP6, TCP, UDP, Arp, DhcpMessage, DnsMessage,
                       Ethernet, Icmp, Icmp6, IPv4, IPv6, TcpSegment, UdpDatagram)
 from .packets.dhcp import KINDS
+from .packets.dhcp6 import KINDS6, Dhcp6Message, Relayed6
 from .packets.discovery import CDP_MAC, ETH_LLDP, decode_cdp, decode_lldp
 from .packets.ipv6 import NeighborMessage, RouterAdvert
-from .packets import bgp, ospf
+from .packets import bgp, ospf, ospf3
 from .packets.bgp import BGP_PORT
 from .packets.capwap import CONTROL_PORT, DATA_PORT, Capwap, unload
 from .packets.capwap import NAMES as CAPWAP_NAMES
@@ -107,6 +108,15 @@ def _describe_ppp(kind: int, payload: bytes) -> tuple[str, str]:
     return "PPP", f"{PROTOCOLS[kind]}, {names.get(message.code, message.code)}, id {message.ident}"
 
 
+def _describe_dhcp6(data: bytes) -> str:
+    if data[:1] in (b"\x0c", b"\x0d"):
+        layer = Relayed6.decode(data)
+        return f"{KINDS6[layer.kind].lower()} (linkaddr={layer.link} peeraddr={layer.peer} ({_describe_dhcp6(layer.inside)}))"
+    message = Dhcp6Message.decode(data)
+    what = ", ".join(str(g.what) for a in message.associations for g in a.grants)
+    return f"{KINDS6[message.kind].lower()} (xid={message.xid:x}{' ' + what if what else ''})"
+
+
 def _describe_vpn(data: bytes, ports: "set[int]") -> "tuple[str, str] | None":
     """The VPN protocols that travel in UDP."""
     if NAT_PORT in ports and data[:4] != bytes(4):
@@ -170,6 +180,8 @@ def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
             if {udp.sport, udp.dport} <= {67, 68}:
                 dhcp = DhcpMessage.decode(udp.payload)
                 return "DHCP", f"{head}DHCP {KINDS[dhcp.kind].title()} from {dhcp.client_mac}, your IP {dhcp.your_ip}"
+            if {udp.sport, udp.dport} <= {546, 547}:
+                return "DHCPv6", f"{head}dhcp6 {_describe_dhcp6(udp.payload)}"
             if udp.dport == HSRP_PORT:
                 hsrp = HsrpMessage.decode(udp.payload)
                 op = ("hello", "coup", "resign")[hsrp.op]
@@ -220,6 +232,9 @@ def _describe_ip(ip: "IPv4 | IPv6") -> tuple[str, str]:
         return inside[0] if inside else "TCP", (
             f"{name} {ip.src}.{tcp.sport} > {ip.dst}.{tcp.dport}: Flags [{tcp.flag_text}], "
             f"seq {tcp.seq}{ack}, win {tcp.window}, length {len(tcp.payload)}" + (f": {inside[1]}" if inside else ""))
+    if ip.proto == ospf.OSPF and ip.src.version == 6:
+        newer = ospf3.OspfPacket3.decode(ip.payload, ip.src, ip.dst)
+        return "OSPF", f"{head}OSPFv3, {_describe_ospf(newer.message)}, router {newer.router}, area {newer.area}"
     if ip.proto == ospf.OSPF:
         packet = ospf.OspfPacket.decode(ip.payload)
         return "OSPF", f"{head}OSPFv2, {_describe_ospf(packet.message)}, router {packet.router}, area {packet.area}"
@@ -260,15 +275,15 @@ def _describe_data(tcp: TcpSegment) -> "tuple[str, str] | None":
 
 
 def _describe_ospf(message: "ospf.Message") -> str:
-    if isinstance(message, ospf.Hello):
+    if isinstance(message, (ospf.Hello, ospf3.Hello3)):
         return f"Hello, DR {message.dr}, BDR {message.bdr}, {len(message.neighbors)} neighbours"
-    if isinstance(message, ospf.Description):
+    if isinstance(message, (ospf.Description, ospf3.Description3)):
         marks = ", ".join(m for m, on in (("I", message.init), ("M", message.more), ("MS", message.master)) if on)
         return f"Database Description, seq {message.seq}, flags [{marks or 'none'}], {len(message.headers)} headers"
-    if isinstance(message, ospf.Request):
+    if isinstance(message, (ospf.Request, ospf3.Request3)):
         return f"LS-Request, {len(message.keys)} wanted"
-    if isinstance(message, ospf.Update):
-        return "LS-Update, " + ", ".join(f"{ospf.LSA_NAMES[a.kind]} {a.id} from {a.router}" for a in message.lsas)
+    if isinstance(message, (ospf.Update, ospf3.Update3)):
+        return "LS-Update, " + ", ".join(f"{(ospf3 if isinstance(a, ospf3.Lsa3) else ospf).LSA_NAMES.get(a.kind, a.kind)} {a.id} from {a.router}" for a in message.lsas)
     return f"LS-Ack, {len(message.headers)} headers"
 
 
@@ -283,7 +298,7 @@ def _describe_bgp(data: bytes) -> str:
                 if message.networks:
                     path = " ".join(map(str, message.attributes.path)) or "local"
                     parts.append(
-                        f"{', '.join(map(str, message.networks))} by {message.attributes.next_hop} path {path}"
+                        f"{', '.join(map(str, message.networks))} by {message.next_hop6 or message.attributes.next_hop} path {path}"
                     )
                 out.append("Update, " + "; ".join(parts))
             elif isinstance(message, bgp.Open):

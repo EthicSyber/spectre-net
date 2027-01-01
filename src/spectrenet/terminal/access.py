@@ -227,6 +227,9 @@ def commands(t: "CiscoTerminal") -> "dict[str, list[Command]]":
             Command("ip ssh time-out <sshwait>", lambda n: setattr(logins, "patience", n)),
             Command("no ip ssh time-out", lambda: setattr(logins, "patience", 120)),
         ]
+    if d.like != "firewall" and d.os == "ios":
+        config += [Command("ip scp server enable", lambda: setattr(logins, "scp", True)),
+                   Command("no ip scp server enable", lambda: setattr(logins, "scp", False))]
     if d.like not in KEEPERS:
         config += [
             Command("aaa new-model", lambda: model(True)), Command("no aaa new-model", lambda: model(False)),
@@ -260,6 +263,8 @@ def commands(t: "CiscoTerminal") -> "dict[str, list[Command]]":
         Command("no privilege level", put(privilege=1)),
         Command("access-class <word> in", lambda name: put(access=name)()),
         Command("no access-class <word> in", put(access="")), Command("no access-class in", put(access="")),
+        Command("ipv6 access-class <word> in", lambda name: put(access6=name)()),
+        Command("no ipv6 access-class <word> in", put(access6="")), Command("no ipv6 access-class in", put(access6="")),
         Command("history size <byte>", lambda n: None), Command("length <number>", lambda n: None),
         Command("width <number>", lambda n: None),
     ]
@@ -490,6 +495,7 @@ def running(d: "CiscoDevice") -> "list[str]":
                     out.append(f" address ipv4 {server.address}" + (" auth-port 1812 acct-port 1813" if kind == "radius" else ""))
                 out += [f" key {server.secret}"] if server.secret else []
     out += [f"login on-{word} log" for word in ("failure", "success") if word in logins.logged]
+    out += ["ip scp server enable"] if logins.scp else []
     out += [f"ip ssh version {logins.version}"] if logins.version else []
     out += [f"ip ssh time-out {logins.patience}"] if logins.patience != 120 else []
     out += [f"ip ssh authentication-retries {logins.tries}"] if logins.tries != 3 else []
@@ -528,6 +534,8 @@ def _line(d: "CiscoDevice", line: Line, usual: Line) -> "list[str]":
         out.append(f"password 7 {hide(line.password)}" if logins.hidden else f"password {line.password}")
     if line.access:
         out.append(f"access-class {line.access} in")
+    if line.access6:
+        out.append(f"ipv6 access-class {line.access6} in")
     out += ["logging synchronous"] if line.synchronous else []
     if line.rights != "default":
         out.append(f"authorization exec {line.rights}")

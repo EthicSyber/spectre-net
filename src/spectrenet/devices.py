@@ -6,19 +6,22 @@ from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from . import renamed
-from .access_lists import AccessList
-from .addresses import IP, UNSPECIFIED6, Mac, endpoint, to_any, to_any_network, to_ip
+from .access_lists import AccessList, AccessList6
+from .addresses import (IP, UNSPECIFIED6, Mac, endpoint, to_any, to_any_network, to_interface6, to_ip, to_ip6,
+                        to_network6)
 from .bridge import Bridge
 from .channels import MAX_CHANNELS
 from .clock import Clock
 from .discovery import Discovery
 from .duties import Duties
+from .files import FileSystem
 from .errors import (SpectreError, ConfigurationError, DeviceNotAttachedError, DnsError, InterfaceError,
                      NameNotFoundError, NetworkError, NoFreeInterfaceError, PacketDecodeError, PacketError,
                      SignInError,                     TcpTimeoutError, TransportError, UnknownInterfaceError, WirelessError)
 from .events import Event
 from .ipsec import Ike, simple_tunnel
 from .interfaces import Interface, Loopback, Null, Port, PortChannel, SubInterface, Svi, full_name
+from .packets.dhcp6 import Dhcp6Message
 from .packets import DhcpMessage, DnsRecord, Ethernet, UdpDatagram
 from .packets.ppp import ETH_PPPOE, ETH_PPPOE_DATA, is_serial
 from .packets.lacp import ETH_SLOW, SLOW_MAC
@@ -27,9 +30,11 @@ from .nat import RouterGate
 from .bgp import Bgp
 from .fronts import front_for
 from .logins import Logins
+from .copying import FileSession, RouterFiles, sign_in
 from .remote import Doors, RemoteTerminal
 from .gateways import Gateways
 from .ospf import Ospf
+from .ospf3 import Ospf3
 from .policy import Policy
 from .pppoe import Dialer, Lines, VirtualTemplate
 from .port_security import PortSecurity
@@ -39,6 +44,7 @@ from .serial_line import SerialPort
 from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, Resolver
 from .services.dns import reverse_name
 from .services.dhcp import relay
+from .services.dhcp6 import MONTH, WEEK, Dhcp6Client, Dhcp6Pool, Dhcp6Server
 from .services.radius import RadiusServer
 from .services.tacacs import TacacsServer
 from .services.printing import print_document
@@ -68,10 +74,12 @@ class Device(Duties):
 
     kind = "device"
     command_line = False  # whether people can sign in to it
+    copies: tuple[str, ...] = ()  # how files can be copied over SSH: "sftp", "scp"
     adapter = True  # has its own plug
     power_class = 0  # 1 to 4 for devices that can run on power from their cable (see power.py)
     watts = 0.0  # what it really uses
     dhcp_wait = 0.0  # seconds to wait for word from the switch before asking for an address
+    follows_dhcp6 = True  # asks a DHCPv6 server when a router says so
     ipv6 = False  # gives itself IPv6 addresses and follows routers, as computers do
     shared = False  # True for hubs, where everyone takes turns on one cable
     forwarding = False
@@ -104,6 +112,9 @@ class Device(Duties):
         self.resolver = Resolver(self)
         self.dhcp_clients: dict[str, DhcpClient] = {}
         self.dhcp_server: DhcpServer | None = None
+        self.dhcp6_clients: dict[str, Dhcp6Client] = {}
+        self.dhcp6_server: Dhcp6Server | None = None
+        self.local_pools6: dict[str, tuple[IPv6Network, int]] = {}  # networks to give away, and the size of each part
         self.dns_server: DnsServer | None = None
         self.call_server: CallServer | None = None
         self.radius_server: RadiusServer | None = None
@@ -250,11 +261,84 @@ class Device(Duties):
     def address_bound(self, iface: Interface, lease: DhcpMessage) -> None:
         """DHCP gave an interface its address, or renewed it."""
 
+    def dhcp6_bound(self, iface: Interface, lease: Dhcp6Message) -> None:
+        """A DHCPv6 server answered."""
+
     def addresses_changed(self) -> None:
         """An interface gained or lost an address, or went up or down."""
 
     def routes_changed(self) -> None:
         """The routing table is not what it was."""
+
+    def hears_dhcp6(self, iface: Interface) -> bool:
+        """Whether DHCPv6 questions on this interface are for us, as a server or a relay."""
+        server = self.dhcp6_server
+        return bool(iface.v6.relays) or server is not None and (server.everywhere or iface.name in server.interfaces)
+
+    def router_advised(self, iface: Interface, managed: bool, other: bool) -> None:
+        """A router said whether to ask a DHCPv6 server for an address, or for other settings only."""
+        client = self.dhcp6_clients.get(iface.name)
+        if not self.follows_dhcp6 or client and not client.hinted:
+            return
+        if client and not (managed or other):
+            del self.dhcp6_clients[iface.name]
+            client.stop()
+        elif (managed or other) and (not client or client.address != managed):
+            client = client or Dhcp6Client(self, iface)
+            client.address, client.hinted = managed, True
+            self.dhcp6_clients[iface.name] = client
+            client.start()
+
+    def ask_dhcp6(self, interface: str, address: bool = True, prefix: str = "", rapid: bool = False) -> Dhcp6Client:
+        """Ask a DHCPv6 server for an address on an interface, for a network under the name ``prefix``, or for both.
+
+        Other interfaces can then have a part of that network, with ``use_prefix``.
+        """
+        iface = self.interface(interface)
+        if isinstance(iface, Port) and iface.switched:
+            raise InterfaceError(f"{iface.name} is a switch port",
+                                 hint="Use a VLAN interface, or a routed port.")
+        client = self.dhcp6_clients.get(iface.name)
+        if client:
+            client.stop()
+        else:
+            client = self.dhcp6_clients[iface.name] = Dhcp6Client(self, iface)
+        client.address, client.prefix, client.rapid, client.hinted = address, prefix, rapid, False
+        if address or prefix:
+            self.stack.v6.set_enabled(iface, True) if not iface.v6.active else client.start()
+        else:
+            del self.dhcp6_clients[iface.name]
+        return client
+
+    def use_prefix(self, interface: str, prefix: str, address: str = "::1/64") -> None:
+        """Give an interface a part of a network that DHCPv6 will give us. "::5:0:0:0:1/64" takes the fifth /64."""
+        iface = self.interface(interface)
+        iface.v6.from_prefix.append((prefix, to_interface6(address)))
+        self.stack.v6.split_prefixes(iface)
+
+    def serve_dhcp6(self, network: str | None = None, dns: "str | list[str] | None" = None, *, name: str = "LAN",
+                    domain: str = "", lease: int = MONTH, prefixes: str | None = None, size: int = 56,
+                    tftp: "str | list[str] | None" = None) -> Dhcp6Server:
+        """Start a DHCPv6 server on every interface, with a first pool when ``network`` or ``prefixes`` is given.
+
+        ``prefixes`` is a big network, of which every router that asks gets a part with ``size`` bits for itself.
+        Devices only ask once a router advertises that they should. ``tftp`` tells phones where to go.
+        """
+        if not self.dhcp6_server:
+            self.dhcp6_server = Dhcp6Server(self)
+        self.dhcp6_server.everywhere = True
+        if network or prefixes:
+            servers = [dns] if isinstance(dns, str) else dns or []
+            pool = Dhcp6Pool(name, to_network6(network) if network else None, tuple(map(to_ip6, servers)), domain,
+                             lease, min(WEEK, lease), name if prefixes else "",
+                             tuple(map(to_ip6, [tftp] if isinstance(tftp, str) else tftp or [])))
+            if prefixes:
+                whole = to_network6(prefixes)
+                if not whole.prefixlen <= size <= 128:
+                    raise ConfigurationError(f"{whole} has no parts of /{size}")
+                self.local_pools6[name] = whole, size
+            self.dhcp6_server.pools[name] = pool
+        return self.dhcp6_server
 
     def relay_dhcp(self, datagram: UdpDatagram, packet: Any, iface: Interface | None) -> bool:
         """Pass a DHCP message on to a server elsewhere. True when that was all there was to do with it."""
@@ -296,6 +380,8 @@ class Device(Duties):
             self.stack.reset()
             for client in self.dhcp_clients.values():
                 client.stop(release=False)
+            if self.dhcp6_server:
+                self.dhcp6_server.reset()
             if self.radius_server:
                 self.radius_server.reset()
             self.resolver.cache.clear()
@@ -343,7 +429,7 @@ class Device(Duties):
     def add_ip6(self, interface: str, address: str = "auto") -> None:
         """Give an interface an IPv6 address, such as "2001:db8::10/64". It may have several.
 
-        "auto" follows what routers advertise, which PCs do from the start.
+        "auto" follows what routers advertise, which PCs do from the start. "dhcp" asks a DHCPv6 server.
         """
         iface = self.interface(interface)
         if isinstance(iface, Port) and iface.switched:
@@ -351,6 +437,8 @@ class Device(Duties):
                                  hint="Put the address on a VLAN interface, or use a routed port.")
         if address == "auto":
             self.stack.v6.set_autoconf(iface, True)
+        elif address == "dhcp":
+            self.ask_dhcp6(iface.name)
         else:
             self.stack.v6.add_address(iface, address)
 
@@ -358,6 +446,10 @@ class Device(Duties):
         """Take away one IPv6 address, or with no address switch IPv6 off on that interface."""
         iface = self.interface(interface)
         if address is None:
+            client = self.dhcp6_clients.pop(iface.name, None)
+            if client:
+                client.stop()
+            iface.v6.from_prefix.clear()
             iface.v6.enabled = False
             self.stack.v6.set_autoconf(iface, False)
         self.stack.v6.remove_address(iface, address)
@@ -530,6 +622,13 @@ class Device(Duties):
         session.read()
         return session
 
+    def sftp(self, target: "str | IP", user: str, password: str = "", *, port: int = 22) -> FileSession:
+        """Work with the files of another computer: ``read(path)``, ``write(path, data)``, ``list(path)`` and more.
+
+        Raises SignInError for a wrong password, or when there is no SFTP over there.
+        """
+        return FileSession(sign_in(self, self.resolve(target), user, password, port, subsystem="sftp"))
+
     def telnet(self, target: "str | IP", port: int = 23) -> RemoteTerminal:
         """Open a Telnet session. Names and passwords are typed with ``execute``, as a person would."""
         session = RemoteTerminal(self, self.resolve(target), "telnet", port=port)
@@ -679,6 +778,7 @@ class PC(Device):
 
     kind = "pc"
     ipv6 = True
+    copies = ("sftp", "scp")
 
     @renamed.settings(interfaces="ports")
     def __init__(self, name: str, ip: str | None = None, gateway: str | None = None,
@@ -782,11 +882,17 @@ class PC(Device):
         from .terminal import HostTerminal
         return HostTerminal(self)
 
+    @property
+    def shelf(self) -> FileSystem:
+        """What others can copy from and to."""
+        return self.files
+
 
 class CiscoDevice(Device):
     """Anything configured through a network vendor's command line: Cisco's, unless ``os`` says otherwise."""
 
     os = "ios"
+    follows_dhcp6 = False
     command_line = True
     battery = False
     introduction: tuple[str, tuple[str, ...]] = ("SIM", ())  # platform and capabilities, for CDP and LLDP
@@ -803,8 +909,11 @@ class CiscoDevice(Device):
                                    lldp=style.lldp)
         self.excluded_dhcp: list[tuple[IPv4Address, IPv4Address]] = []
         self.startup_config: str | None = None
+        self.shelf = RouterFiles(self)  # both configurations and the flash memory
         self.access_lists: dict[str, AccessList] = {}
+        self.access_lists6: dict[str, AccessList6] = {}
         self.ospf: Ospf | None = None
+        self.ospf6: Ospf3 | None = None
         self.bgp: Bgp | None = None
         self.ike: Ike | None = None  # the keys of its VPN tunnels
         self.gateways = Gateways(self)
@@ -823,6 +932,10 @@ class CiscoDevice(Device):
 
     def add_route(self, network: str, via: str, distance: int | None = None) -> None:
         super().add_route(network, via, self.style.static if distance is None else distance)
+
+    @property
+    def copies(self) -> "tuple[str, ...]":  # type: ignore[override]
+        return ("scp",) if self.logins.scp else ()
 
     def _only_ios(self, what: str) -> None:
         if self.os != "ios":
@@ -854,8 +967,9 @@ class CiscoDevice(Device):
         return version(self).split("\n")[0]
 
     def addresses_changed(self) -> None:
-        if self.ospf:
-            self.ospf.sync()
+        for process in (self.ospf, self.ospf6):
+            if process:
+                process.sync()
         self.gateways.sync()
         if self.bgp:
             self.bgp.sync()
@@ -865,10 +979,9 @@ class CiscoDevice(Device):
         if self.network and not self._checking and any(isinstance(i, Tunnel) for i in self.interfaces.values()):
             self._checking = True
             self.clock.after(0, self._check_tunnels)
-        if self.ospf:
-            self.ospf.routes_changed()
-        if self.bgp:
-            self.bgp.routes_changed()
+        for process in (self.ospf, self.ospf6, self.bgp):
+            if process:
+                process.routes_changed()
 
     def _check_tunnels(self) -> None:
         self._checking = False
@@ -877,7 +990,7 @@ class CiscoDevice(Device):
                 iface.check()
 
     def power_off(self) -> None:
-        for process in (self.ospf, self.bgp):
+        for process in (self.ospf, self.ospf6, self.bgp):
             if process:
                 process.reset()
         self.gateways.reset()

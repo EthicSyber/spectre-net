@@ -86,8 +86,8 @@ class IPv6:
                 for start in range(0, len(self.payload), step)]
 
 
-def _pseudo(src: IPv6Address, dst: IPv6Address, size: int) -> bytes:
-    return src.packed + dst.packed + struct.pack("!II", size, ICMP6)
+def pseudo_header(src: IPv6Address, dst: IPv6Address, size: int, proto: int = ICMP6) -> bytes:
+    return src.packed + dst.packed + struct.pack("!II", size, proto)
 
 
 @dataclass(frozen=True)
@@ -124,12 +124,12 @@ class Icmp6:
 
     def encode(self, src: IPv6Address, dst: IPv6Address) -> bytes:
         data = pack("ICMPv6", "!BBHHH", self.type, self.code, 0, self.ident, self.seq) + self.payload
-        return data[:2] + struct.pack("!H", checksum(_pseudo(src, dst, len(data)) + data)) + data[4:]
+        return data[:2] + struct.pack("!H", checksum(pseudo_header(src, dst, len(data)) + data)) + data[4:]
 
     @classmethod
     def decode(cls, data: bytes, src: IPv6Address, dst: IPv6Address) -> "Icmp6":
         need("ICMPv6", data, 8)
-        if checksum(_pseudo(src, dst, len(data)) + data):
+        if checksum(pseudo_header(src, dst, len(data)) + data):
             raise ChecksumError("ICMPv6: checksum mismatch")
         kind, code, _, ident, seq = struct.unpack("!BBHHH", data[:8])
         return cls(kind, code, ident, seq, data[8:])

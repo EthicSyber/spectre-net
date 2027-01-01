@@ -4,9 +4,9 @@ from __future__ import annotations
 import re
 import struct
 from dataclasses import dataclass
-from ipaddress import IPv4Address
 from typing import TYPE_CHECKING
 
+from ..addresses import IP
 from ..clock import Timer
 from ..errors import SpectreError, ConfigurationError, TcpTimeoutError
 from ..tcp import TcpConnection
@@ -39,7 +39,7 @@ class RtspServer:
         device.stack.tcp.listen(PORT, self._accept)
 
     @property
-    def viewers(self) -> list[IPv4Address]:
+    def viewers(self) -> list[IP]:
         return [s.conn.remote[0] for s in self.sessions.values() if s.playing]
 
     def _accept(self, conn: TcpConnection) -> None:
@@ -144,7 +144,7 @@ class StreamResult:
 
 def watch(device: "Device", url: str, seconds: float) -> StreamResult:
     """Play a camera's stream for some simulated seconds."""
-    match = re.fullmatch(r"(?:rtsp://)?([^/:]+)(?::(\d{1,5}))?(/.*)?", url)
+    match = re.fullmatch(r"(?:rtsp://)?([^/:\[\]]+|\[[^/\[\]]+\])(?::(\d{1,5}))?(/.*)?", url)
     if not match:
         raise ConfigurationError(f"{url!r} is not an rtsp:// address")
     if not 0 < seconds <= 3600:
@@ -164,7 +164,7 @@ def watch(device: "Device", url: str, seconds: float) -> StreamResult:
             state["jitter"] += (abs(transit - state["transit"]) - state["jitter"]) / 16
         state["transit"] = transit
 
-    conn = device.tcp_connect(match.group(1), int(match.group(2) or PORT))
+    conn = device.tcp_connect(match.group(1).strip("[]"), int(match.group(2) or PORT))
     socket = device.stack.udp_open(0, arrived)
     cseq = 0
 

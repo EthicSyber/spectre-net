@@ -21,6 +21,10 @@ The comparison ran on Ubuntu 24.04 on 31 December 2026, with the versions that U
 | LLDP and CDP version 2 | lldpd 1.0.18 | each side lists the other |
 | OSPF | FRRouting 8.4 | who leads the segment, every entry and checksum of the database, costs, stub areas, routes from outside, a cable that breaks |
 | BGP | FRRouting | neighbours inside and outside, 4-byte numbers, which route wins and why |
+| OSPF version 3 | FRRouting | who leads the segment, every entry and checksum of the database, routes from outside, a network that changes |
+| BGP for IPv6 | FRRouting | neighbours inside and outside, routes both ways |
+| DHCPv6 | ISC dhclient, dnsmasq | addresses and lent networks from our router, addresses for our PC and router, our relay in front of a real server |
+| IPv6 access lists and the home router | curl, netcat and ping on Linux | what passes, and what a refusal looks like to the sender |
 | VRRP | keepalived 2.2 | who holds the shared address, and the takeover |
 | DHCP | dnsmasq 2.91 and ISC dhclient | our PCs with a real server, a real client with our server |
 | DNS | dig, nslookup, host, dnsmasq | names, addresses, unknown types, long answers over TCP |
@@ -28,6 +32,7 @@ The comparison ran on Ubuntu 24.04 on 31 December 2026, with the versions that U
 | Logs (syslog) and SNMP | rsyslog, Net-SNMP | reading, walking and setting values, versions 1 and 2c |
 | Company Wi-Fi logins (RADIUS, EAP-pwd) | FreeRADIUS 3.2, eapol_test 2.10 | right and wrong passwords, from both sides |
 | SSH | OpenSSH 9.6 | password and key, a single command and a whole session, host keys and their fingerprints, from both sides |
+| Copying (SFTP and SCP, the newer and the older way) | OpenSSH | files, whole folders and mistakes, from both sides, with PCs and routers |
 | Telnet | GNU inetutils 2.5 | client and server |
 | Logins for routers and switches (RADIUS) | FreeRADIUS 3.2, radclient | right and wrong passwords, long ones, and the privilege level, from both sides |
 | TACACS+ | the Perl client Authen::TacacsPlus | right and wrong passwords at our server |
@@ -89,7 +94,7 @@ Nobody has compared these with the real thing. They follow standards, public man
 * Radio: ranges, walls, speeds, roaming, WPA2 and WPA3 between a real card and ours, and CAPWAP.
 * PPP, PPPoE, serial lines, GRE, modems, mobile networks, and the times and distances on the simulated internet.
 * RAID rebuild times, printers, phones beyond the calls above, and the monitoring pages.
-* Two checks for IPv6 need a computer that has IPv6. They pass on GitHub.
+* Asking a real server for a whole IPv6 network: no free one in Ubuntu's list was at hand, so only ours lent us one.
 * There is no simulated Mac, so there is nothing to compare with macOS.
 
 ## Run it yourself

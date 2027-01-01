@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field, replace
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Network
 from typing import TYPE_CHECKING, Any
 
 from .access_lists import AccessList
@@ -17,9 +17,10 @@ from .addresses import LIMITED_BROADCAST
 from .connections import Connection, Connections
 from .devices import Router
 from .errors import ConfigurationError, InterfaceError, NoRouteError
-from .flows import ACK, PROTOCOLS, SYN, Endpoint, Flow, Gate, flow_of, is_error, rewrite, tcp_flags
+from .flows import (ACK, ECHOES, PROTOCOLS, SYN, Endpoint, Flow, Gate, flow_of, is_discovery, is_error, rewrite,
+                    tcp_flags)
 from .interfaces import Interface, Port
-from .packets import ICMP, TCP, IPv4
+from .packets import ICMP, ICMP6, TCP, Icmp6, IPv4, IPv6
 from .packets.syslog import LOCAL4
 from .renamed import settings
 from .services import DhcpPool
@@ -48,7 +49,7 @@ class Translate:
 @dataclass
 class NetworkObject:
     name: str
-    network: IPv4Network | None = None
+    network: "IPv4Network | IPv6Network | None" = None
     description: str = ""
     translate: Translate | None = None
 
@@ -81,6 +82,10 @@ def _address(end: Endpoint) -> str:
 
 
 class FirewallGate(Gate):
+    """Judges every new conversation by the rules, over IPv4 and IPv6 alike. Only IPv4 addresses are translated."""
+
+    both = True
+
     def __init__(self, device: "Firewall") -> None:
         self.device = device
         self.connections = Connections(device, dict(TIMEOUTS))
@@ -88,7 +93,7 @@ class FirewallGate(Gate):
     # --- addresses ---------------------------------------------------------
     def _translations(self) -> list[tuple[NetworkObject, Translate]]:
         """Static before dynamic, then the most specific first."""
-        found = [(o, o.translate) for o in self.device.objects.values() if o.translate and o.network]
+        found = [(o, o.translate) for o in self.device.objects.values() if o.translate and o.network and o.network.version == 4]
         return sorted(found, key=lambda e: (not e[1].static, -e[0].network.prefixlen, int(e[0].network[0])))
 
     def _mapped_base(self, translate: Translate) -> IPv4Address | None:
@@ -103,7 +108,7 @@ class FirewallGate(Gate):
 
     def _unmap(self, flow: Flow, zone: str) -> tuple[Endpoint, NetworkObject] | None:
         """Where a packet for a published address really goes."""
-        for thing, how in self._translations():
+        for thing, how in self._translations() if flow.dst[0].version == 4 else ():
             base = self._mapped_base(how)
             if not how.static or base is None or how.mapped_zone not in ("any", zone):
                 continue
@@ -171,7 +176,11 @@ class FirewallGate(Gate):
             return False, text, ""
         return True, text, ""
 
-    def judge(self, packet: IPv4, iface: Interface) -> Verdict:
+    def _own(self, iface: Interface, version: int) -> list[Any]:
+        """The firewall's own addresses on this side."""
+        return [iface.ip] if version == 4 else [a.ip for a in self.device.stack.v6.usable(iface)]
+
+    def judge(self, packet: Any, iface: Interface) -> Verdict:
         """Decide about the first packet of a conversation."""
         verdict, flow = Verdict(), flow_of(packet)
         if not iface.zone:
@@ -180,9 +189,9 @@ class FirewallGate(Gate):
         verdict.server_out = published[0] if published else flow.dst
         if not published and self.device.stack.is_local(packet.dst):
             verdict.for_itself = True
-            if packet.dst != iface.ip:
+            if packet.dst not in self._own(iface, packet.dst.version):
                 return verdict.deny("ROUTE-LOOKUP", "far-side", "this address is on the far side of the firewall")
-            if packet.proto != ICMP and flow.dst[1] not in self.device.stack.ports_in_use(packet.proto):
+            if packet.proto not in ECHOES and flow.dst[1] not in self.device.stack.ports_in_use(packet.proto):
                 return verdict.deny("ACCESS-LIST", "discarded", "the firewall does not offer this service")
             way = {22: "ssh", 23: "telnet"}.get(flow.dst[1]) if packet.proto == TCP else None
             if way and not self.device.admits(way, packet.src):
@@ -194,7 +203,7 @@ class FirewallGate(Gate):
             verdict.step("UN-NAT", f"object network {published[1].name}",
                          f"Untranslate {_address(flow.dst)} to {_address(verdict.server_out)}")
         try:
-            out, hop = self.device.stack.lookup(verdict.server_out[0])
+            out, hop = self.device.stack.table(packet.dst.version).lookup(verdict.server_out[0])
         except NoRouteError:
             return verdict.deny("ROUTE-LOOKUP", "no-route", "no route")
         verdict.out = out
@@ -213,15 +222,26 @@ class FirewallGate(Gate):
             verdict.step("NAT", f"object network {used.name}",
                          f"{'Static' if used.translate.static else 'Dynamic'} translate {_address(flow.src)} to "
                          f"{_address(verdict.client_out)}")
-        if packet.proto == ICMP and self.device.inspect_icmp:
+        if packet.proto in ECHOES and self.device.inspect_icmp:
             verdict.step("INSPECT", "policy-map global_policy\n class inspection_default\n  inspect icmp")
         return verdict
 
     # --- packets -----------------------------------------------------------
-    def arriving(self, packet: IPv4, iface: Interface) -> IPv4 | None:
+    def _for_all(self, packet: IPv6, iface: Interface) -> IPv6 | None:
+        """IPv6 needs its neighbours and routers, and asks for them in groups."""
+        if is_discovery(packet) or iface.zone and packet.proto != ICMP6 and packet.dst.is_multicast \
+                and flow_of(packet).dst[1] in self.device.stack.ports_in_use(packet.proto):
+            return packet
+        self.device.stack.drop("the firewall ignores broadcasts", packet)
+        return None
+
+    def arriving(self, packet: Any, iface: Interface) -> Any:
+        six = packet.src.version == 6
+        if six and (packet.dst.is_multicast or is_discovery(packet)):
+            return self._for_all(packet, iface)
         network = iface.address.network if iface.address else None
-        if packet.dst == LIMITED_BROADCAST or packet.dst.is_multicast or network and network.prefixlen < 31 \
-                and packet.dst == network.broadcast_address:
+        if not six and (packet.dst == LIMITED_BROADCAST or packet.dst.is_multicast or network and network.prefixlen < 31 \
+                and packet.dst == network.broadcast_address):
             if iface.zone and packet.proto != ICMP \
                     and flow_of(packet).dst[1] in self.device.stack.ports_in_use(packet.proto):
                 return packet
@@ -240,7 +260,7 @@ class FirewallGate(Gate):
                 self.device.stack.drop("this connection belongs to another interface", packet)
                 return None
             after = self.connections.carry(conn, packet, forward)
-            if conn.proto == ICMP and not forward and not self.device.inspect_icmp:
+            if conn.proto in ECHOES and not forward and not self.device.inspect_icmp:
                 # without inspection the firewall does not recognise a reply as one
                 return after if self._stateless(packet, after, iface) else None
             return after
@@ -254,13 +274,13 @@ class FirewallGate(Gate):
                                     verdict.out.zone)
         return self.connections.carry(conn, packet, True)
 
-    def _error(self, packet: IPv4, iface: Interface) -> IPv4 | None:
+    def _error(self, packet: Any, iface: Interface) -> Any:
         found = self.connections.find_error(packet)
         if found:
             after = self.connections.carry_error(found[0], packet, found[1])
-            if self.device.inspect_icmp:
-                return after
-        elif packet.dst == iface.ip:
+            if self.device.inspect_icmp or packet.proto == ICMP6 and packet.payload[0] == Icmp6.TOO_BIG:
+                return after  # without the latter nothing big would ever arrive over IPv6
+        elif packet.dst in self._own(iface, packet.dst.version):
             return packet  # about something the firewall itself sent
         else:
             after = packet
@@ -270,7 +290,7 @@ class FirewallGate(Gate):
         """Judge one packet by the rules alone."""
         verdict = Verdict(server_out=(after.dst, 0))
         try:
-            verdict.out = self.device.stack.lookup(after.dst)[0]
+            verdict.out = self.device.stack.table(after.dst.version).lookup(after.dst)[0]
         except NoRouteError:
             verdict.deny("ROUTE-LOOKUP", "no-route", "no route")
         else:
@@ -290,7 +310,7 @@ class FirewallGate(Gate):
             text = f"%ASA-6-106015: Deny TCP (no connection) from {src} to {dst} flags {flags}  " \
                    f"on interface {iface.zone}"
         elif verdict.code == "acl" and verdict.access_list:
-            icmp = packet.proto == ICMP
+            icmp = packet.proto in ECHOES
             target = verdict.server_out
             text = (f"%ASA-4-106023: Deny {name} src {iface.zone}:{packet.src if icmp else src} dst "
                     f"{verdict.out.zone}:{target[0] if icmp else _address(target)}"
@@ -299,8 +319,8 @@ class FirewallGate(Gate):
         elif verdict.code == "acl" and packet.proto == TCP:
             text = f"%ASA-2-106001: Inbound TCP connection denied from {src} to {dst} flags {flags}  " \
                    f"on interface {iface.zone}"
-        elif verdict.code == "acl" and packet.proto == ICMP:
-            text = (f"%ASA-3-106014: Deny inbound icmp src {iface.zone}:{packet.src} dst "
+        elif verdict.code == "acl" and packet.proto in ECHOES:
+            text = (f"%ASA-3-106014: Deny inbound {name} src {iface.zone}:{packet.src} dst "
                     f"{verdict.out.zone}:{packet.dst} "
                     f"(type {packet.payload[0]}, code {packet.payload[1]})")
         elif verdict.code == "acl":
@@ -332,6 +352,7 @@ class Firewall(Router):
         super().__init__(name, ports)
         self.discovery = None  # a firewall does not introduce itself to the neighbours
         self.stack.gate = self.gate = FirewallGate(self)
+        self.stack.v6.forwarding = True
         self.stack.decrement_ttl = False  # and it does not show up in a traceroute
         self.objects: dict[str, NetworkObject] = {}
         self.same_security_inter = self.same_security_intra = False
@@ -341,7 +362,7 @@ class Firewall(Router):
         self.dhcp_enabled: set[str] = set()
         self.messages: deque[tuple[float, str]] = deque(maxlen=500)
         self.journal.facility = LOCAL4
-        self.managers: list[tuple[str, IPv4Network, str]] = []  # "ssh" or "telnet", from which network, in which zone
+        self.managers: list[tuple[str, Any, str]] = []  # "ssh" or "telnet", from which network, in which zone
         self.checked: set[str] = set()  # the ways in that look at the accounts
 
     def attached(self) -> None:
@@ -369,7 +390,7 @@ class Firewall(Router):
     def admits(self, how: str, ip: IPv4Address) -> bool:
         """Whether this address may manage the firewall this way."""
         try:
-            zone = self.stack.lookup(ip)[0].zone
+            zone = self.stack.table(ip.version).lookup(ip)[0].zone
         except NoRouteError:
             return False
         return any(way == how and ip in network and name == zone for way, network, name in self.managers)
@@ -420,6 +441,7 @@ class Firewall(Router):
             iface.access_in = iface.access_out = ""
             self.stack.static_routes = [r for r in self.stack.static_routes
                                         if r.interface is not iface or r.source != "S"]
+            self.stack.v6.static_routes = [r for r in self.stack.v6.static_routes if r.interface is not iface]
         self.update_dhcp()
 
     def remove_interface(self, name: str) -> None:
@@ -431,7 +453,7 @@ class Firewall(Router):
     def access_list(self, name: str) -> AccessList:
         return self.access_lists.setdefault(name, AccessList(name))
 
-    def network_of(self, name: str) -> IPv4Network | None:
+    def network_of(self, name: str) -> "IPv4Network | IPv6Network | None":
         return self.objects[name].network if name in self.objects else None
 
     def update_dhcp(self) -> None:
@@ -484,8 +506,8 @@ class Firewall(Router):
             return
         way, first, second = self._ends(event)
         name = PROTOCOLS.get(event.proto, str(event.proto)).upper()
-        if event.proto == ICMP:
-            self.log(f"%ASA-6-302020: Built {way} ICMP connection for faddr {_address(event.server)} gaddr "
+        if event.proto in ECHOES:
+            self.log(f"%ASA-6-302020: Built {way} {'ICMP' if event.proto == ICMP else 'ICMPv6'} connection for faddr {_address(event.server)} gaddr "
                      f"{_address(event.client_out)} laddr {_address(event.client)}")
         else:
             code = "302013" if event.proto == TCP else "302015"
@@ -496,8 +518,8 @@ class Firewall(Router):
             return
         _, first, second = self._ends(event)
         name = PROTOCOLS.get(event.proto, str(event.proto)).upper()
-        if event.proto == ICMP:
-            self.log(f"%ASA-6-302021: Teardown ICMP connection for faddr {_address(event.server)} gaddr "
+        if event.proto in ECHOES:
+            self.log(f"%ASA-6-302021: Teardown {'ICMP' if event.proto == ICMP else 'ICMPv6'} connection for faddr {_address(event.server)} gaddr "
                      f"{_address(event.client_out)} laddr {_address(event.client)}")
             return
         inside_client = first.startswith(event.out_interface + ":")

@@ -31,7 +31,7 @@ def vlan_ranges(vlans: Iterable[int]) -> str:
 
 def running_config(device: "CiscoDevice", access: bool = True) -> str:
     from . import access as who
-    from . import ipv6, monitoring, routing, vpn, wan, wireless
+    from . import dhcp6, ipv6, monitoring, routing, vpn, wan, wireless
     lines = ["!", "version 15.2", "!", f"hostname {device.hostname}", "!"]
     lines += who.running(device) if access else []
     bridge = getattr(device, "bridge", None)
@@ -68,6 +68,7 @@ def running_config(device: "CiscoDevice", access: bool = True) -> str:
             if pool.lease != 86400:
                 days, rest = divmod(pool.lease, 86400)
                 lines.append(f" lease {days} {rest // 3600} {rest % 3600 // 60}")
+    lines += dhcp6.running(device)
     for name, on in (("CDP", device.style.cdp), ("LLDP", device.style.lldp)):
         if device.discovery.running[name] != on:
             lines.append(f"{'no ' if on else ''}{name.lower()} run")
@@ -124,7 +125,7 @@ def running_config(device: "CiscoDevice", access: bool = True) -> str:
     lines += routing.running(device)
     if bridge:
         lines += _late(device)
-    return "\n".join([*lines, *_nat(device), *_access_lists(device), *monitoring.running(device),
+    return "\n".join([*lines, *_nat(device), *_access_lists(device), *ipv6.running_lists(device), *monitoring.running(device),
                       *(who.running_end(device, always=device.os == "ios") if access else []), "!", "end"])
 
 
@@ -161,7 +162,7 @@ def _access_lists(device: "CiscoDevice") -> list[str]:
 
 
 def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
-    from . import ipv6, routing, vpn, wan, wireless
+    from . import dhcp6, ipv6, routing, vpn, wan, wireless
     out = []
     if iface.description:
         out.append(f"description {iface.description}")
@@ -203,7 +204,7 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
             out.append(f"ip address {iface.ip} {iface.address.netmask}")
         elif not getattr(iface, "unnumbered", None):
             out.append("no ip address")
-        out += ipv6.running_interface(iface) + wan.running_interface(device, iface) + routing.running_interface(iface)
+        out += ipv6.running_interface(iface) + dhcp6.running_interface(device, iface) + wan.running_interface(device, iface) + routing.running_interface(iface)
         out += [f"ip access-group {name} {way}" for name, way in ((iface.access_in, "in"), (iface.access_out, "out"))
                 if name]
         if iface.nat:

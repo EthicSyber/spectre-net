@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import struct
 from ipaddress import IPv4Address
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..clock import Timer
 from ..errors import SpectreError
@@ -24,6 +24,7 @@ class TftpServer:
 
     def __init__(self, device: "Device", find: "Callable[[str], bytes | None]", store: "Store | None" = None) -> None:
         self.device, self.find, self.store = device, find, store
+        self.client: Any = None  # who is asking just now
         self._socket = device.stack.udp_open(PORT, self._asked)
 
     def close(self) -> None:
@@ -38,6 +39,7 @@ class TftpServer:
             self.device.emit("tftp.stored", file=name, client=src, stored=self.store is not None)
             _Receiver(self.device, src, sport, name, self.store)
             return
+        self.client = src
         found = self.find(name)
         self.device.emit("tftp.request", file=name, client=src, found=found is not None)
         _Sender(self.device, src, sport, found)

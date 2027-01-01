@@ -107,6 +107,8 @@ class Rulebook:
 class FlowGate(RouterGate):
     """Follows conversations through a router whose vendor writes its rules that way."""
 
+    both = False  # these vendors' rules for IPv6 are not simulated
+
     def __init__(self, device: "Device") -> None:
         super().__init__(device)
         self.connections = Connections(device, dict(TIMEOUTS))

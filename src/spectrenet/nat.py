@@ -4,13 +4,13 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from ipaddress import IPv4Address
-from typing import TYPE_CHECKING, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 from .access_lists import AccessList, describe
 from .errors import ConfigurationError
 from .flows import FIN, RST, SYN, Endpoint, Flow, Gate, flow_of, is_error, is_request, pick_port, \
     quoted_flow, rewrite, rewrite_error, tcp_flags
-from .packets import ICMP, TCP, UDP, Icmp, IPv4
+from .packets import ICMP, TCP, UDP, Icmp, Icmp6, IPv4
 
 if TYPE_CHECKING:
     from .devices import Device
@@ -314,9 +314,14 @@ class RouterGate(Gate):
         self.device = device
         self.nat = Nat(device)
         self._told: float | None = None
+        self._tokens6, self._told6 = 10.0, 0.0  # IOS sends ten ICMPv6 errors at once, then one every 0.1 seconds
         self._logged: dict[tuple, float] = {}
 
+    both = True
+
     def arriving(self, packet: IPv4, iface: "Interface") -> IPv4 | None:
+        if packet.src.version == 6:
+            return packet if self._allowed6(packet, iface, iface.access_in6, iface) else None
         if iface.access_in and not self._allowed(packet, iface, iface.access_in, iface):
             return None
         if iface.nat != "outside" or not self.nat.configured:
@@ -325,6 +330,8 @@ class RouterGate(Gate):
         return self._settle(packet, self.nat.inward(whole)) if whole else None
 
     def leaving(self, packet: IPv4, came_in: "Interface", iface: "Interface") -> IPv4 | None:
+        if packet.src.version == 6:
+            return packet if self._allowed6(packet, came_in, iface.access_out6, iface) else None
         original = packet
         inside = came_in.nat == "inside" or self.device.os == "eos" and came_in.nat != "outside"
         if inside and iface.nat == "outside" and self.nat.configured:
@@ -356,6 +363,23 @@ class RouterGate(Gate):
             self.device.emit("acl.denied", access_list=name, interface=iface.name, **describe(packet))
             self.device.stack.drop(f"denied by access list {name} on {iface.name}", packet)
             self._refuse(original or packet, came_in)
+        return permitted
+
+    def _allowed6(self, packet: Any, came_in: "Interface", name: str, iface: "Interface") -> bool:
+        access_list = self.device.access_lists6.get(name)
+        if access_list is None or not access_list.rules:
+            return True
+        permitted, rule = access_list.decide(packet)
+        if rule and rule.log:
+            self._log(packet, access_list, permitted)
+        if not permitted:
+            self.device.emit("acl.denied", access_list=name, interface=iface.name, **describe(packet))
+            self.device.stack.drop(f"denied by access list {name} on {iface.name}", packet)
+            now = self.device.clock.now
+            self._tokens6, self._told6 = min(10.0, self._tokens6 + (now - self._told6) * 10), now
+            if self._tokens6 >= 1:
+                self._tokens6 -= 1
+                self.device.stack.v6.send_error(packet, Icmp6(Icmp6.UNREACHABLE, Icmp6.PROHIBITED), None, came_in)
         return permitted
 
     def _refuse(self, packet: IPv4, came_in: "Interface") -> None:

@@ -5,6 +5,7 @@ import re
 from ipaddress import IPv4Address, IPv4Network
 from typing import TYPE_CHECKING, Any, Callable
 
+from ..addresses import IP
 from ..bgp import Bgp, Peer
 from ..errors import InvalidInputError, TerminalError
 from ..gateways import SharedGateway
@@ -12,6 +13,7 @@ from ..interfaces import Interface, full_name
 from ..ospf import Imported, Ospf
 from ..policy import PrefixList, PrefixRule, Step
 from ..tunnels import Tunnel
+from . import routing6
 from . import show_routing as show
 from .vpn import running_tunnel
 from .parser import Command
@@ -46,7 +48,7 @@ def commands(t: "CiscoTerminal") -> dict[str, list[Command]]:
     if d.like not in ROUTED.split(","):
         return {}
     out: dict[str, list[Command]] = {}
-    for part in (_ospf(t), _bgp(t), _policy(t), _gateways(t), _tunnels(t)):
+    for part in (_ospf(t), routing6.commands(t), _bgp(t), _policy(t), _gateways(t), _tunnels(t)):
         for mode, table in part.items():
             out.setdefault(mode, []).extend(table)
     for mode in ("if", "range"):
@@ -54,7 +56,7 @@ def commands(t: "CiscoTerminal") -> dict[str, list[Command]]:
     out["subif"] = out.pop("anyif")
     out["exec"] += out["user"]
     leave = [Command("exit", lambda: t._go("config")), Command("end", lambda: t._go("exec"))]
-    for mode in ("ospf", "bgp", "routemap", "track"):
+    for mode in ("ospf", "ospf6", "bgp", "routemap", "track"):
         out[mode] = leave + out.get(mode, [])
     return out
 
@@ -235,7 +237,7 @@ def _bgp(t: "CiscoTerminal") -> dict[str, list[Command]]:
         return d.bgp
 
     def enter(asn: int) -> None:
-        if not d.stack.forwarding:
+        if not d.stack.forwarding and not d.stack.v6.forwarding:
             raise TerminalError("IP routing not enabled")
         if d.bgp and d.bgp.asn != asn:
             raise TerminalError(f"BGP is already running; AS is {d.bgp.asn}")
@@ -249,7 +251,7 @@ def _bgp(t: "CiscoTerminal") -> dict[str, list[Command]]:
         d.bgp.close()
         d.bgp = None
 
-    def peer(ip: IPv4Address) -> Peer:
+    def peer(ip: IP) -> Peer:
         if ip not in process().peers:
             raise TerminalError("Specify remote-as or peer-group commands first")
         return process().peers[ip]
@@ -264,7 +266,7 @@ def _bgp(t: "CiscoTerminal") -> dict[str, list[Command]]:
         first = int(ip) >> 24
         return IPv4Network((ip, 8 if first < 128 else 16 if first < 192 else 24), strict=False)
 
-    def network(net: IPv4Network, on: bool) -> None:
+    def network(net: Any, on: bool) -> None:
         nets = process().networks
         if on and net not in nets:
             nets.append(net)
@@ -294,41 +296,46 @@ def _bgp(t: "CiscoTerminal") -> dict[str, list[Command]]:
             raise TerminalError("The hold time must be 0 or at least 3 seconds")
         process().keepalive, process().hold = keepalive, hold
 
-    def remove_aggregate(net: IPv4Network) -> None:
+    def remove_aggregate(net: Any) -> None:
         process().aggregates.pop(net, None)
         process().scan()
 
-    def each_setting(name: str, sync: bool = False) -> Callable[[IPv4Address, Any], None]:
-        def change(ip: IPv4Address, new: Any) -> None:
+    def each_setting(name: str, sync: bool = False) -> Callable[[IP, Any], None]:
+        def change(ip: IP, new: Any) -> None:
             setattr(peer(ip), name, new)
             if sync:
                 process().sync()
         return change
 
-    def switch(words: str, name: str, on: Any = True, off: Any = False) -> list[Command]:
-        change = each_setting(name)
-        return [Command(f"neighbor <ip> {words}", lambda ip: change(ip, on)),
-                Command(f"no neighbor <ip> {words}", lambda ip: change(ip, off))]
+    def rule_setting(name: str, version: int) -> Callable[[IP, Any], None]:
+        def change(ip: IP, new: Any) -> None:
+            setattr(peer(ip).rules(version), name, new)
+        return change
 
-    def number(words: str, param: str, name: str, default: Any) -> list[Command]:
-        change = each_setting(name)
-        return [Command(f"neighbor <ip> {words} <{param}>", change),
-                Command(f"no neighbor <ip> {words}", lambda ip: change(ip, default)),
-                Command(f"no neighbor <ip> {words} <{param}>", lambda ip, _: change(ip, default))]
+    def switch(words: str, name: str, version: int) -> list[Command]:
+        change, on, off = rule_setting(name, version), True, False
+        return [Command(f"neighbor <peer> {words}", lambda ip: change(ip, on)),
+                Command(f"no neighbor <peer> {words}", lambda ip: change(ip, off))]
 
-    def neighbor_timers(ip: IPv4Address, keepalive: int | None, hold: int | None) -> None:
+    def number(words: str, param: str, name: str, default: Any, version: int) -> list[Command]:
+        change = rule_setting(name, version)
+        return [Command(f"neighbor <peer> {words} <{param}>", change),
+                Command(f"no neighbor <peer> {words}", lambda ip: change(ip, default)),
+                Command(f"no neighbor <peer> {words} <{param}>", lambda ip, _: change(ip, default))]
+
+    def neighbor_timers(ip: IP, keepalive: int | None, hold: int | None) -> None:
         if hold in (1, 2):
             raise TerminalError("The hold time must be 0 or at least 3 seconds")
         peer(ip).keepalive, peer(ip).hold = keepalive, hold
 
-    def shutdown(ip: IPv4Address, down: bool) -> None:
+    def shutdown(ip: IP, down: bool) -> None:
         process().set_shutdown(peer(ip), down)
 
     def clear(who: str, soft: bool = False) -> None:
         if not d.bgp:
             raise TerminalError("BGP not active")
         peers = d.bgp.peers
-        chosen = [p for p in peers.values() if who in ("*", str(p.ip), str(p.asn))]
+        chosen = [p for p in peers.values() if who.lower() in ("*", str(p.ip), str(p.asn))]
         if not chosen:
             raise TerminalError("No such neighbor")
         d.bgp.clear(chosen, soft)
@@ -344,6 +351,41 @@ def _bgp(t: "CiscoTerminal") -> dict[str, list[Command]]:
         *_both_ways("bgp default local-preference <number>", value("default_local_pref"), 100),
         *_both_ways("maximum-paths <paths>", value("maximum_paths"), 1),
         Command("timers bgp <seconds0> <seconds0>", timers), Command("no timers bgp", lambda: timers(60, 180)),
+        Command("neighbor <peer> remote-as <asn>", lambda ip, asn: process().add_peer(ip, asn) and None),
+        Command("no neighbor <peer>", lambda ip: process().remove_peer(ip)),
+        Command("no neighbor <peer> remote-as <asn>", lambda ip, _: process().remove_peer(ip)),
+        Command("neighbor <peer> description <line>", each_setting("description")),
+        Command("no neighbor <peer> description", lambda ip: setattr(peer(ip), "description", "")),
+        Command("neighbor <peer> shutdown", lambda ip: shutdown(ip, True)),
+        Command("no neighbor <peer> shutdown", lambda ip: shutdown(ip, False)),
+        Command("neighbor <peer> update-source <iface>",
+                lambda ip, name: each_setting("source", True)(ip, d.interface(name))),
+        Command("no neighbor <peer> update-source", lambda ip: each_setting("source", True)(ip, None)),
+        Command("neighbor <peer> ebgp-multihop", lambda ip: each_setting("multihop", True)(ip, 255)),
+        Command("neighbor <peer> ebgp-multihop <distance>", each_setting("multihop", True)),
+        Command("no neighbor <peer> ebgp-multihop", lambda ip: each_setting("multihop", True)(ip, 1)),
+        Command("neighbor <peer> timers <seconds0> <seconds0>", neighbor_timers),
+        Command("no neighbor <peer> timers", lambda ip: neighbor_timers(ip, None, None)),
+    ]
+    sides = [Command(f"address-family {name}{end}", lambda mode=mode: t._go(mode))
+             for name, mode in (("ipv4", "bgp4"), ("ipv6", "bgp6")) for end in ("", " unicast")]
+
+    def family(version: int) -> list[Command]:
+        """What can be set for a neighbour about the routes of one IP version."""
+        out = [Command("neighbor <peer> activate", lambda ip: process().activate(peer(ip), version)),
+               Command("no neighbor <peer> activate", lambda ip: process().activate(peer(ip), version, False)),
+               *switch("next-hop-self", "next_hop_self", version), *switch("route-reflector-client", "client", version),
+               *switch("default-originate", "default_originate", version),
+               *number("weight", "weight", "weight", 0, version)]
+        for words, stem in (("prefix-list", "list"), ("route-map", "map")):
+            for way in ("in", "out"):
+                change = rule_setting(f"{stem}_{way}", version)
+                out += [Command(f"neighbor <peer> {words} <word> {way}", change),
+                        Command(f"no neighbor <peer> {words} <word> {way}",
+                                lambda ip, _, change=change: change(ip, ""))]
+        return out
+
+    four = [
         Command("network <ip>", lambda ip: network(classful(ip), True)),
         Command("network <ip> mask <mask>", lambda ip, m: network(as_network(ip, m), True)),
         Command("no network <ip>", lambda ip: network(classful(ip), False)),
@@ -352,37 +394,37 @@ def _bgp(t: "CiscoTerminal") -> dict[str, list[Command]]:
         Command("aggregate-address <ip> <mask> summary-only",
                 lambda ip, m: process().add_aggregate(as_network(ip, m), True)),
         Command("no aggregate-address <ip> <mask>", lambda ip, m: remove_aggregate(as_network(ip, m))),
-        Command("neighbor <ip> remote-as <asn>", lambda ip, asn: process().add_peer(ip, asn) and None),
-        Command("no neighbor <ip>", lambda ip: process().remove_peer(ip)),
-        Command("no neighbor <ip> remote-as <asn>", lambda ip, _: process().remove_peer(ip)),
-        Command("neighbor <ip> description <line>", each_setting("description")),
-        Command("no neighbor <ip> description", lambda ip: setattr(peer(ip), "description", "")),
-        Command("neighbor <ip> shutdown", lambda ip: shutdown(ip, True)),
-        Command("no neighbor <ip> shutdown", lambda ip: shutdown(ip, False)),
-        Command("neighbor <ip> update-source <iface>",
-                lambda ip, name: each_setting("source", True)(ip, d.interface(name))),
-        Command("no neighbor <ip> update-source", lambda ip: each_setting("source", True)(ip, None)),
-        Command("neighbor <ip> ebgp-multihop", lambda ip: each_setting("multihop", True)(ip, 255)),
-        Command("neighbor <ip> ebgp-multihop <distance>", each_setting("multihop", True)),
-        Command("no neighbor <ip> ebgp-multihop", lambda ip: each_setting("multihop", True)(ip, 1)),
-        *switch("next-hop-self", "next_hop_self"), *switch("route-reflector-client", "client"),
-        *switch("default-originate", "default_originate"), *number("weight", "weight", "weight", 0),
-        Command("neighbor <ip> timers <seconds0> <seconds0>", neighbor_timers),
-        Command("no neighbor <ip> timers", lambda ip: neighbor_timers(ip, None, None)),
-        *(Command(f"{no}neighbor <ip> activate", lambda ip: peer(ip) and None) for no in ("", "no ")),
-        Command("address-family ipv4", lambda: None), Command("address-family ipv4 unicast", lambda: None),
-        Command("exit-address-family", lambda: None),
     ]
-    for words, stem in (("prefix-list", "list"), ("route-map", "map")):
-        for way in ("in", "out"):
-            change = each_setting(f"{stem}_{way}")
-            router += [Command(f"neighbor <ip> {words} <word> {way}", change),
-                       Command(f"no neighbor <ip> {words} <word> {way}", lambda ip, _, change=change: change(ip, ""))]
     for source in BGP_SOURCES:
         name = source.split()[0]
-        router += [Command(f"redistribute {source}", lambda *_, name=name: redistribute(name)),
+        four += [Command(f"redistribute {source}", lambda *_, name=name: redistribute(name)),
                    Command(f"redistribute {source} <line>", lambda *a, name=name: redistribute(name, a[-1])),
                    Command(f"no redistribute {source}", lambda *_, name=name: stop(name))]
+
+    def redistribute6(source: str, text: str = "") -> None:
+        found = _options(text, ("include-connected",), {"metric": (0, 4294967295)})
+        process().redistribute6[source] = found.get("metric"), "include-connected" in found
+        process().scan()
+
+    def stop6(source: str) -> None:
+        process().redistribute6.pop(source, None)
+        process().scan()
+
+    six = [
+        Command("network <net6route>", lambda net: network(net, True)),
+        Command("no network <net6route>", lambda net: network(net, False)),
+        Command("aggregate-address <net6route>", lambda net: process().add_aggregate(net, False)),
+        Command("aggregate-address <net6route> summary-only", lambda net: process().add_aggregate(net, True)),
+        Command("no aggregate-address <net6route>", remove_aggregate),
+        *_both_ways("maximum-paths <paths>", value("maximum_paths"), 1),
+    ]
+    for source in BGP_SOURCES:
+        name = source.split()[0]
+        six += [Command(f"redistribute {source}", lambda *_, name=name: redistribute6(name)),
+                Command(f"redistribute {source} <line>", lambda *a, name=name: redistribute6(name, a[-1])),
+                Command(f"no redistribute {source}", lambda *_, name=name: stop6(name))]
+    back = [*sides, Command("exit-address-family", lambda: t._go("bgp")), Command("exit", lambda: t._go("bgp")),
+            Command("end", lambda: t._go("exec"))]
     both = [
         Command("show ip bgp", lambda: show.bgp(d)), Command("show ip bgp summary", lambda: show.bgp_summary(d)),
         Command("show ip bgp <ip>", lambda ip: show.bgp_entry(d, ip)),
@@ -393,52 +435,71 @@ def _bgp(t: "CiscoTerminal") -> dict[str, list[Command]]:
         Command("show ip bgp neighbors <ip> advertised-routes", lambda ip: show.bgp_advertised(d, ip)),
         Command("show ip bgp neighbors <ip> routes", lambda ip: show.bgp(d, ip)),
     ]
+    for start in ("show bgp ipv6 unicast", "show ip bgp ipv6 unicast"):
+        both += [Command(start, lambda: show.bgp(d, None, 6)),
+                 Command(f"{start} summary", lambda: show.bgp_summary(d, 6)),
+                 Command(f"{start} <net6route>",
+                         lambda net: show.bgp_entry(d, net.network_address, net.prefixlen)),
+                 Command(f"{start} <ip6>", lambda ip: show.bgp_entry(d, ip)),
+                 Command(f"{start} neighbors", lambda: show.bgp_neighbors(d, None, 6)),
+                 Command(f"{start} neighbors <peer>", lambda ip: show.bgp_neighbors(d, ip, 6)),
+                 Command(f"{start} neighbors <peer> advertised-routes", lambda ip: show.bgp_advertised(d, ip, 6)),
+                 Command(f"{start} neighbors <peer> routes", lambda ip: show.bgp(d, ip, 6))]
     privileged = []
     for who in ("<word>",):
-        privileged += [Command(f"clear ip bgp {who}", clear),
-                       *(Command(f"clear ip bgp {who} {how}", lambda w: clear(w, True))
-                         for how in ("soft", "soft in", "soft out", "in", "out"))]
-    return {"config": [Command("router bgp <asn>", enter), Command("no router bgp <asn>", leave)], "bgp": router,
-            "user": both, "exec": privileged}
+        for start in ("clear ip bgp", "clear bgp ipv6 unicast"):
+            privileged += [Command(f"{start} {who}", clear),
+                           *(Command(f"{start} {who} {how}", lambda w: clear(w, True))
+                             for how in ("soft", "soft in", "soft out", "in", "out"))]
+    return {"config": [Command("router bgp <asn>", enter), Command("no router bgp <asn>", leave)], "bgp": [*router, *sides, *four, *family(4)],
+            "bgp4": [*back, *four, *family(4)], "bgp6": [*back, *six, *family(6)], "user": both, "exec": privileged}
 
 
 # --- rules about routes ------------------------------------------------------
 def _policy(t: "CiscoTerminal") -> dict[str, list[Command]]:
     d, policy = t.device, t.device.policy
 
-    def rule(name: str, seq: int | None, permit: bool, net: IPv4Network, text: str = "", on: bool = True) -> None:
-        found = _options(text, (), {"ge": (1, 32), "le": (1, 32)})
+    def lists_of(version: int) -> dict[str, PrefixList]:
+        return policy.prefix_lists if version == 4 else policy.prefix_lists6
+
+    def rule(name: str, seq: int | None, permit: bool, net: Any, text: str = "", on: bool = True) -> None:
+        lists = lists_of(net.version)
+        found = _options(text, (), {"ge": (1, net.max_prefixlen), "le": (1, net.max_prefixlen)})
         entry = PrefixRule(permit, net, found.get("ge"), found.get("le"))
         if on:
-            known = policy.prefix_lists.get(name) or PrefixList()
+            known = lists.get(name) or PrefixList()
             known.add(entry, seq)
-            policy.prefix_lists[name] = known
-        elif name not in policy.prefix_lists:
+            lists[name] = known
+        elif name not in lists:
             raise TerminalError(f"There is no prefix-list {name}")
         else:
-            policy.prefix_lists[name].remove(entry, seq)
-            if not policy.prefix_lists[name].rules:
-                del policy.prefix_lists[name]
+            lists[name].remove(entry, seq)
+            if not lists[name].rules:
+                del lists[name]
 
-    def no_seq(name: str, seq: int) -> None:
-        if name not in policy.prefix_lists:
+    def no_seq(name: str, seq: int, version: int = 4) -> None:
+        lists = lists_of(version)
+        if name not in lists:
             raise TerminalError(f"There is no prefix-list {name}")
-        policy.prefix_lists[name].remove(seq=seq)
+        lists[name].remove(seq=seq)
 
     config = []
     for word, permit in (("permit", True), ("deny", False)):
         for no in ("", "no "):
-            def plain(name: str, net: IPv4Network, text: str = "", permit: bool = permit, on: bool = not no) -> None:
+            def plain(name: str, net: Any, text: str = "", permit: bool = permit, on: bool = not no) -> None:
                 rule(name, None, permit, net, text, on)
 
-            def numbered(name: str, seq: int, net: IPv4Network, text: str = "", permit: bool = permit,
+            def numbered(name: str, seq: int, net: Any, text: str = "", permit: bool = permit,
                          on: bool = not no) -> None:
                 rule(name, seq, permit, net, text, on)
             for end in ("", " <line>"):
-                config += [Command(f"{no}ip prefix-list <word> {word} <cidr>{end}", plain),
-                           Command(f"{no}ip prefix-list <word> seq <sequence> {word} <cidr>{end}", numbered)]
+                for start, param in (("ip", "cidr"), ("ipv6", "net6route")):
+                    config += [Command(f"{no}{start} prefix-list <word> {word} <{param}>{end}", plain),
+                               Command(f"{no}{start} prefix-list <word> seq <sequence> {word} <{param}>{end}", numbered)]
     config += [Command("no ip prefix-list <word>", lambda name: policy.prefix_lists.pop(name, None) and None),
-               Command("no ip prefix-list <word> seq <sequence>", no_seq)]
+               Command("no ip prefix-list <word> seq <sequence>", no_seq),
+               Command("no ipv6 prefix-list <word>", lambda name: policy.prefix_lists6.pop(name, None) and None),
+               Command("no ipv6 prefix-list <word> seq <sequence>", lambda name, seq: no_seq(name, seq, 6))]
 
     def enter(name: str, permit: bool = True, seq: int = 10) -> None:
         step = policy.route_maps.setdefault(name, {}).setdefault(seq, Step())
@@ -465,13 +526,18 @@ def _policy(t: "CiscoTerminal") -> dict[str, list[Command]]:
             raise InvalidInputError(text, column=0, position=99)
         t.step.prepend = tuple(map(int, words))
 
-    def match_lists(text: str) -> None:
-        t.step.prefix_lists += [name for name in text.split() if name not in t.step.prefix_lists]
+    steps = []
+    for start, kind in (("ip", "prefix_lists"), ("ipv6", "prefix_lists6")):
+        def match_lists(text: str, kind: str = kind) -> None:
+            names = getattr(t.step, kind)
+            names += [name for name in text.split() if name not in names]
 
-    steps = [Command("match ip address prefix-list <line>", match_lists),
-             Command("no match ip address prefix-list", lambda: t.step.prefix_lists.clear()),
-             Command("no match ip address prefix-list <word>",
-                     lambda name: t.step.prefix_lists.remove(name) if name in t.step.prefix_lists else None),
+        def unmatch(name: str = "", kind: str = kind) -> None:
+            setattr(t.step, kind, [n for n in getattr(t.step, kind) if name and n != name])
+        steps += [Command(f"match {start} address prefix-list <line>", match_lists),
+                  Command(f"no match {start} address prefix-list", unmatch),
+                  Command(f"no match {start} address prefix-list <word>", unmatch)]
+    steps += [
              Command("set as-path prepend <line>", prepend),
              Command("no set as-path prepend", lambda: setattr(t.step, "prepend", ())),
              Command("no set as-path prepend <line>", lambda _: setattr(t.step, "prepend", ()))]
@@ -482,6 +548,8 @@ def _policy(t: "CiscoTerminal") -> dict[str, list[Command]]:
                                ("weight", "weight", "weight")):
         steps += _both_ways(f"set {words} <{param}>", lambda n, name=name: setattr(t.step, name, n), None)
     return {"config": config, "routemap": steps, "user": [
+        Command("show ipv6 prefix-list", lambda: show.prefix_lists(d, None, 6)),
+        Command("show ipv6 prefix-list <word>", lambda name: show.prefix_lists(d, name, 6)),
         Command("show ip prefix-list", lambda: show.prefix_lists(d)),
         Command("show ip prefix-list <word>", lambda name: show.prefix_lists(d, name)),
         Command("show route-map", lambda: show.route_maps(d)),
@@ -640,6 +708,7 @@ def running_interface(iface: Interface) -> list[str]:
             out.append(f"ip ospf {words} {value}")
     if o.mtu_ignore:
         out.append("ip ospf mtu-ignore")
+    out += routing6.running_interface(iface)
     for (protocol, number), group in sorted(iface.gateways.items()):
         start = f"{'standby' if protocol == 'HSRP' else 'vrrp'} {number}"
         if group.ip:
@@ -678,10 +747,23 @@ def _redistributed(options: "Imported") -> str:
         f" route-map {options.route_map}" if options.route_map else "")
 
 
+def _family(p: Peer, version: int) -> list[str]:
+    """What is set for a neighbour about the routes of one IP version."""
+    rules, start = p.rules(version), f" neighbor {show.upper(p.ip)}"
+    out = [f"{start} activate"] if version == 6 and 6 in p.families else \
+        [f" no{start} activate"] if version == 4 and 4 not in p.families else []
+    return out + [f"{start} {text}" for text, on in (
+        ("route-reflector-client", rules.client), ("next-hop-self", rules.next_hop_self),
+        ("default-originate", rules.default_originate), (f"weight {rules.weight}", rules.weight),
+        (f"prefix-list {rules.list_in} in", rules.list_in), (f"prefix-list {rules.list_out} out", rules.list_out),
+        (f"route-map {rules.map_in} in", rules.map_in), (f"route-map {rules.map_out} out", rules.map_out)) if on]
+
+
 def running(d: Any) -> list[str]:
     """Everything that is not under an interface."""
     out: list[str] = []
     o, b = d.ospf, d.bgp
+    out += routing6.running(d)
     if o:
         out += ["!", f"router ospf {o.number}"]
         if o.configured_id:
@@ -713,27 +795,36 @@ def running(d: Any) -> list[str]:
             out.append(f" bgp default local-preference {b.default_local_pref}")
         if (b.keepalive, b.hold) != (60, 180):
             out.append(f" timers bgp {b.keepalive} {b.hold}")
-        out += [f" network {n.network_address} mask {n.netmask}" for n in b.networks]
-        out += [f" aggregate-address {n.network_address} {n.netmask}{' summary-only' if only else ''}"
-                for n, only in b.aggregates.items()]
-        out += [f" redistribute {s}{f' {o.number if o else 1}' if s == 'ospf' else ''}"
-                + (f" metric {m}" if m is not None else "") for s, m in b.redistribute.items()]
         for p in b.peers.values():
-            start = f" neighbor {p.ip}"
+            start = f" neighbor {show.upper(p.ip)}"
             out.append(f"{start} remote-as {p.asn}")
             out += [f"{start} {text}" for text, on in (
                 (f"description {p.description}", p.description), ("shutdown", p.shutdown),
                 (f"ebgp-multihop {p.multihop}", p.multihop != 1),
                 (f"update-source {p.source.name if p.source else ''}", p.source),
-                (f"timers {p.keepalive} {p.hold}", p.hold is not None),
-                ("route-reflector-client", p.client), ("next-hop-self", p.next_hop_self),
-                ("default-originate", p.default_originate), (f"weight {p.weight}", p.weight),
-                (f"prefix-list {p.list_in} in", p.list_in), (f"prefix-list {p.list_out} out", p.list_out),
-                (f"route-map {p.map_in} in", p.map_in), (f"route-map {p.map_out} out", p.map_out)) if on]
+                (f"timers {p.keepalive} {p.hold}", p.hold is not None)) if on]
+        four = [f" network {n.network_address} mask {n.netmask}" for n in b.networks if n.version == 4]
+        four += [f" aggregate-address {n.network_address} {n.netmask}{' summary-only' if only else ''}"
+                 for n, only in b.aggregates.items() if n.version == 4]
+        four += [f" redistribute {s}{f' {o.number if o else 1}' if s == 'ospf' else ''}"
+                 + (f" metric {m}" if m is not None else "") for s, m in b.redistribute.items()]
+        for p in b.peers.values():
+            four += _family(p, 4)
         if b.maximum_paths != 1:
-            out.append(f" maximum-paths {b.maximum_paths}")
+            four.append(f" maximum-paths {b.maximum_paths}")
+        six = routing6.running_bgp(d, b)
+        for p in b.peers.values():
+            six += _family(p, 6)
+        if six or any(4 not in p.families for p in b.peers.values()):  # only then is the other one named as well
+            out += [" !", " address-family ipv4", *(f" {line}" for line in four), " exit-address-family"]
+            out += [" !", " address-family ipv6", *(f" {line}" for line in six), " exit-address-family"] if six else []
+        else:
+            out += four
     for name, entries in d.policy.prefix_lists.items():
         out += ["!"] + [f"ip prefix-list {name} seq {seq} {entry}" for seq, entry in sorted(entries.rules.items())]
+    for name, entries in d.policy.prefix_lists6.items():
+        out += ["!"] + [f"ipv6 prefix-list {name} seq {seq} {show.upper(entry)}"
+                        for seq, entry in sorted(entries.rules.items())]
     for name, steps in d.policy.route_maps.items():
         for seq, step in sorted(steps.items()):
             out += ["!", f"route-map {name} {'permit' if step.permit else 'deny'} {seq}", *show.step_lines(step, " ")]

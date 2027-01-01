@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv6Address
 from typing import TYPE_CHECKING, Any
 
-from ..addresses import Mac
+from ..addresses import IP, Mac, to_any
 from ..clock import Timer
 from ..errors import ConfigurationError, SpectreError
 from ..packets.sip import Rtp, SipMessage, user_of
@@ -74,7 +74,7 @@ class Audio:
             port += 2
         self._socket = device.stack.udp_open(port, self._arrived)
         self.port = port
-        self._to: tuple[IPv4Address, int] | None = None
+        self._to: tuple[IP, int] | None = None
         self._timer: Timer | None = None
         self._source = device.clock.random.getrandbits(32)
         self._sequence = 0
@@ -84,7 +84,7 @@ class Audio:
         self._first = self._last = self._total = self._jitter = 0.0
         self.last_heard = device.clock.now
 
-    def start(self, to: tuple[IPv4Address, int]) -> None:
+    def start(self, to: tuple[IP, int]) -> None:
         self._to, self.last_heard = to, self.device.clock.now
         self._send()
 
@@ -98,7 +98,7 @@ class Audio:
         except SpectreError:
             pass  # sound does not wait for the network to come back
 
-    def _arrived(self, data: bytes, src: IPv4Address, _port: int, _iface: object) -> None:
+    def _arrived(self, data: bytes, src: IP, _port: int, _iface: object) -> None:
         try:
             packet = Rtp.decode(data)
         except SpectreError:
@@ -144,7 +144,7 @@ class PhoneEntry:
 
 @dataclass
 class Registration:
-    ip: IPv4Address
+    ip: IP
     port: int
     expires: float
 
@@ -165,6 +165,7 @@ class CallServer:
 
     def __init__(self, device: "Device") -> None:
         self.device = device
+        self.address6: IPv6Address | None = None  # the same for phones that ask over IPv6
         self.address: IPv4Address | None = None  # told to the phones; the device's first address if not set
         self.lines: dict[int, Line] = {}
         self.phones: dict[int, PhoneEntry] = {}
@@ -178,8 +179,23 @@ class CallServer:
         self.tftp = TftpServer(device, self._settings)
 
     # --- settings ----------------------------------------------------------
-    def set_address(self, address: IPv4Address | None) -> None:
-        self.address = self.endpoint.address = address
+    def set_address(self, address: "IP | str | None") -> None:
+        """The address that phones should use: one for IPv4, and one for IPv6. None forgets the IPv4 one."""
+        ip = to_any(address) if address is not None else None
+        if ip is not None and ip.version == 6:
+            self.set_address6(ip)
+        else:
+            self.address = self.endpoint.address = ip
+
+    def set_address6(self, address: "IPv6Address | None") -> None:
+        self.address6 = self.endpoint.address6 = address
+
+    def _own(self) -> "IP | None":
+        """The address to tell the phone that is asking, of the kind it asked with."""
+        stack = self.device.stack
+        if self.tftp.client.version == 6:
+            return self.address6 or next((ip for ip in self.device.ip6() if not ip.is_link_local), None)
+        return self.address or next((i.ip for i in stack.interfaces if i.is_up), None)
 
     def add(self, number: str, phone: Any = None, name: str = "") -> None:
         """Give out a number: to a Phone, to a MAC address, or to any phone that asks for it."""
@@ -218,7 +234,7 @@ class CallServer:
         entry = next((p for p in self.phones.values() if found and p.mac and p.mac.value == int(found.group(1), 16)),
                      None)
         line = self.lines.get(next(iter(sorted(entry.lines.items())), (0, 0))[1]) if entry else None
-        address = self.address or next((i.ip for i in self.device.stack.interfaces if i.is_up), None)
+        address = self._own()
         if not line or not line.number or not address:
             return None
         return (f"<device>\n <callManager>{address}</callManager>\n <line button=\"1\">\n"
@@ -234,7 +250,7 @@ class CallServer:
                 self.device.emit("voice.unregistered", number=number, ip=r.ip)
         return dict(sorted(self.registered.items()))
 
-    def _register(self, message: SipMessage, src: IPv4Address, port: int) -> None:
+    def _register(self, message: SipMessage, src: IP, port: int) -> None:
         number, entry = user_of(message.get("To")), self.owner(user_of(message.get("To")))
         said = re.search(r"([0-9a-f]{12})>\"", message.get("Contact"))
         mac = Mac(int(said.group(1), 16)) if said else None

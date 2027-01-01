@@ -7,7 +7,7 @@ real equipment forgets it when switched off.
 from __future__ import annotations
 
 import json
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv6Address, IPv6Network
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,7 @@ from .network import Network
 from .phones import Phone
 from .plain import Hub, MediaConverter, PlainDevice, PowerInjector, UnmanagedSwitch
 from .servers import LoadBalancer, ProxyServer
-from .services import DhcpPool
+from .services import Dhcp6Pool, DhcpPool
 from .storage import Storage
 from .vpn import VpnGateway
 from .wlan import Profile
@@ -94,7 +94,7 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
                 i.name: {
                     "address": "dhcp" if i.name in device.dhcp_clients else str(i.address) if i.address else None,
                     "up": i.admin_up,
-                    "ipv6": _ipv6(i),
+                    "ipv6": _ipv6(device, i),
                 }
                 for i in device.interfaces.values() if not isinstance(i, WgPort)
             },
@@ -117,6 +117,13 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
             hosts={name: str(ip) for name, ip in device.resolver.hosts.items()},
             hosts6={name: str(ip) for name, ip in device.resolver.hosts6.items()},
         )
+        if device.dhcp6_server:
+            data["dhcp6_server"] = {
+                "pools": [{"name": p.name, "network": str(p.network) if p.network else None, "dns": [str(s) for s in p.dns],
+                           "domain": p.domain, "valid": p.valid, "preferred": p.preferred, "delegate": p.delegate,
+                           "tftp": [str(s) for s in p.tftp]}
+                          for p in device.dhcp6_server.pools.values()],
+                "local": {name: [str(net), size] for name, (net, size) in device.local_pools6.items()}}
         if device.wifi:
             card = device.wifi
             data["wifi"] = {"wish": card.wish, "profiles": [
@@ -145,6 +152,7 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
         server = device.call_server
         data["call_server"] = {
             "address": str(server.address) if server.address else None,
+            "address6": str(server.address6) if server.address6 else None,
             "lines": {str(tag): [line.number, line.name] for tag, line in server.lines.items()},
             "phones": [[str(p.mac) if p.mac else None, {str(b): t for b, t in p.lines.items()}]
                        for p in server.phones.values()]}
@@ -155,11 +163,13 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
     return data
 
 
-def _ipv6(iface: Interface) -> dict[str, Any]:
-    v6 = iface.v6
-    return {"auto": v6.autoconf, "enabled": v6.enabled,
+def _ipv6(device: Device, iface: Interface) -> dict[str, Any]:
+    v6, client = iface.v6, device.dhcp6_clients.get(iface.name)
+    asked = {"dhcp": [client.address, client.prefix, client.rapid]} if client and not client.hinted else {}
+    parts = {"parts": [[name, str(rest)] for name, rest in v6.from_prefix]} if v6.from_prefix else {}
+    return {**asked, **parts, "auto": v6.autoconf, "enabled": v6.enabled,
             "addresses": [f"{v6.link_local}/64"] * bool(v6.link_local)
-            + [str(a) for a in v6.addresses if a.origin != "auto"]}
+            + [str(a) for a in v6.addresses if a.origin not in ("auto", "dhcp", "prefix")]}
 
 
 def network_from_dict(data: dict[str, Any]) -> Network:
@@ -241,6 +251,10 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
                 iface.v6.autoconf, iface.v6.enabled = saved["auto"], saved["enabled"]
                 for address in saved["addresses"]:
                     device.add_ip6(name, address)
+                for part in saved.get("parts", []):
+                    device.use_prefix(name, *part)
+                if "dhcp" in saved:
+                    device.ask_dhcp6(name, *saved["dhcp"])
         for route in data["routes"]:
             device.add_route(route["network"], route["via"], route["distance"])
         device.set_dns(*data["dns"])
@@ -253,6 +267,14 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
             server = device.serve_dhcp(exclude=data["dhcp_server"]["excluded"])
             for pool in data["dhcp_server"]["pools"]:
                 server.add_pool(DhcpPool.make(**pool))
+        if "dhcp6_server" in data:
+            server6 = device.serve_dhcp6()
+            for pool in data["dhcp6_server"]["pools"]:
+                server6.pools[pool["name"]] = Dhcp6Pool(**{
+                    **pool, "network": IPv6Network(pool["network"]) if pool["network"] else None,
+                    "dns": tuple(map(IPv6Address, pool["dns"])),
+                    "tftp": tuple(map(IPv6Address, pool.get("tftp", [])))})
+            device.local_pools6 = {n: (IPv6Network(net), size) for n, (net, size) in data["dhcp6_server"]["local"].items()}
     else:
         extra = {"poe": data["poe"]} if data.get("poe") else data.get("options", {})
         if "os" in data:
@@ -283,7 +305,8 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
             tacacs.add(name, *settings)
     if "call_server" in data:
         saved, voice = data["call_server"], device.serve_voice()
-        voice.set_address(IPv4Address(saved["address"]) if saved["address"] else None)
+        voice.set_address(saved["address"])
+        voice.set_address6(IPv6Address(saved["address6"]) if saved.get("address6") else None)
         voice.lines = {int(tag): Line(*line) for tag, line in saved["lines"].items()}
         voice.phones = {n: PhoneEntry(Mac(mac) if mac else None, {int(b): t for b, t in lines.items()})
                         for n, (mac, lines) in enumerate(saved["phones"], 1)}

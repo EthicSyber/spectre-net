@@ -115,6 +115,10 @@ def _ip6(text: str) -> IPv6Address:
     return IPv6Address(text)
 
 
+def _peer(text: str) -> Any:
+    return _ip6(text) if ":" in text else _ip(text)
+
+
 def _dbm(text: str) -> int:
     if not re.fullmatch(r"-1|\d{1,2}", text) or int(text) > 23:
         raise ValueError
@@ -145,7 +149,7 @@ PARAMS: dict[str, tuple[Callable[[str], Any], str]] = {  # parser, help text
     "pps": (_number(0, 10_000_000), "<0-10000000>  packets a second"), "tag": (_number(1, 720), "<1-720>  tag"),
     "button": (_number(1, 10), "<1-10>  button"),
     "size": (_number(36, 18024), "<36-18024>"),
-    "ip6": (_ip6, "X:X:X:X::X"), "net6": (_slash6(IPv6Interface), "X:X:X:X::X/<0-128>"),
+    "peer": (_peer, "A.B.C.D or X:X:X:X::X"), "ip6": (_ip6, "X:X:X:X::X"), "net6": (_slash6(IPv6Interface), "X:X:X:X::X/<0-128>"),
     "net6route": (_slash6(IPv6Network, strict=False), "X:X:X:X::X/<0-128>"),
     "cidr": (_cidr, "A.B.C.D/nn"), "hostcidr": (_host_cidr, "A.B.C.D/nn"), "wildcard": (_wildcard, "A.B.C.D  wildcard bits"),
     "area": (_area, "<0-4294967295>  area number or A.B.C.D"), "asn": (_number(1, 4294967295), "<1-4294967295>"),

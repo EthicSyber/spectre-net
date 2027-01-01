@@ -99,6 +99,7 @@ class Line:
     timeout: int = 600  # seconds without a word before it is closed. 0 is never
     privilege: int = 1
     access: str = ""  # the access list that says from where
+    access6: str = ""  # and the one for IPv6
     synchronous: bool = False
 
     @property
@@ -143,6 +144,7 @@ class Logins:
     tries: int = 3
     patience: int = 120  # seconds an SSH visitor has to sign in
     logged: "set[str]" = field(default_factory=set)  # "success" and "failure": which logins go in the log
+    scp: bool = False  # "ip scp server enable"
     keys: "dict[str, list[bytes]]" = field(default_factory=dict)  # public keys that may come in, by account
 
     def __post_init__(self) -> None:

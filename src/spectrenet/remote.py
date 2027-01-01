@@ -13,7 +13,8 @@ from .addresses import IP
 from .errors import SignInError, SpectreError, TcpResetError, TcpTimeoutError
 from .keys import fingerprint, kind_of
 from .logins import Answer, Line
-from .packets import TCP, IPv4, TcpSegment
+from .packets import TCP, IPv4, IPv6, TcpSegment
+from .sftp import ScpSink, ScpSource, SftpServer, Step, gather, look
 from .ssh import SSH_PORT, SshClient, SshServer
 from .telnet import TELNET_PORT, Telnet
 
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
 QUIET = 0.5  # seconds without news after which a stranger is thought to have finished talking
 PATIENCE = 120.0
+SCP = re.compile(r"scp((?: -[a-z]+)* -[a-z]*[tf][a-z]*(?: -[a-z]+)*)(?: --)? (.+)")
 PORTS = {"telnet": TELNET_PORT, "ssh": SSH_PORT}
 
 
@@ -65,7 +67,7 @@ class Doors:
     def _line(self, how: str, ip: IP) -> "Line | None":
         """The first free line that lets this address in this way."""
         admits = getattr(self.device, "admits", None)
-        if admits and not (ip.version == 4 and admits(how, ip)):
+        if admits and not admits(how, ip):
             return None
         taken = {desk.line.name for desk in self.desks}
         for line in self.device.logins.lines.values():
@@ -74,8 +76,12 @@ class Doors:
         return None
 
     def _allowed(self, line: Line, ip: IP) -> bool:
+        if ip.version == 6:
+            six = getattr(self.device, "access_lists6", {}).get(line.access6)
+            probe = TcpSegment(40000, 22, 0, 0, TcpSegment.SYN, 0).encode(ip, ip)
+            return six is None or six.decide(IPv6(ip, ip, TCP, probe))[0]
         lists = getattr(self.device, "access_lists", {})
-        if not line.access or ip.version != 4 or line.access not in lists:
+        if not line.access or line.access not in lists:
             return True
         here = next((i.ip for i in self.device.stack.interfaces if i.ip), ip)
         probe = TcpSegment(40000, 22, 0, 0, TcpSegment.SYN, 0).encode(ip, here)
@@ -117,6 +123,7 @@ class Desk:
             if logins.keys or not self.device.forwarding and self.device.kind == "pc":
                 self.wire.methods = "publickey,password"
             self.wire.on_shell = self._shell
+            self.wire.on_subsystem = self._subsystem
             self.wire.on_eof = lambda: self._later(self._no_more)
             self.wire.on_end = lambda _: self.close()
         else:
@@ -152,7 +159,7 @@ class Desk:
         self.conn.close()
 
     def _late(self) -> None:
-        if not self.terminal:
+        if isinstance(self.wire, SshServer) and not self.wire.inside:
             self.close()
 
     def _wind(self) -> None:
@@ -197,10 +204,87 @@ class Desk:
 
     def _shell(self, command: "str | None") -> None:
         self._command = command
-        if command is None:
+        copy = SCP.fullmatch(command or "")
+        if copy and "scp" in self.device.copies:
+            self._scp(copy)
+        elif command is None:
             self._greet(self.wire.user, self._answer)  # type: ignore[union-attr]
         else:
             self._later(self._once)
+
+    def _subsystem(self, name: str) -> bool:
+        if name not in self.device.copies:
+            return False
+        self._command = name
+        self._feed(SftpServer(self.wire.data, self.device.files, self._copied))  # type: ignore[union-attr]
+        self.wire.on_eof = lambda: self._done_copying(0)
+        return True
+
+    def _feed(self, end: "SftpServer | ScpSource | ScpSink") -> None:
+        """What comes in belongs to a copy, and is not typed."""
+        def came(data: bytes) -> None:
+            self._wind()
+            end.receive(data)
+        self.wire.on_data = came
+
+    def _copied(self, what: str, path: str, size: int) -> None:
+        self.device.emit("copy.stored" if what == "stored" else "copy.read", file=path, bytes=size, client=self.conn.remote[0],
+                         user=self.wire.user)  # type: ignore[union-attr]
+
+    def _done_copying(self, code: int) -> None:
+        if not self.closed:
+            self.wire.status(code)  # type: ignore[union-attr]
+            self.wire.finish()  # type: ignore[union-attr]
+
+    def _scp(self, wish: "re.Match[str]") -> None:
+        """The older way: the other side starts "scp -t" or "scp -f" here."""
+        flags, path, files, wire = wish[1], wish[2].strip().strip("'\""), self.device.shelf, self.wire
+        path = files.at(path)
+        if "sftp" not in self.device.copies and self._answer.privilege < 15:
+            wire.data(b"\1Privilege denied.\n")
+            self._done_copying(1)
+        elif "f" in flags:
+            def found(steps: "list[Step] | None", error: "SpectreError | None") -> None:
+                for step in steps or ():
+                    if step.data is not None:
+                        self._copied("read", step.name, len(step.data))
+                source = ScpSource(wire.data, steps or [], lambda problem: self._done_copying(int(bool(problem or error))),
+                                   [f"scp: {error.message}"] if error else [])
+                self._feed(source)
+            gather(files, path, "r" in flags, found)
+        else:
+            self._scp_in(path, files, "d" in flags)
+
+    def _scp_in(self, path: str, files: Any, folder: bool) -> None:
+        wire = self.wire
+        top = [path, False]  # where things go, and whether that is a folder that was there before
+
+        def store(names: "tuple[str, ...]", data: "bytes | None", told: "Callable[[str], None]") -> None:
+            place = "/".join((str(top[0]), *(names if top[1] else names[1:])))
+
+            def done(_: Any, error: "SpectreError | None") -> None:
+                if not error and data is not None:
+                    self._copied("stored", place, len(data))
+                told(error.message if error else "")
+
+            def there(entry: Any, _: "SpectreError | None") -> None:
+                done(None, None) if entry and entry.folder else files.make_folder(place, done)
+
+            if data is None:
+                look(files, place, there)
+            else:
+                self._later(lambda: files.write(place, data, done))
+
+        sink = ScpSink(wire.data, store)
+
+        def begin(entry: Any, _: "SpectreError | None") -> None:
+            top[1] = bool(entry and entry.folder)
+            if top[1] and path == "/":
+                top[0] = ""
+            sink.start("" if top[1] or not folder else f"{path}: Not a directory")
+        self._feed(sink)
+        wire.on_eof = lambda: self._done_copying(0)
+        look(files, path, begin)
 
     def _greet(self, user: "str | None", answer: "Answer | None") -> None:
         self.terminal = self.device.terminal()  # type: ignore[attr-defined]
@@ -313,7 +397,7 @@ class RemoteTerminal:
     """
 
     def __init__(self, device: "Device", ip: IP, how: str, user: str = "", port: "int | None" = None,
-                 command: "str | None" = None, source: "IP | None" = None) -> None:
+                 command: "str | None" = None, source: "IP | None" = None, subsystem: str = "") -> None:
         self.device, self.ip, self.how, self.user = device, ip, how, user
         self.net: "Network" = device.network  # type: ignore[assignment]
         self.error: "SpectreError | None" = None
@@ -331,7 +415,7 @@ class RemoteTerminal:
         conn = self.conn = device.stack.tcp.connect(ip, self.port, src=source)
         if how == "ssh":
             wire = self.wire = SshClient(self._send, device.clock.random, user)
-            wire.command = command
+            wire.command, wire.subsystem = command, subsystem
             wire.on_key = self._key
             wire.on_ask = self._ask
             wire.on_inside = lambda: self._go("inside")
@@ -476,6 +560,13 @@ class RemoteTerminal:
         self.wire.prove(key)  # type: ignore[union-attr]
         return self._inside()
 
+    def finish(self) -> None:
+        """Wait until a single command is done over there, which a slow computer may think about for a while."""
+        before = -1
+        while not self._over and self._heard != before:
+            before = self._heard
+            pump(self.net, lambda: self._over, PATIENCE)
+
     def read(self) -> str:
         """What appeared on the screen since the last time, without the prompt."""
         self.wait()
@@ -544,6 +635,7 @@ def why(error: "SpectreError | None") -> str:
     return ("Connection refused" if isinstance(error, TcpRefusedError) else
             "Connection timed out" if isinstance(error, TcpTimeoutError) else
             "Connection reset by peer" if isinstance(error, TcpResetError) else
+            "Permission denied" if error.details.get("prohibited") else
             "No route to host" if isinstance(error, TcpUnreachableError) else
             "Network is unreachable" if isinstance(error, (NoRouteError, NoSourceAddressError)) else
             error.message if error else "Connection closed")

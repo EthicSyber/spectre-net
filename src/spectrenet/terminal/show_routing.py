@@ -1,6 +1,7 @@
 """Output of the "show" commands for routes, OSPF, BGP, shared gateways and tunnels, laid out like IOS."""
 from __future__ import annotations
 
+import re
 from ipaddress import IPv4Address, IPv4Network
 from typing import TYPE_CHECKING, Any, Iterable
 
@@ -29,6 +30,12 @@ def ago(seconds: float) -> str:
     if whole < 7 * 86400:
         return f"{whole // 86400}d{whole // 3600 % 24:02d}h"
     return f"{whole // 604800}w{whole // 86400 % 7}d"
+
+
+def upper(what: Any) -> str:
+    """IOS prints IPv6 addresses in capitals."""
+    text = str(what)
+    return re.sub(r"[0-9a-f]*:[0-9a-f:.]*", lambda m: m.group().upper(), text) if ":" in text else text
 
 
 def area_text(area: IPv4Address) -> str:
@@ -261,9 +268,9 @@ def ospf_database(d: "CiscoDevice") -> str:
     return "\n".join(out)
 
 
-def ospf_border_routers(d: "CiscoDevice") -> str:
-    o = _ospf(d)
-    out = ["", f"            OSPF Router with ID ({o.id}) (Process ID {o.number})", "",
+def ospf_border_routers(d: "CiscoDevice", o: "Ospf | None" = None) -> str:
+    o = o or _ospf(d)
+    out = ["", f"            OSPF{'v3' * (o.protocol == 'ospf3')} Router with ID ({o.id}) (Process ID {o.number})", "",
            "                Base Topology (MTID 0)", "", "Internal Router Routing Table",
            "Codes: i - Intra-area route, I - Inter-area route", ""]
     found = {(router, path.area): (path, "ABR") for (_, router), path in o.borders.items()}
@@ -272,7 +279,7 @@ def ospf_border_routers(d: "CiscoDevice") -> str:
         found[router, path.area] = path, "ABR/ASBR" if both else "ASBR"
     for (router, area), (path, role) in sorted(found.items(), key=lambda e: (e[0][0], str(e[0][1]))):
         for iface, hop in sorted(path.hops, key=lambda h: (h[0].name, str(h[1]))):
-            out.append(f"{'i' if path.kind == 'O' else 'I'} {router} [{path.cost}] via {hop}, {iface.name}, {role}, "
+            out.append(f"{'i' if path.kind == 'O' else 'I'} {router} [{path.cost}] via {upper(hop)}, {iface.name}, {role}, "
                        f"Area {area_text(area)}")
     return "\n".join(out)
 
@@ -340,19 +347,23 @@ def _bgp_row(name: str, marks: str, hop: Any, metric: Any, pref: Any, weight: in
     if len(name) > 16:
         lines, name = [f"{marks}{name}"], ""
         marks = "     "
+    if len(str(hop)) > 15:
+        lines.append(f"{marks}{name:<17}{hop}")
+        marks, name, hop = " " * 5, "", ""
     text = f"{marks}{name:<17}{hop!s:<16}{metric:>10}{pref:>7}{weight:>7} {rest}"
     return [*lines, text]
 
 
-def bgp(d: "CiscoDevice", only: IPv4Address | None = None) -> str:
+def bgp(d: "CiscoDevice", only: Any = None, version: int = 4) -> str:
     b, rows = _bgp(d), []
     if only is not None and only not in b.peers:
         raise TerminalError("No such neighbor or address family")
-    table_now = {(r.network, r.next_hop) for r in d.stack.routes() if r.source == "B"}
-    hidden = [n for n, summary in b.aggregates.items() if summary and n in b.paths]
-    for network, (best, *rest) in sorted(b.paths.items()):
-        name = str(network)
-        if major(network) == network or not network.prefixlen:
+    table_now = {(r.network, r.next_hop) for r in (d.stack if version == 4 else d.stack.v6).routes() if r.source == "B"}
+    hidden = [n for n, summary in b.aggregates.items() if summary and n in b.paths and n.version == version]
+    for network in sorted(n for n in b.paths if n.version == version):
+        best, *rest = b.paths[network]
+        name = upper(network)
+        if version == 4 and (major(network) == network or not network.prefixlen):
             name = str(network.network_address) if network.prefixlen else "0.0.0.0"
         used = b.used(network)
         for path in [best, *rest]:
@@ -366,44 +377,49 @@ def bgp(d: "CiscoDevice", only: IPv4Address | None = None) -> str:
             inside = "i" if path.peer and path.peer.asn == b.asn else " "
             pref = "" if path.peer is None or path.peer.asn != b.asn and path.local_pref == b.default_local_pref \
                 else path.local_pref
-            rows += _bgp_row(name, f" {first}{second}{inside} ", a.next_hop, "" if a.med is None else a.med, pref,
+            rows += _bgp_row(name, f" {first}{second}{inside} ", upper(a.next_hop), "" if a.med is None else a.med, pref,
                              path.weight, _origin(path))
             name = "" if only is None else name
     return "\n".join([*_bgp_head(b), *rows]) if rows else ""
 
 
-def bgp_advertised(d: "CiscoDevice", ip: IPv4Address) -> str:
+def bgp_advertised(d: "CiscoDevice", ip: Any, version: int = 4) -> str:
     b = _bgp(d)
     if ip not in b.peers:
         raise TerminalError("No such neighbor or address family")
     rows = []
-    for network, a in sorted(b.peers[ip].told.items()):
+    told = {n: a for n, a in b.peers[ip].told.items() if n.version == version}
+    for network in sorted(told):
+        a = told[network]
         best = b.best(network)
         shown = best.attributes if best else a
         weight = best.weight if best else 0
         path = " ".join([*map(str, shown.path), "?" if shown.origin == INCOMPLETE else "i"])
-        rows += _bgp_row(str(network), " *>  ", shown.next_hop, "" if a.med is None else a.med, "", weight, path)
-    return "\n".join([*_bgp_head(b), *rows, "", f"Total number of prefixes {len(b.peers[ip].told)}"])
+        rows += _bgp_row(upper(network), " *>  ", upper(shown.next_hop), "" if a.med is None else a.med, "", weight, path)
+    return "\n".join([*_bgp_head(b), *rows, "", f"Total number of prefixes {len(told)}"])
 
 
-def bgp_summary(d: "CiscoDevice") -> str:
+def bgp_summary(d: "CiscoDevice", version: int = 4) -> str:
     b = _bgp(d)
-    paths = sum(sum(p is not None for p in options) for options in b.paths.values())
+    known = [options for network, options in b.paths.items() if network.version == version]
+    paths = sum(sum(p is not None for p in options) for options in known)
     out = [f"BGP router identifier {b.id or '0.0.0.0'}, local AS number {b.asn}",
            f"BGP table version is {b.version}, main routing table version {b.version}"]
-    if b.paths:
-        out.append(f"{len(b.paths)} network entries, {paths} path entries")
+    if known:
+        out.append(f"{len(known)} network entries, {paths} path entries")
     rows = [("Neighbor", "V", "AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down ", "State/PfxRcd")]
     for p in b.peers.values():
+        if version not in p.families:
+            continue
         when = ago(d.clock.now - p.since) if p.session or p.resets else "never"
-        state = len(p.kept) if p.session else "Idle (Admin)" if p.shutdown else p.state
-        rows.append((p.ip, 4, f"{p.asn:>12}{p.received:>8}{p.sent:>8}{b.version if p.session else 1:>9}{0:>5}{0:>5} "
+        state = sum(n.version == version for n in p.kept) if p.session else "Idle (Admin)" if p.shutdown else p.state
+        rows.append((upper(p.ip), 4, f"{p.asn:>12}{p.received:>8}{p.sent:>8}{b.version if p.session else 1:>9}{0:>5}{0:>5} "
                               f"{when:<8}", f"{state:>9}" if p.session else state))
     head = f"{'Neighbor':<16}V{'AS':>13} MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd"
-    return "\n".join([*out, "", head, *(f"{ip!s:<16}{v} {rest} {state}" for ip, v, rest, state in rows[1:])])
+    return "\n".join([*out, "", head, *((f"{ip:<16}" if len(ip) < 16 else f"{ip}\n{'':<16}") + f"{v} {rest} {state}" for ip, v, rest, state in rows[1:])])
 
 
-def bgp_entry(d: "CiscoDevice", ip: IPv4Address, prefix: int | None = None) -> str:
+def bgp_entry(d: "CiscoDevice", ip: Any, prefix: int | None = None) -> str:
     b = _bgp(d)
     found = [n for n in b.paths if (ip in n if prefix is None else (n.network_address, n.prefixlen) == (ip, prefix))]
     if not found:
@@ -411,9 +427,9 @@ def bgp_entry(d: "CiscoDevice", ip: IPv4Address, prefix: int | None = None) -> s
     network = max(found, key=lambda n: n.prefixlen)
     best, *rest = b.paths[network]
     paths = [p for p in (best, *rest) if p]
-    told = [str(p.ip) for p in b.peers.values() if network in p.told]
+    told = [upper(p.ip) for p in b.peers.values() if network in p.told]
     out = [
-        f"BGP routing table entry for {network}, version {b.version}",
+        f"BGP routing table entry for {upper(network)}, version {b.version}",
         f"Paths: ({len(paths)} available, "
         + (f"best #{paths.index(best) + 1}, table default)" if best else "no best path)"),
         f"  Advertised to {', '.join(told)}" if told else "  Not advertised to any peer",
@@ -423,9 +439,9 @@ def bgp_entry(d: "CiscoDevice", ip: IPv4Address, prefix: int | None = None) -> s
         out.append("  " + (" ".join(map(str, a.path)) or "Local"))
         if p.peer:
             reach = f" (metric {p.metric})" if p.metric else "" if p.metric is not None else " (inaccessible)"
-            out.append(f"    {a.next_hop}{reach} from {p.peer.ip} ({p.router})")
+            out.append(f"    {upper(a.next_hop)}{reach} from {upper(p.peer.ip)} ({p.router})")
         else:
-            out.append(f"    {a.next_hop} from 0.0.0.0 ({b.id})")
+            out.append(f"    {upper(a.next_hop)} from 0.0.0.0 ({b.id})")
         words = [f"Origin {'incomplete' if a.origin == INCOMPLETE else 'IGP'}"]
         words += [f"metric {a.med}"] if a.med is not None else []
         words += [f"localpref {p.local_pref}"] + ([f"weight {p.weight}"] if p.weight else []) + ["valid"]
@@ -437,16 +453,17 @@ def bgp_entry(d: "CiscoDevice", ip: IPv4Address, prefix: int | None = None) -> s
     return "\n".join(out)
 
 
-def bgp_neighbors(d: "CiscoDevice", ip: IPv4Address | None = None) -> str:
+def bgp_neighbors(d: "CiscoDevice", ip: Any = None, version: int = 4) -> str:
     b = _bgp(d)
     if ip is not None and ip not in b.peers:
         raise TerminalError("No such neighbor or address family")
-    return "\n\n".join(_peer(d, b, p) for p in b.peers.values() if ip in (None, p.ip))
+    return "\n\n".join(_peer(d, b, p, version) for p in b.peers.values()
+                       if ip == p.ip or ip is None and version in p.families)
 
 
-def _peer(d: "CiscoDevice", b: "Bgp", p: "Peer") -> str:
-    session = p.session
-    out = [f"BGP neighbor is {p.ip},  remote AS {p.asn}, {'internal' if p.asn == b.asn else 'external'} link"]
+def _peer(d: "CiscoDevice", b: "Bgp", p: "Peer", version: int = 4) -> str:
+    session, rules = p.session, p.rules(version)
+    out = [f"BGP neighbor is {upper(p.ip)},  remote AS {p.asn}, {'internal' if p.asn == b.asn else 'external'} link"]
     if p.description:
         out.append(f" Description: {p.description}")
     if p.shutdown:
@@ -458,10 +475,12 @@ def _peer(d: "CiscoDevice", b: "Bgp", p: "Peer") -> str:
         mine = b.keepalive if p.keepalive is None else p.keepalive
         out.append(f"  Hold time is {session.hold}, keepalive interval is {min(mine, session.hold // 3)} seconds")
     out += [f"  Message statistics: {p.received} received, {p.sent} sent",
-            f"  Prefixes: {len(p.kept)} received and accepted, {len(p.told)} advertised"]
-    for way, name in (("incoming", p.list_in), ("outgoing", p.list_out)):
+            f"  For address family: IPv{version} Unicast" + ("" if not session or p.talks(version) else " (not negotiated)"),
+            f"  Prefixes: {sum(n.version == version for n in p.kept)} received and accepted, "
+            f"{sum(n.version == version for n in p.told)} advertised"]
+    for way, name in (("incoming", rules.list_in), ("outgoing", rules.list_out)):
         out += [f"  {way.capitalize()} update prefix filter list is {name}"] if name else []
-    for way, name in (("incoming", p.map_in), ("outgoing", p.map_out)):
+    for way, name in (("incoming", rules.map_in), ("outgoing", rules.map_out)):
         out += [f"  Route map for {way} advertisements is {name}"] if name else []
     if p.asn != b.asn:
         out.append(f"  External BGP neighbor may be up to {p.multihop} hop{'s' * (p.multihop > 1)} away.")
@@ -471,8 +490,8 @@ def _peer(d: "CiscoDevice", b: "Bgp", p: "Peer") -> str:
     if session:
         local, remote = session.conn.local, session.conn.remote
         out += [
-            f"Local host: {local[0]}, Local port: {local[1]}",
-            f"Foreign host: {remote[0]}, Foreign port: {remote[1]}",
+            f"Local host: {upper(local[0])}, Local port: {local[1]}",
+            f"Foreign host: {upper(remote[0])}, Foreign port: {remote[1]}",
         ]
     else:
         out.append("  No active TCP connection")
@@ -480,17 +499,19 @@ def _peer(d: "CiscoDevice", b: "Bgp", p: "Peer") -> str:
 
 
 # --- rules about routes ------------------------------------------------------
-def prefix_lists(d: "CiscoDevice", only: str | None = None) -> str:
+def prefix_lists(d: "CiscoDevice", only: str | None = None, version: int = 4) -> str:
     out = []
-    for name, entries in d.policy.prefix_lists.items():
+    for name, entries in (d.policy.prefix_lists if version == 4 else d.policy.prefix_lists6).items():
         if only in (None, name):
-            out += [f"ip prefix-list {name}: {len(entries.rules)} entries"]
-            out += [f"   seq {seq} {rule}" for seq, rule in sorted(entries.rules.items())]
+            out += [f"{'ip' if version == 4 else 'ipv6'} prefix-list {name}: {len(entries.rules)} entries"]
+            out += [f"   seq {seq} {upper(rule)}" for seq, rule in sorted(entries.rules.items())]
     return "\n".join(out)
 
 
 def step_lines(step: "Step", start: str) -> list[str]:
     out = [f"{start}match ip address prefix-list {' '.join(step.prefix_lists)}"] if step.prefix_lists else []
+    if step.prefix_lists6:
+        out.append(f"{start}match ipv6 address prefix-list {' '.join(step.prefix_lists6)}")
     if step.source:
         out.append(f"{start}match source-protocol {step.source}")
     out += [f"{start}set {words} {value}" for words, value in (

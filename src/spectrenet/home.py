@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 import html
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address
 from typing import TYPE_CHECKING, Any, Iterable
 
-from .addresses import LIMITED_BROADCAST, Mac, to_host_interface, to_ip
+from .addresses import LIMITED_BROADCAST, Mac, to_host_interface, to_ip, to_ip6
 from .connections import Connections
 from .errors import ConfigurationError, InterfaceError, NoFreeInterfaceError, NoRouteError
-from .flows import PROTOCOLS, Endpoint, Flow, Gate, flow_of, is_error, is_request
+from .flows import PROTOCOLS, Endpoint, Flow, Gate, flow_of, is_discovery, is_error, is_request
 from .interfaces import Interface, Port
-from .packets import ICMP, TCP, UDP, DnsQuestion, DnsRecord, Ethernet, IPv4
+from .packets import ICMP, ICMP6, TCP, UDP, DnsQuestion, DnsRecord, Ethernet, IPv4, IPv6
 from .packets.dns import NOERROR, NXDOMAIN, SERVFAIL
 from .plain import Learner
 from .ppp import PppInterface, Terms
@@ -23,8 +23,9 @@ if TYPE_CHECKING:
     from .link import Link
 
 TIMEOUTS = {"conn": 432000.0, "half-closed": 120.0, "embryonic": 120.0, "udp": 180.0, "icmp": 30.0}
-SERVICES = {53, 67, 80}  # the router's own, for the home side only
+SERVICES = {53, 67, 80, 547}  # the router's own, for the home side only
 LOCAL_DOMAIN = "lan"
+HOME = "home"  # the name of the IPv6 network that the provider gives
 NUMBERS = {"tcp": TCP, "udp": UDP}
 
 
@@ -60,12 +61,15 @@ class Relay(DnsServer):
     """Knows the devices at home by name, and asks the provider's DNS server about everything else."""
 
     @property
-    def forwarder(self) -> IPv4Address | None:
-        return next(iter(self.device.resolver.servers), None)
+    def forwarder(self) -> Any:
+        return next(iter(self.device.resolver.in_use), None)
 
     @forwarder.setter
     def forwarder(self, _: Any) -> None:
         """It always follows the internet connection."""
+
+    def _upstreams(self) -> list[Any]:
+        return list(self.device.resolver.in_use)
 
     def _find(self, name: str, type: str) -> list[DnsRecord]:
         found = super()._find(name, type)
@@ -82,7 +86,12 @@ class Relay(DnsServer):
 
 
 class HomeGate(Gate):
-    """Anything may go out, sharing one address. From outside, only replies and forwarded ports get in."""
+    """Anything may go out, sharing one address. From outside, only replies and forwarded ports get in.
+
+    With IPv6 nobody shares an address, but the rest is the same: only replies and opened ports get in.
+    """
+
+    both = True
 
     def __init__(self, device: "HomeRouter") -> None:
         self.device = device
@@ -99,7 +108,43 @@ class HomeGate(Gate):
         self.connections.clear("power off")
         self.blocked = 0
 
-    def arriving(self, packet: IPv4, iface: Interface) -> IPv4 | None:
+    def _arriving6(self, packet: IPv6, iface: Interface) -> IPv6 | None:
+        """RFC 6092: remember what goes out, let the answers in, and refuse the rest."""
+        device, home = self.device, iface is self.device.lan
+        if is_discovery(packet) or packet.dst.is_multicast:
+            return packet  # it goes no further than this cable
+        whole = device.stack.whole(packet)
+        if whole is None:
+            return None
+        packet, flow = whole, flow_of(whole)
+        here = device.stack.is_local(packet.dst)
+        if is_error(packet):
+            found = self.connections.find_error(packet)
+            return packet if home or here or found else self._block(packet)
+        found = self.connections.find(packet)
+        if found:
+            return self.connections.carry(found[0], packet, found[1])
+        if here:
+            if home or packet.proto == ICMP6 and (not is_request(packet) or device.answer_ping) \
+                    or packet.proto == UDP and flow.dst[1] in device.stack.udp_sockets and flow.dst[1] not in SERVICES \
+                    or packet.proto == TCP and (flow.dst, flow.src) in device.stack.tcp.connections:
+                return packet
+            return self._block(packet)
+        try:
+            out = device.stack.v6.lookup(packet.dst)[0]
+        except NoRouteError:
+            return packet
+        name = {number: word for word, number in NUMBERS.items()}.get(packet.proto)
+        if packet.ttl <= 1 and home or out.name == "Null0":
+            return packet
+        if not home and (name, flow.dst[1], packet.dst) not in device.openings and not (
+                out is device.lan and device.answer_ping and is_request(packet)):
+            return self._block(packet)
+        return self._start(packet, flow.src, flow.dst, "lan" if home else "wan", "lan" if out is device.lan else "wan")
+
+    def arriving(self, packet: Any, iface: Interface) -> Any:
+        if packet.src.version == 6:
+            return self._arriving6(packet, iface)
         if packet.dst == LIMITED_BROADCAST or packet.dst.is_multicast:
             return packet if iface is self.device.lan or flow_of(packet).dst[1] == 68 else self._block(packet)
         whole = self.device.stack.whole(packet)
@@ -116,8 +161,8 @@ class HomeGate(Gate):
             return self.connections.carry(found[0], packet, found[1])
         return self._from_home(packet) if iface is self.device.lan else self._from_internet(packet)
 
-    def _start(self, packet: IPv4, client_out: Endpoint | None, server_out: Endpoint, came_in: str,
-               goes_out: str) -> IPv4 | None:
+    def _start(self, packet: Any, client_out: Endpoint | None, server_out: Endpoint, came_in: str,
+               goes_out: str) -> Any:
         if client_out is None:
             self.device.stack.drop("no port left to share the address", packet)
             return None
@@ -166,7 +211,7 @@ class HomeGate(Gate):
         target = self._published(flow)
         return self._start(packet, flow.src, target, "wan", "lan") if target else self._block(packet)
 
-    def _block(self, packet: IPv4) -> None:
+    def _block(self, packet: Any) -> None:
         self.blocked += 1
         self.device.emit("firewall.denied", interface="wan", zone="wan", reason="not asked for",
                          proto=PROTOCOLS.get(packet.proto, str(packet.proto)), src=flow_of(packet).src,
@@ -178,7 +223,8 @@ class HomeRouter(Learner):
     """Plug the internet into ``wan`` and the home into ``lan1`` to ``lan4``.
 
     It gets its internet address by DHCP unless given one, hands out addresses
-    at home, and lets everyone share the one from the provider. There is no
+    at home, and lets everyone share the one from the provider. When the provider
+    has IPv6 too, every device at home gets an address of its own. There is no
     command line: use ``forward`` and the other settings here, or look at the
     status page from a PC at home.
     """
@@ -190,7 +236,8 @@ class HomeRouter(Learner):
                  gateway: str | None = None, dns: "str | list[str] | None" = None, *,
                  ports: "int | list[str]" = 4, answer_ping: bool = False, dmz_host: str | None = None,
                  forwards: Iterable[tuple[str, int, str, int]] = (), wifi: str | None = None, password: str = "",
-                 security: str | None = None, user: str | None = None, line_password: str = "") -> None:
+                 security: str | None = None, user: str | None = None, line_password: str = "",
+                 ipv6: bool = True, openings: Iterable[tuple[str, int, str]] = ()) -> None:
         super().__init__(name)
         self.stack.gate = self.gate = HomeGate(self)
         self.wan: Interface = self.add_port("wan")
@@ -202,6 +249,7 @@ class HomeRouter(Learner):
         if wifi:
             self.set_wifi(wifi, password, security)
         self.forwards: dict[tuple[str, int], Endpoint] = {}
+        self.openings: set[tuple[str, int, IPv6Address]] = set()  # what may come in over IPv6
         self.dmz_host: IPv4Address | None = None
         self.answer_ping = answer_ping
         self.set_lan(lan)
@@ -218,6 +266,16 @@ class HomeRouter(Learner):
         for protocol, port, to, to_port in forwards:
             self.forward(port, to, to_port, protocol)
         self.expose(dmz_host)
+        for protocol, port, to in openings:
+            self.open_port(port, to, protocol)
+        self.ipv6 = ipv6
+        if ipv6:
+            six = self.stack.v6
+            self.lan.v6.suppress = True  # until there is a way out to tell about
+            six.set_forwarding(True)
+            six.set_enabled(self.lan, True)
+            six.set_autoconf(self.socket, True)
+            self.use_prefix("lan", HOME, "::1/64")
 
     # --- settings ----------------------------------------------------------
     def set_wifi(self, name: str | None, password: str = "", security: str | None = None) -> None:
@@ -274,6 +332,49 @@ class HomeRouter(Learner):
                 raise ConfigurationError(f"{number} is not a port number from 1 to 65535")
         self.forwards[protocol, port] = self._at_home(to), to_port or port
 
+    def open_port(self, port: int, to: str, protocol: str = "tcp") -> None:
+        """Let connections from the IPv6 internet reach one port of a device at home, at the device's own address."""
+        if protocol not in NUMBERS:
+            raise ConfigurationError(f"The protocol is tcp or udp, not {protocol!r}")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ConfigurationError(f"{port} is not a port number from 1 to 65535")
+        ip = to_ip6(to)
+        if not ip.is_global and not ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_loopback:
+            raise ConfigurationError(f"Nobody on the internet can reach {ip}",
+                                     hint="Use the address that starts like the home network's.")
+        self.openings.add((protocol, port, ip))
+
+    def close_port(self, port: int, to: str, protocol: str = "tcp") -> None:
+        """Undo ``open_port``."""
+        ip = to_ip6(to)
+        if (protocol, port, ip) not in self.openings:
+            raise ConfigurationError(f"{self.name} has not opened {protocol} port {port} of {ip}")
+        self.openings.remove((protocol, port, ip))
+        for conn in self.gate.connections:
+            if conn.came_in == "wan" and conn.server == (ip, port) and PROTOCOLS[conn.proto] == protocol:
+                self.gate.connections.forget(conn, "no longer allowed")
+
+    def router_advised(self, iface: Interface, managed: bool, other: bool) -> None:
+        """The provider has IPv6, so ask for a network to use at home."""
+        if iface is self.socket and iface.name not in self.dhcp6_clients:
+            self.ask_dhcp6(iface.name, managed, HOME)
+
+    def addresses_changed(self) -> None:
+        """Tell everybody at home about IPv6 when it starts to work, and when it no longer does."""
+        super().addresses_changed()
+        if not getattr(self, "ipv6", False):
+            return
+        six, lan = self.stack.v6, self.lan.v6
+        own = next((a.ip for a in lan.addresses if a.state == "preferred"), None)
+        if own and lan.suppress:
+            lan.suppress, lan.dns = False, (own,)
+            six._advertise(self.lan)
+        elif own:
+            lan.dns = (own,)
+        elif not lan.suppress and HOME not in six.prefixes:
+            six._advertise(self.lan, last=True)
+            lan.suppress, lan.dns = True, ()
+
     def remove_forward(self, port: int, protocol: str = "tcp") -> None:
         if self.forwards.pop((protocol, port), None) is None:
             raise ConfigurationError(f"{self.name} does not forward {protocol} port {port}")
@@ -296,6 +397,7 @@ class HomeRouter(Learner):
                 "answer_ping": self.answer_ping, "dmz_host": str(self.dmz_host) if self.dmz_host else None,
                 "wifi": wifi.name if wifi else None, "password": wifi.password if wifi else "",
                 "security": wifi.security if wifi else None,
+                "ipv6": self.ipv6, "openings": [[protocol, port, str(ip)] for protocol, port, ip in sorted(self.openings)],
                 "forwards": [[protocol, port, str(ip), to] for (protocol, port), (ip, to) in self.forwards.items()]}
 
     # --- the built-in switch -----------------------------------------------
@@ -373,7 +475,11 @@ class HomeRouter(Learner):
         else:
             where = "no address yet" if cable and wan.is_up else "nothing is connected to the WAN port"
         conns = len(list(self.gate.connections))
-        out = [f"Internet  {where}", f"Home      {self.lan.address}",
+        given, own = self.stack.v6.prefixes.get(HOME), self.ip6("lan") if self.lan.v6.active else []
+        out = [f"Internet  {where}", f"Home      {self.lan.address}"]
+        if given:
+            out.append(f"IPv6      {given} from the provider, {own[0]} here")
+        out += [
                "Sockets   " + ", ".join(f"{p.name} {'up' if p.is_up else 'down'}" for p in self.ports)]
         for port in self.cells.ports:
             if port.radio.on:
@@ -383,6 +489,7 @@ class HomeRouter(Learner):
         out += [f"Device    {b.ip!s:<16}{b.mac}  {b.hostname}".rstrip() for b in leases]
         out += [f"Forward   {protocol} port {port} to {ip}:{to}"
                 for (protocol, port), (ip, to) in self.forwards.items()]
+        out += [f"Open      {protocol} port {port} of {ip}" for protocol, port, ip in sorted(self.openings)]
         if self.dmz_host:
             out.append(f"Exposed   {self.dmz_host} gets everything else")
         return "\n".join([*out, f"Traffic   {conns} open conversation{'' if conns == 1 else 's'}, "

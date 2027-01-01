@@ -61,7 +61,8 @@ In the `internet` lab (`spectre-net internet`), where three sites hide behind th
 | `use fw` | `enable`, `show conn`, `show access-list`, `show logging` | what the firewall remembers, allows and refuses |
 | `use fw` | `packet-tracer input outside tcp 198.51.100.10 1234 192.0.2.3 443` | why a packet would be refused |
 | `use office1` | `ping www.example.net` | nothing, until you type `fixup protocol icmp` on `fw`, under `configure terminal` |
-| `use r1` | `enable`, `show ip nat translations`, `show access-lists` | address sharing and filtering on a router |
+| `use branch1` | `curl -4 http://www.example.net/`, then `exit`, `use r1`, `enable`, `show ip nat translations` | address sharing on a router |
+| `use isp` | `enable`, `show ipv6 dhcp binding` | the IPv6 network that the provider lent the home router. [IPv6](docs/ipv6.md) has more |
 
 In the `phones` lab (`spectre-net phones`), where one cable brings a phone its power, its network and its number:
 
@@ -85,7 +86,8 @@ In the `branches` lab (`spectre-net branches`), where routers find the way thems
 | At | Type | What happens |
 |---|---|---|
 | `use gw1` | `enable`, `show ip route`, `show ip ospf neighbor`, `show ip bgp` | what it learnt, and from whom |
-| `use pc2` | `traceroute server.example.com`, `ping -6 server.example.com` | from the branch to head office through a tunnel, over IPv6 |
+| `use gw1` | `show ipv6 route`, `show ipv6 ospf neighbor`, `show bgp ipv6 unicast` | the same for IPv6 |
+| `use pc2` | `traceroute server.example.com`, `traceroute -4 server.example.com` | from the branch to head office through a tunnel, over IPv6 and over IPv4 |
 | `lab>` | `unplug gw1 isp1`, `wait 30`, then `curl http://news.example.net/` on `pc1` | the other gateway and provider have taken over |
 | `lab>` | `plug gw1 isp1`, `wait 60`, `power gw1 off`, `wait 60` | the same with a whole router gone |
 | `use gw2` | `enable`, `show standby brief`, `show vrrp brief` | who answers for the shared gateway address |
@@ -455,6 +457,11 @@ same on all of them, and `net.save` keeps everything.
 * IPv6 devices make their own addresses, check that nobody else has them, and learn their gateway from the router.
   Routers never cut IPv6 packets up. They say what fits, and the sender tries again.
 * When a name has both kinds of address, PCs try IPv6 first.
+* Nothing translates IPv6 addresses, so home routers and firewalls let in only answers, and what somebody opened.
+* An IPv6 access list lets neighbours look for each other without being told, until somebody ends it with their own
+  `deny ipv6 any any`.
+* A provider lends each home an IPv6 network. When the line goes down, computers stop using its addresses.
+* `scp` needs `-O` to copy from or to a router, because routers only know the older way.
 * Everybody on a Wi-Fi channel takes turns. Two that start at the same moment collide, and nearby access points on the
   same channel share its speed. Speed follows the signal: distance and walls slow a client down before they cut it off.
 * A client picks its own access point. It looks for a better one once its signal is weak, and moves only for a clear
@@ -504,10 +511,12 @@ same on all of them, and `net.save` keeps everything.
 
 ## What is not modelled
 
-OSPF virtual links, area ranges, not-so-stubby areas and passwords, and more than one OSPF process. OSPF and BGP for
-IPv6. BGP communities, peer groups and confederations. RIP, EIGRP and IS-IS. HSRP version 2 and shared IPv6 gateways.
-DHCPv6, multicast listener reports, IPv6 redirects and IPv6 access lists. IPv6 on firewalls, home routers, phones,
-printers and cameras.
+OSPF virtual links, area ranges, not-so-stubby areas and passwords, and more than one OSPF process. BGP
+communities, peer groups and confederations. RIP, EIGRP and IS-IS.
+
+Of IPv6: HSRP version 2 and other shared gateways, multicast listener reports, redirects, BGP neighbours on link-local
+addresses, translation (NAT64, NAT66), tunnels over IPv6, IPv6 over PPPoE, watching DHCPv6 and router advertisements on
+switch ports, a DHCPv6 relay on the firewall, and NFS, iSCSI and the load balancer's servers over IPv6.
 
 Time-based and reflexive access lists, access lists on switch ports, NAT of outside addresses, NAT on layer 3 switches,
 firewall failover, TCP sequence checks on the firewall, UPnP, PAgP, MST, port security on trunks, VLAN access
@@ -515,7 +524,7 @@ maps, private VLANs, 802.1X, remote mirroring, policing, shaping and policy maps
 transfer, hold and voicemail, calls through NAT, Cisco's own phone protocol (SCCP), TCP congestion control
 and more than one IPv4 address per interface.
 
-Of signing in: `scp` and `sftp`, SSH tunnels and agents, SSH version 1, any key exchange but curve25519 and any cipher but
+Of signing in and copying: SFTP on routers and switches, SCP on any but Cisco's, times and permissions of files, SSH tunnels and agents, SSH version 1, any key exchange but curve25519 and any cipher but
 aes128-ctr, accounting, command-by-command authorization, custom privilege levels for commands, login blocking, and a
 home folder for each user (they share `/home/user`). Output is not paged, and Tab does not complete over SSH. Wireless
 controllers, access points and the appliances (load balancer, proxy, storage) have no sign-in of their own. Junos and

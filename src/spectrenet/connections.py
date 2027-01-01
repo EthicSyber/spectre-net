@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Iterator
 
-from .flows import ACK, FIN, RST, SYN, Endpoint, Flow, flow_of, is_request, pick_port, quoted_flow, rewrite, \
+from .flows import ACK, ECHOES, FIN, RST, SYN, Endpoint, Flow, flow_of, is_request, pick_port, quoted_flow, rewrite, \
     rewrite_error, tcp_flags
 from .packets import ICMP, TCP, UDP, IPv4
 
@@ -61,7 +61,7 @@ class Connections:
         return (c.proto, c.client, c.server), (c.proto, c.server_out, c.client_out)
 
     def add(self, flow: Flow, client_out: Endpoint, server_out: Endpoint, came_in: str, goes_out: str) -> Connection:
-        if flow.proto == ICMP:  # an echo has one identifier for both ends
+        if flow.proto in ECHOES:  # an echo has one identifier for both ends
             server_out = server_out[0], client_out[1]
         self._number += 1
         if self._number % 256 == 0:
@@ -111,7 +111,7 @@ class Connections:
         """The conversation a packet belongs to, and whether it comes from the client."""
         flow = flow_of(packet)
         for table, forward in ((self._forward, True), (self._backward, False)):
-            if packet.proto == ICMP and is_request(packet) != forward:
+            if packet.proto in ECHOES and is_request(packet) != forward:
                 continue  # both ends may use the same number, but only the client's end asks
             conn = self._live(table.get(tuple(flow)))
             if conn and conn.state == "closed" and tcp_flags(packet) & (SYN | ACK) == SYN:
@@ -158,7 +158,7 @@ class Connections:
         if conn.proto == TCP:
             return GRACE if conn.state == "closed" else self.timeouts[
                 {"new": "embryonic", "open": "conn", "closing": "half-closed"}[conn.state]]
-        return self.timeouts["icmp" if conn.proto == ICMP else "udp"]
+        return self.timeouts["icmp" if conn.proto in ECHOES else "udp"]
 
     def carry_error(self, conn: Connection, packet: IPv4, forward: bool) -> IPv4:
         if forward:  # the client complains about something the server sent

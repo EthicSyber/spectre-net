@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 from typing import Any
 
+from .addresses import in_url
 from .devices import PC
 from .discovery import Discovery
 from .errors import ConfigurationError
@@ -15,12 +16,12 @@ class Appliance(PC):
     """Gets its address by DHCP unless given one, answers ping, and has a status page."""
 
     kind = "appliance"
-    ipv6 = False
     platform = ""
 
     def __init__(self, name: str, ip: str | None = "dhcp", gateway: str | None = None,
-                 dns: "str | list[str] | None" = None) -> None:
-        super().__init__(name, ip, gateway, dns)
+                 dns: "str | list[str] | None" = None, *, ip6: str | None = None,
+                 gateway6: str | None = None) -> None:
+        super().__init__(name, ip, gateway, dns, ip6=ip6, gateway6=gateway6)
         self.discovery = Discovery(self, self.platform, ("host",), cdp=False, lldp=True)
         self.serve_http({"/": self.page})  # type: ignore[dict-item]
 
@@ -48,8 +49,9 @@ class Printer(Appliance):
     platform = "SIM-PRINTER"
 
     def __init__(self, name: str, ip: str | None = "dhcp", gateway: str | None = None,
-                 dns: "str | list[str] | None" = None, *, paper: int = 100, toner: int = 1000) -> None:
-        super().__init__(name, ip, gateway, dns)
+                 dns: "str | list[str] | None" = None, *, paper: int = 100, toner: int = 1000,
+                 ip6: str | None = None, gateway6: str | None = None) -> None:
+        super().__init__(name, ip, gateway, dns, ip6=ip6, gateway6=gateway6)
         self.printing = PrintServer(self, paper, toner)
 
     @property
@@ -88,10 +90,10 @@ class Camera(Appliance):
 
     def __init__(self, name: str, ip: str | None = "dhcp", gateway: str | None = None,
                  dns: "str | list[str] | None" = None, *, bitrate: int = 500_000,
-                 adapter: bool = True) -> None:
+                 adapter: bool = True, ip6: str | None = None, gateway6: str | None = None) -> None:
         if not 10_000 <= bitrate <= 100_000_000:
             raise ConfigurationError("A camera's bitrate must be from 10 thousand to 100 million bits per second")
-        super().__init__(name, ip, gateway, dns)
+        super().__init__(name, ip, gateway, dns, ip6=ip6, gateway6=gateway6)
         self.video = RtspServer(self, bitrate)
         self.adapter = self.powered = adapter
 
@@ -105,5 +107,5 @@ class Camera(Appliance):
 
     def status(self) -> str:
         viewers = ", ".join(map(str, self.video.viewers)) or "nobody"
-        where = self["eth0"].ip or self.name
+        where = self["eth0"].ip or next((in_url(ip) for ip in self.ip6("eth0") if not ip.is_link_local), self.name)
         return f"Camera: rtsp://{where}/live at {self.video.bitrate // 1000} kbit/s\nWatching: {viewers}"

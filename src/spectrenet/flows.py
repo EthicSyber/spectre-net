@@ -10,13 +10,14 @@ from dataclasses import replace
 from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Callable, NamedTuple
 
-from .packets import ICMP, TCP, UDP, Icmp, IPv4
+from .packets import ICMP, ICMP6, TCP, UDP, Icmp, IPv4, IPv6
 
 if TYPE_CHECKING:
     from .interfaces import Interface
 
 Endpoint = tuple[IPv4Address, int]  # the port is an echo's identifier for ICMP, and 0 where there is none
-PROTOCOLS = {ICMP: "icmp", TCP: "tcp", UDP: "udp", 47: "gre", 50: "esp", 89: "ospf"}
+ECHOES = (ICMP, ICMP6)
+PROTOCOLS = {ICMP: "icmp", TCP: "tcp", UDP: "udp", 47: "gre", 50: "esp", 89: "ospf", ICMP6: "icmp6"}
 FIN, SYN, RST, ACK = 1, 2, 4, 16
 
 
@@ -31,7 +32,8 @@ class Flow(NamedTuple):
 
 
 def _echo(proto: int, data: bytes) -> bool:
-    return proto == ICMP and len(data) >= 8 and data[0] in (Icmp.ECHO_REQUEST, Icmp.ECHO_REPLY)
+    return len(data) >= 8 and (proto == ICMP and data[0] in (Icmp.ECHO_REQUEST, Icmp.ECHO_REPLY)
+                               or proto == ICMP6 and data[0] in (128, 129))
 
 
 def flow_of(packet: IPv4) -> Flow:
@@ -49,15 +51,24 @@ def tcp_flags(packet: IPv4) -> int:
 
 
 def is_error(packet: IPv4) -> bool:
-    return packet.proto == ICMP and packet.payload[:1] in (b"\x03", b"\x0b")
+    return packet.proto == ICMP and packet.payload[:1] in (b"\x03", b"\x0b") \
+        or packet.proto == ICMP6 and packet.payload[:1] in (b"\1", b"\2", b"\3", b"\4")
 
 
 def is_request(packet: IPv4) -> bool:
-    return packet.proto == ICMP and packet.payload[:1] == b"\x08"
+    return packet.proto == ICMP and packet.payload[:1] == b"\x08" \
+        or packet.proto == ICMP6 and packet.payload[:1] == b"\x80"
+
+
+def is_discovery(packet: "IPv4 | IPv6") -> bool:
+    """Neighbour and router discovery, without which nothing works on an IPv6 link."""
+    return packet.proto == ICMP6 and packet.payload[:1] in (b"\x85", b"\x86", b"\x87", b"\x88")
 
 
 def quoted_flow(packet: IPv4) -> Flow:
     """The conversation an ICMP error is about, as the packet that caused it was travelling."""
+    if packet.proto == ICMP6:
+        return flow_of(IPv6.decode(packet.payload[8:], quoted=True))
     return flow_of(IPv4.decode(Icmp.decode(packet.payload).payload, quoted=True))
 
 
@@ -106,6 +117,8 @@ def rewrite(packet: IPv4, *, src: Endpoint | None = None, dst: Endpoint | None =
 def rewrite_error(packet: IPv4, *, src: IPv4Address | None = None, dst: IPv4Address | None = None,
                   about_src: Endpoint | None = None, about_dst: Endpoint | None = None) -> IPv4:
     """The same for an ICMP error, including the packet it quotes."""
+    if packet.proto == ICMP6:
+        return packet  # nobody changes IPv6 addresses on the way
     icmp = Icmp.decode(packet.payload)
     raw = bytearray(icmp.payload)
     old = quoted_flow(packet)
@@ -153,6 +166,8 @@ class Gate:
     Routers use one for access lists and NAT, firewalls and home routers for
     their rules. Returning None from ``arriving`` or ``leaving`` ends the packet.
     """
+
+    both = False  # whether it looks at IPv6 too
 
     def arriving(self, packet: IPv4, iface: "Interface") -> IPv4 | None:
         """Before the device decides whether the packet is for itself or for forwarding."""

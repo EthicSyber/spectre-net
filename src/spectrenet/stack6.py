@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .interfaces import Interface
     from .stack import IPStack
 
+ALL_DHCP6 = IPv6Address("ff02::1:2")
 LINK_LOCAL = IPv6Network("fe80::/64")
 DEFAULT = IPv6Network("::/0")
 DAD_SECONDS = 1.0  # how long to ask whether anyone else has an address before using it
@@ -32,7 +33,7 @@ FOREVER = 0xFFFFFFFF
 
 @dataclass
 class Address:
-    """``origin`` is "manual", "eui-64" or "auto"; ``state`` is "tentative", "preferred" or "duplicate"."""
+    """``origin`` is "manual", "eui-64", "auto", "dhcp" or "prefix"; ``state`` is "tentative", "preferred" or "duplicate"."""
 
     ip: IPv6Address
     prefix: int
@@ -64,10 +65,12 @@ class Settings:
     managed: bool = False
     other: bool = False
     hop_limit: int | None = None  # what a router asked for
+    relays: list[tuple[IPv6Address, str]] = field(default_factory=list)  # DHCPv6 servers elsewhere, and the way out
+    from_prefix: list[tuple[str, IPv6Interface]] = field(default_factory=list)  # addresses in a network we are given
 
     @property
     def active(self) -> bool:
-        return self.enabled or self.autoconf or bool(self.addresses)
+        return self.enabled or self.autoconf or bool(self.addresses) or bool(self.from_prefix)
 
 
 @dataclass
@@ -99,11 +102,23 @@ class IPv6Stack(RoutingTable):
         self.routers: dict[tuple["Interface", IPv6Address], float] = {}  # until when each may be used
         self.on_link: dict[tuple["Interface", IPv6Network], float] = {}
         self.dns: list[IPv6Address] = []
+        self.protocols: dict[int, Any] = {}  # besides ICMPv6, TCP and UDP
         self.path_mtu: dict[IPv6Address, int] = {}
         self._waiting: dict[tuple["Interface", IPv6Address], _Waiting] = {}
         self._timers: dict[tuple, Timer] = {}
         self._heard: dict[IPv6Address, "Interface"] = {}  # where each link-local neighbour lives
         self._ident = 0
+        self.delegated: dict[IPv6Network, Route] = {}  # networks that DHCPv6 gave away, or gave us
+        self.prefixes: dict[str, IPv6Network] = {}  # the same by name, for the interfaces that take a part
+
+    @property
+    def void(self) -> "Interface":
+        """Where packets go that nobody wants."""
+        from .interfaces import Null
+        known = self.device.interfaces.get("Null0")
+        if known is None:
+            known = self._void = getattr(self, "_void", None) or Null(self.device, "Null0")
+        return known
 
     # --- timers ------------------------------------------------------------
     def _later(self, key: tuple, seconds: float, action: Any, *args: Any, background: bool = True) -> None:
@@ -184,6 +199,39 @@ class IPv6Stack(RoutingTable):
         iface.v6.addresses = [a for a in iface.v6.addresses if a.ip != ip]
         self._stop(("dad", iface, ip))
 
+    def forget_address(self, iface: "Interface", ip: IPv6Address) -> None:
+        """Stop using an address that somebody else gave out."""
+        self._drop_address(iface, ip)
+
+    def settle(self, iface: "Interface") -> None:
+        """Check addresses that were just added, and start to use them."""
+        self._begin(iface) if iface.v6.active else self._end(iface)
+
+    def set_prefix(self, name: str, network: IPv6Network | None) -> None:
+        """A network to split up arrived under this name, or went away."""
+        if network is None:
+            self.prefixes.pop(name, None)
+        else:
+            self.prefixes[name] = network
+        for iface in self.interfaces:
+            if any(n == name for n, _ in iface.v6.from_prefix):
+                self.split_prefixes(iface)
+
+    def split_prefixes(self, iface: "Interface") -> None:
+        """Give an interface its addresses in the networks we were given."""
+        wanted = {}
+        for name, rest in iface.v6.from_prefix:
+            whole = self.prefixes.get(name)
+            if whole:
+                keep = (1 << (128 - whole.prefixlen)) - 1
+                wanted[IPv6Address(int(whole[0]) | int(rest.ip) & keep)] = rest.network.prefixlen
+        for a in [a for a in iface.v6.addresses if a.origin == "prefix" and a.ip not in wanted]:
+            self._drop_address(iface, a.ip)
+        have = {a.ip for a in iface.v6.addresses}
+        iface.v6.addresses += [Address(ip, size, "prefix") for ip, size in wanted.items() if ip not in have]
+        self._begin(iface) if iface.v6.active else self._end(iface)
+        self.device.addresses_changed()
+
     def set_enabled(self, iface: "Interface", on: bool) -> None:
         iface.v6.enabled = on
         self._begin(iface) if iface.v6.active else self._end(iface)
@@ -245,6 +293,8 @@ class IPv6Stack(RoutingTable):
         if address is self.links.get(iface):
             if iface.v6.autoconf:
                 self._ask_routers(iface, 4.0)
+            if iface.name in self.device.dhcp6_clients:
+                self.device.dhcp6_clients[iface.name].start()
         if self.forwarding:
             self._later(("advertise", iface), 0.05, self._advertise, iface)
         self.device.addresses_changed()
@@ -255,10 +305,14 @@ class IPv6Stack(RoutingTable):
             if a and a.ip == ip:
                 a.state = "duplicate"
         self.device.emit("ipv6.duplicate", interface=iface.name, ip=ip, mac=mac)
+        if iface.name in self.device.dhcp6_clients:
+            self.device.dhcp6_clients[iface.name].declined(ip)
 
     def _end(self, iface: "Interface") -> None:
         self.links.pop(iface, None)
         iface.v6.addresses = [a for a in iface.v6.addresses if a.origin != "auto"]
+        if iface.name in self.device.dhcp6_clients:
+            self.device.dhcp6_clients[iface.name].ended()
         for key in [k for k in self._timers if iface in k]:
             self._stop(key)
         for key in [k for k in self._waiting if k[0] is iface]:
@@ -290,7 +344,7 @@ class IPv6Stack(RoutingTable):
     def connected(self) -> list[Route]:
         now = self.device.clock.now if self.device.network else 0.0
         out = [Route(a.network, "C", None, i) for i in self.interfaces if i.is_up
-               for a in i.v6.addresses if a.state != "duplicate" and a.origin != "auto"]
+               for a in i.v6.addresses if a.state != "duplicate" and a.origin not in ("auto", "dhcp")]
         return out + [r for r in (Route(net, "C", None, i) for (i, net), until in self.on_link.items()
                                   if until > now and i.is_up) if r not in out]
 
@@ -299,7 +353,7 @@ class IPv6Stack(RoutingTable):
         ways = [Route(DEFAULT, "RA", ip, i, 2) for (i, ip), until in self.routers.items() if until > now]
         # A router that stopped answering is only tried again when there is no other
         answering = [r for r in ways if (r.interface, r.next_hop) in self.neighbours]
-        return super()._extra() + (answering or ways)
+        return super()._extra() + list(self.delegated.values()) + (answering or ways)
 
     def _interface_for(self, dst: IPv6Address) -> "Interface":
         """Link-local addresses exist on every interface, so the zone (%eth0) or experience has to say which."""
@@ -370,7 +424,7 @@ class IPv6Stack(RoutingTable):
 
     def _transmit(self, packet: IPv6, iface: "Interface", hop: IPv6Address) -> None:
         if iface.name == "Null0":
-            self.stack.drop("routed to Null0", packet)
+            self.partner.drop("routed to Null0", packet)
             self.send_error(packet, Icmp6(Icmp6.UNREACHABLE, 0))
         elif iface.point_to_point:
             iface.send(BROADCAST_MAC, ETH_IPV6, packet.encode())
@@ -554,6 +608,7 @@ class IPv6Stack(RoutingTable):
                 self.on_link[iface, p.network] = now + p.valid
             if p.autonomous and p.network.prefixlen == 64:
                 self._name_self(iface, p, now)
+        self.device.router_advised(iface, advert.managed, advert.other)
         if advert.dns:
             others = [ip for ip in self.dns if ip not in advert.dns]
             self.dns = [*(advert.dns if advert.dns_lifetime else ()), *others]
@@ -576,6 +631,8 @@ class IPv6Stack(RoutingTable):
         """Whether this interface listens to a multicast group."""
         if dst == ALL_NODES or dst == ALL_ROUTERS and self.forwarding:
             return True
+        if dst in self.partner.groups or dst == ALL_DHCP6 and self.device.hears_dhcp6(iface):
+            return True
         return any(solicited_node(a.ip) == dst for a in [self.links.get(iface), *iface.v6.addresses] if a)
 
     def receive(self, iface: "Interface", packet: IPv6) -> None:
@@ -587,6 +644,12 @@ class IPv6Stack(RoutingTable):
             return
         if packet.src.is_link_local:
             self._heard[packet.src] = iface
+        gate, split = self.partner.gate, packet.is_fragment
+        if gate and gate.both:
+            packet = gate.arriving(packet, iface)
+            if packet is None:
+                return
+            split = split and not packet.is_fragment  # the gate put it together, and it has to leave in pieces again
         if packet.dst.is_multicast:
             if self._wanted(packet.dst, iface):
                 self._deliver(packet, iface)
@@ -598,13 +661,14 @@ class IPv6Stack(RoutingTable):
         elif not self.forwarding:
             self.partner.drop("not a router", packet)
         else:
-            self._forward(packet, iface)
+            self._forward(packet, iface, split)
 
-    def _forward(self, packet: IPv6, came_in: "Interface") -> None:
+    def _forward(self, packet: IPv6, came_in: "Interface", split: bool = False) -> None:
         if packet.src.is_link_local or packet.src == UNSPECIFIED6:
             self.partner.drop("link-local addresses stay on their link", packet)
             return
-        if packet.ttl <= 1:
+        lower = self.partner.decrement_ttl
+        if lower and packet.ttl <= 1:
             self.partner.drop("hop limit reached", packet)
             self.send_error(packet, Icmp6(Icmp6.TIME_EXCEEDED), iface=came_in)
             return
@@ -614,16 +678,27 @@ class IPv6Stack(RoutingTable):
             self.partner.drop("no route", packet)
             self.send_error(packet, Icmp6(Icmp6.UNREACHABLE, Icmp6.NET), iface=came_in)
             return
-        if packet.size > iface.mtu:
+        gate = self.partner.gate
+        if gate and gate.both:
+            packet = gate.leaving(packet, came_in, iface)
+            if packet is None:
+                return
+        if packet.size > iface.mtu and not split:
             self.partner.drop("too big, and IPv6 routers do not fragment", packet)
             self.send_error(packet, Icmp6(Icmp6.TOO_BIG, 0, iface.mtu >> 16, iface.mtu & 0xFFFF), iface=came_in)
             return
-        packet = replace(packet, ttl=packet.ttl - 1)
+        packet = replace(packet, ttl=packet.ttl - lower)
         self.device.emit("packet.forwarded", src=packet.src, dst=packet.dst, ttl=packet.ttl,
                          in_interface=came_in.name, out_interface=iface.name)
-        self._transmit(packet, iface, hop)
+        for part in packet.fragments(min(iface.mtu, 1280)) if split else [packet]:
+            self._transmit(part, iface, hop)
 
     def _deliver(self, packet: IPv6, iface: "Interface | None") -> None:
+        if packet.proto in self.protocols:
+            whole = self.partner.whole(packet) if self.device.powered else None
+            if whole:
+                self.protocols[packet.proto](whole, iface)
+            return
         if packet.proto != ICMP6:
             self.partner._deliver(packet, iface)
             return

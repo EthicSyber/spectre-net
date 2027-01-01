@@ -99,7 +99,9 @@ class Interface:
         self.gateways: "dict[tuple[str, int], SharedGateway]" = {}  # HSRP and VRRP groups
         self.helpers: list[IPv4Address] = []  # where to pass on DHCP requests
         self.ospf = OspfSettings()
+        self.ospf6 = OspfSettings()  # the same for version 3, which carries IPv6
         self.access_in = self.access_out = ""  # access list names
+        self.access_in6 = self.access_out6 = ""  # and of the lists for IPv6
         self.nat = ""  # "inside" or "outside"
         self.zone, self.level = "", 0  # its name and trust level on a firewall
         self.adjust_mss = 0  # "ip tcp adjust-mss": how big TCP may make its segments through here

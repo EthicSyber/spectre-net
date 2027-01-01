@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable
 from ..errors import NameNotFoundError, NoFileError, SignInError, SpectreError, TerminalError, DnsError
 from ..keys import Ed25519, Reader, fingerprint, kind_of, text
 from ..remote import RemoteTerminal, why
+from .copying import CopyCommands
 
 if TYPE_CHECKING:
     from .host import HostTerminal
@@ -49,6 +50,7 @@ class RemoteCommands:
             "telnet": (self.telnet, "the old way, without secrets (telnet HOST [PORT])"),
             "ssh-keygen": (self.keygen, "make a key to sign in with, or forget a host (ssh-keygen -R HOST)"),
             "ssh-copy-id": (self.copy_id, "let your key in on another computer (ssh-copy-id USER@HOST)"),
+            **CopyCommands(self).commands(),
             "passwd": (self.passwd, "set a password for this computer"),
             "adduser": (self.adduser, "make an account on this computer"),
             "whoami": (lambda _: self.t.user or "user", "show who you are"),
@@ -84,7 +86,8 @@ class RemoteCommands:
         name, at, host = rest.pop(0).rpartition("@")
         return user or name or self.t.user or "user", host, port, rest
 
-    def _open(self, args: "list[str]", command: "str | None" = None) -> "tuple[RemoteTerminal, str]":
+    def _open(self, args: "list[str]", command: "str | None" = None, subsystem: str = "",
+              ) -> "tuple[RemoteTerminal, str]":
         user, host, port, rest = self._where(args)
         try:
             ip = self.d.resolve(host)
@@ -92,7 +95,8 @@ class RemoteCommands:
             raise TerminalError(f"Could not resolve hostname {host}: Name or service not known") from None
         session = None
         try:
-            session = RemoteTerminal(self.d, ip, "ssh", user, port, command or " ".join(rest) or None)
+            session = RemoteTerminal(self.d, ip, "ssh", user, port, command or " ".join(rest) or None,
+                                     subsystem=subsystem)
             session.reach()
         except SpectreError as exc:
             if session and session.conn.their_first >= 0:
@@ -105,9 +109,11 @@ class RemoteCommands:
         text = error.message
         return f"Unable to negotiate with {session.ip} port {session.port}: {text}" if text.startswith("no matching") else text
 
-    def ssh(self, args: "list[str]", command: "str | None" = None, then: "Callable[[str], str] | None" = None) -> str:
+    def ssh(self, args: "list[str]", command: "str | None" = None, then: "Callable[[str], str] | None" = None,
+            use: "Callable[[RemoteTerminal], str] | None" = None, subsystem: str = "") -> str:
+        """``then`` gets what a command says, and ``use`` the session itself."""
         try:
-            session, host = self._open(args, command)
+            session, host = self._open(args, command, subsystem)
         except SignInError as exc:
             return exc.message
         t, blob = self.t, session.host_key
@@ -115,7 +121,7 @@ class RemoteCommands:
         entry = f"{Reader(blob).text().decode()} {b64encode(blob).decode()}"
         known = [row.split(None, 1)[1] for row in self._file(KNOWN).splitlines() if row.split()[:1] == [place]]
         if entry in known:
-            return self._trusted(session, host, then)
+            return self._trusted(session, host, then, use)
         if known:
             session.close()
             line = [row.split()[0] for row in self._file(KNOWN).splitlines()].index(place) + 1
@@ -130,7 +136,7 @@ class RemoteCommands:
             if word.lower() == "yes" or word == session.fingerprint:
                 self._write(KNOWN, self._file(KNOWN) + f"{place} {entry}\n")
                 said = f"Warning: Permanently added '{place}' ({session.key_kind}) to the list of known hosts."
-                more = self._trusted(session, host, then)
+                more = self._trusted(session, host, then, use)
                 return said + ("\n" + more if more else "")
             if word.lower() == "no":
                 session.close()
@@ -142,11 +148,15 @@ class RemoteCommands:
         return (f"The authenticity of host '{host} ({session.ip})' can't be established.\n"
                 f"{session.key_kind} key fingerprint is {session.fingerprint}.\nThis key is not known by any other names.")
 
-    def _trusted(self, session: RemoteTerminal, host: str, then: "Callable[[str], str] | None") -> str:
+    def _trusted(self, session: RemoteTerminal, host: str, then: "Callable[[str], str] | None",
+                 use: "Callable[[RemoteTerminal], str] | None" = None) -> str:
         t, tries, who = self.t, [3], f"{session.user}@{host}"
 
         def inside() -> str:
+            if use:
+                return use(session)
             if session.wire.command is not None:  # type: ignore[union-attr]
+                session.finish()
                 out = session.read()
                 session.close()
                 return then(out) if then else out

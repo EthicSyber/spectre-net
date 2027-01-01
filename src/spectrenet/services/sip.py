@@ -1,10 +1,10 @@
 """The part of SIP (RFC 3261) that phones and call servers share: reliable messages over UDP, and calls."""
 from __future__ import annotations
 
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv6Address
 from typing import TYPE_CHECKING, Callable
 
-from ..addresses import UNSPECIFIED
+from ..addresses import IP, UNSPECIFIED, UNSPECIFIED6, in_url
 from ..clock import Timer
 from ..errors import SpectreError
 from ..packets.sip import SIP_PORT, SipMessage, user_of
@@ -23,7 +23,7 @@ REASONS = {100: "Trying", 180: "Ringing", 200: "OK", 400: "Bad Request", 403: "F
 class _Request:
     """A request on its way, sent again and again until somebody answers."""
 
-    def __init__(self, message: SipMessage, to: tuple[IPv4Address, int],
+    def __init__(self, message: SipMessage, to: tuple[IP, int],
                  answered: "Callable[[SipMessage | None], None]") -> None:
         self.message, self.to, self.answered = message, to, answered
         self.wait = FIRST_RETRY
@@ -36,9 +36,10 @@ class Endpoint:
 
     def __init__(self, device: "Device", address: IPv4Address | None = None, port: int = SIP_PORT) -> None:
         self.device, self.address, self.port = device, address, port
+        self.address6: IPv6Address | None = None  # the same for calls over IPv6
         self.legs: dict[str, Leg] = {}
         self.on_invite: "Callable[[Leg], None] | None" = None
-        self.on_register: "Callable[[SipMessage, IPv4Address, int], None] | None" = None
+        self.on_register: "Callable[[SipMessage, IP, int], None] | None" = None
         self._requests: dict[tuple[str, str], _Request] = {}
         self._answers: dict[tuple[str, str], tuple[float, SipMessage | None]] = {}
         self._unconfirmed: dict[str, Timer] = {}  # by call: final answers that still need an ACK
@@ -64,20 +65,24 @@ class Endpoint:
     def new_id(self) -> str:
         return f"{self.device.clock.random.getrandbits(48):012x}"
 
-    def source(self, to: IPv4Address) -> IPv4Address:
-        try:
-            return self.address or self.device.stack.source_for(to)
-        except SpectreError:
-            return UNSPECIFIED
+    def _chosen(self, to: IP) -> "IP | None":
+        return self.address if to.version == 4 else self.address6
 
-    def send(self, message: SipMessage, to: tuple[IPv4Address, int]) -> None:
+    def source(self, to: IP) -> IP:
+        """The address to call ``to`` from."""
         try:
-            self._socket.send(message.encode(), *to, src=self.address, dscp=SIGNALLING)
+            return self._chosen(to) or self.device.stack.source_for(to)
+        except SpectreError:
+            return UNSPECIFIED if to.version == 4 else UNSPECIFIED6
+
+    def send(self, message: SipMessage, to: tuple[IP, int]) -> None:
+        try:
+            self._socket.send(message.encode(), *to, src=self._chosen(to[0]), dscp=SIGNALLING)
         except SpectreError:
             pass  # no way out just now; the message is sent again soon
 
     # --- requests ----------------------------------------------------------
-    def request(self, message: SipMessage, to: tuple[IPv4Address, int],
+    def request(self, message: SipMessage, to: tuple[IP, int],
                 answered: "Callable[[SipMessage | None], None]") -> None:
         """Send a request until it is answered. ``answered`` gets every response, or None when nobody replied."""
         request = _Request(message, to, answered)
@@ -114,7 +119,7 @@ class Endpoint:
         request.answered(message)
 
     # --- answers -----------------------------------------------------------
-    def respond(self, request: SipMessage, to: tuple[IPv4Address, int], status: int, *,
+    def respond(self, request: SipMessage, to: tuple[IP, int], status: int, *,
                 extra: tuple[tuple[str, str], ...] = (), body: str = "", tag: str = "") -> None:
         said_to = request.get("To")
         if tag and ";tag=" not in said_to:
@@ -126,12 +131,12 @@ class Endpoint:
         if request.method == "INVITE" and status >= 200:
             self._until_confirmed(request.get("Call-ID"), answer, to, FIRST_RETRY, self.device.clock.now + GIVE_UP)
 
-    def _until_confirmed(self, call: str, answer: SipMessage, to: tuple[IPv4Address, int], wait: float,
+    def _until_confirmed(self, call: str, answer: SipMessage, to: tuple[IP, int], wait: float,
                          end: float) -> None:
         """The caller must hear how it ended, so repeat the final answer until its ACK is here."""
         self._unconfirmed[call] = self.device.clock.after(wait, self._repeat, call, answer, to, wait, end)
 
-    def _repeat(self, call: str, answer: SipMessage, to: tuple[IPv4Address, int], wait: float, end: float) -> None:
+    def _repeat(self, call: str, answer: SipMessage, to: tuple[IP, int], wait: float, end: float) -> None:
         del self._unconfirmed[call]
         if self.device.clock.now < end:
             self.send(answer, to)
@@ -139,7 +144,7 @@ class Endpoint:
         elif call in self.legs:
             self.legs[call].hang_up()
 
-    def _receive(self, data: bytes, src: IPv4Address, sport: int, _iface: object) -> None:
+    def _receive(self, data: bytes, src: IP, sport: int, _iface: object) -> None:
         try:
             message = SipMessage.decode(data)
         except SpectreError:
@@ -181,11 +186,11 @@ class Leg:
     ``state`` goes from "calling" or "offered" through "ringing" to "up" and "over".
     """
 
-    def __init__(self, endpoint: Endpoint, peer: tuple[IPv4Address, int], ours: str, theirs: str) -> None:
+    def __init__(self, endpoint: Endpoint, peer: tuple[IP, int], ours: str, theirs: str) -> None:
         self.endpoint, self.peer, self.ours, self.theirs = endpoint, peer, ours, theirs
         self.state = "calling"
         self.outgoing = True
-        self.call_id = f"{endpoint.new_id()}@{endpoint.source(peer[0])}"
+        self.call_id = f"{endpoint.new_id()}@{in_url(endpoint.source(peer[0]))}"
         self.started: float | None = None
         self.remote_sdp = ""
         self.on_ringing: Callable[[], None] = lambda: None
@@ -198,7 +203,7 @@ class Leg:
 
     # --- calling somebody --------------------------------------------------
     def _make(self, method: str, body: str = "") -> SipMessage:
-        here, there = self.endpoint.source(self.peer[0]), self.peer[0]
+        here, there = in_url(self.endpoint.source(self.peer[0])), in_url(self.peer[0])
         self._sequence += method != "CANCEL"
         # an answered call turns the names round: whoever hangs up is "From"
         to = f"<sip:{self.theirs}@{there}>" + (f";tag={self._their_tag}" if self._their_tag else "")
@@ -277,7 +282,7 @@ class Leg:
     def answer(self, sdp: str) -> None:
         if self.state not in ("offered", "ringing"):
             return
-        here = self.endpoint.source(self.peer[0])
+        here = in_url(self.endpoint.source(self.peer[0]))
         extra = ("Contact", f"<sip:{self.ours}@{here}:{self.endpoint.port}>"), ("Content-Type", "application/sdp")
         self.endpoint.respond(self._invite, self.peer, 200, extra=extra, body=sdp, tag=self._tag)
         self._up()

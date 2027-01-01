@@ -232,6 +232,9 @@ def internet(seed: int = 0) -> Network:
     web server (http://www.shop.example/) can be reached, through the firewall.
     office1 has to use the shop's own address, http://10.10.2.10/, because the
     public one leads out to the internet, as it does behind many real firewalls.
+
+    IPv6 runs everywhere next to IPv4. The provider lends the home router a network of its own (DHCPv6), nothing
+    is translated, and the shop's name leads to the shop from everywhere. All of it goes on working without IPv4.
     """
     net = Network(seed)
     isp = net.add(Router("isp", {"g0/0": "203.0.113.1/24", "g0/1": "192.0.2.1/29", "g0/2": "192.0.2.9/29",
@@ -249,9 +252,29 @@ def internet(seed: int = 0) -> Network:
         access-list 10 deny 192.168.0.0 0.0.255.255
         access-list 10 permit any
         interface range g0/0 - 2
-         ip access-group 10 in""")
-    web = net.add(PC("web", "198.51.100.10/24", "198.51.100.1", "198.51.100.10"))
-    web.serve_dns({"www.example.net": "198.51.100.10", "www.shop.example": "192.0.2.3"})
+         ip access-group 10 in
+        ipv6 unicast-routing
+        ipv6 local pool LENT 2001:db8:100::/40 56
+        ipv6 dhcp pool HOMES6
+         prefix-delegation pool LENT
+         dns-server 2001:db8:e::10
+        interface g0/0
+         ipv6 address 2001:db8:1::1/64
+         ipv6 nd other-config-flag
+         ipv6 dhcp server HOMES6
+        interface g0/1
+         ipv6 address 2001:db8:2::1/64
+        interface g0/2
+         ipv6 address 2001:db8:3::1/64
+        interface g0/3
+         ipv6 address 2001:db8:e::1/64
+        ipv6 route 2001:db8:a::/48 2001:db8:2::2
+        ipv6 route 2001:db8:b::/48 2001:db8:3::2""")
+    web = net.add(PC("web", "198.51.100.10/24", "198.51.100.1", ["198.51.100.10", "2001:db8:e::10"],
+                     ip6="2001:db8:e::10/64"))
+    names = web.serve_dns({"www.example.net": "198.51.100.10", "www.shop.example": "192.0.2.3"})
+    names.add("www.example.net", "2001:db8:e::10", "AAAA")
+    names.add("www.shop.example", "2001:db8:a:2::10", "AAAA")
     web.serve_http({"/": "<h1>Example dot net</h1>\n"})
 
     net.add(HomeRouter("home"))
@@ -285,9 +308,24 @@ def internet(seed: int = 0) -> Network:
         access-group FROM-INTERNET in interface outside
         dhcpd dns 198.51.100.10
         dhcpd address 10.10.1.100-10.10.1.150 inside
-        dhcpd enable inside""")
+        dhcpd enable inside
+        ipv6 dhcp pool OFFICE6
+         dns-server 2001:db8:e::10
+        interface g0/0
+         ipv6 address 2001:db8:2::2/64
+         ipv6 nd suppress-ra
+        interface g0/1
+         ipv6 address 2001:db8:a:1::1/64
+         ipv6 nd other-config-flag
+         ipv6 dhcp server OFFICE6
+        interface g0/2
+         ipv6 address 2001:db8:a:2::1/64
+        ipv6 route outside ::/0 2001:db8:2::1
+        object network SHOP6
+         host 2001:db8:a:2::10
+        access-list FROM-INTERNET extended permit tcp any6 object SHOP6 eq www""")
     net.add(PC("office1", ip="dhcp"))
-    shop_server = net.add(PC("shop", "10.10.2.10/24", "10.10.2.1"))
+    shop_server = net.add(PC("shop", "10.10.2.10/24", "10.10.2.1", ip6="2001:db8:a:2::10/64"))
     shop_server.serve_http({"/": "<h1>The shop is open</h1>\n"})
 
     r1 = net.add(Router("r1", {"g0/0": "10.20.0.1/24", "g0/1": "192.0.2.10/29"}))
@@ -312,7 +350,30 @@ def internet(seed: int = 0) -> Network:
          ip access-group STAFF in
          ip nat inside
         interface g0/1
-         ip nat outside""")
+         ip nat outside
+        ipv6 unicast-routing
+        ipv6 access-list STAFF6
+         remark the same for IPv6, and never anybody from outside
+         permit udp 2001:DB8:B:1::/64 any eq domain
+         permit tcp 2001:DB8:B:1::/64 any eq www
+         permit icmp 2001:DB8:B:1::/64 any echo-request
+         permit icmp any any nd-ns
+         permit icmp any any nd-na
+         permit icmp any any router-solicitation
+         deny ipv6 any any log
+        ipv6 access-list FROM-INTERNET
+         permit icmp any any
+         permit tcp any any established
+         permit udp any eq domain any
+         deny ipv6 any any log
+        interface g0/0
+         ipv6 address 2001:db8:b:1::1/64
+         ipv6 nd ra dns server 2001:db8:e::10
+         ipv6 traffic-filter STAFF6 in
+        interface g0/1
+         ipv6 address 2001:db8:3::2/64
+         ipv6 traffic-filter FROM-INTERNET in
+        ipv6 route ::/0 2001:db8:3::1""")
     net.add(PC("branch1", ip="dhcp"))
 
     net.connect("web", "isp:g0/3")
@@ -443,21 +504,29 @@ def branches(seed: int = 0) -> Network:
 
     HSRP and VRRP share the gateway addresses, OSPF runs inside and over the
     tunnels, BGP talks to the providers, and one DHCP server serves both sites.
-    IPv6 runs next to IPv4 on the office networks.
+    IPv6 runs next to all of it: OSPFv3 inside and over the tunnels, BGP with the
+    providers, and addresses from the same server by DHCPv6. Nothing needs IPv4: without
+    it the tunnels are gone too, and the branch reaches the office straight through the provider.
     """
     net = Network(seed)
     gw1, gw2 = net.add(Router("gw1", 3)), net.add(Router("gw2", 3))
     isp1, isp2 = net.add(Router("isp1", 3)), net.add(Router("isp2", 3))
     br1 = net.add(Router("br1", 2))
     lan, dmz = net.add(Switch("lan", 6)), net.add(Switch("dmz", 4))
-    server = net.add(PC("server", "10.10.0.10/24", "10.10.0.1", dns="10.10.0.10", ip6="2001:db8:10::10/64"))
+    server = net.add(PC("server", "10.10.0.10/24", "10.10.0.1", dns=["10.10.0.10", "2001:db8:10::10"], ip6="2001:db8:10::10/64"))
     pc1 = net.add(PC("pc1", dns="10.10.0.10"))
     pc2 = net.add(PC("pc2", dns="10.10.0.10"))
-    www = net.add(PC("www", "203.0.113.10/24", "203.0.113.1", ipv6=False))
-    visitor = net.add(PC("visitor", "100.64.0.10/24", "100.64.0.1", ipv6=False))
+    www = net.add(PC("www", "203.0.113.10/24", "203.0.113.1", ip6="2001:db8:113::10/64"))
+    visitor = net.add(PC("visitor", "100.64.0.10/24", "100.64.0.1", ip6="2001:db8:64::10/64"))
 
-    server.serve_dns({"www.example.com": "203.0.113.10", "server.example.com": "10.10.0.10",
-                      "news.example.net": "100.64.0.10"}).add("server.example.com", "2001:db8:10::10", "AAAA")
+    names = server.serve_dns({"www.example.com": "203.0.113.10", "server.example.com": "10.10.0.10",
+                              "news.example.net": "100.64.0.10"})
+    for name, ip in (("www.example.com", "2001:db8:113::10"), ("server.example.com", "2001:db8:10::10"),
+                     ("news.example.net", "2001:db8:64::10")):
+        names.add(name, ip, "AAAA")
+    for network in ("2001:db8:10::/64", "2001:db8:20::/64"):
+        server.serve_dhcp6(network, dns="2001:db8:10::10", name="office" if ":10:" in network else "branch",
+                           domain="example.com")
     server.serve_dhcp("10.10.0.0/24", router="10.10.0.1", dns="10.10.0.10",
                       exclude=[("10.10.0.1", "10.10.0.99")])
     server.serve_dhcp("10.20.0.0/24", router="10.20.0.1", dns="10.10.0.10", name="branch")
@@ -475,6 +544,7 @@ def branches(seed: int = 0) -> Network:
     for n, gateway, priority, provider, outside, far in (
             (1, gw1, 110, 64601, "198.51.100.2", "198.51.100.1"),
             (2, gw2, 100, 64602, "198.51.100.10", "198.51.100.9")):
+        outside6, far6 = f"2001:db8:51:{n}::2", f"2001:db8:51:{n}::1"
         gateway.configure(f"""
             ipv6 unicast-routing
             interface Loopback0
@@ -483,6 +553,8 @@ def branches(seed: int = 0) -> Network:
              description Office network
              ip address 10.10.0.{n + 1} 255.255.255.0
              ipv6 address 2001:db8:10::{n}/64
+             ipv6 nd managed-config-flag
+             ipv6 ospf 1 area 0
              ip nat inside
              standby 1 ip 10.10.0.1
              standby 1 priority {priority}
@@ -492,11 +564,15 @@ def branches(seed: int = 0) -> Network:
             interface g0/1
              description To the provider
              ip address {outside} 255.255.255.252
+             ipv6 address {outside6}/64
+             ipv6 nd ra suppress
              ip nat outside
              no shutdown
             interface g0/2
              description Public servers
              ip address 203.0.113.{n + 1} 255.255.255.0
+             ipv6 address 2001:db8:113::{n}/64
+             ipv6 ospf 1 area 0
              vrrp 1 ip 203.0.113.1
              vrrp 1 priority {priority}
              no shutdown
@@ -504,6 +580,7 @@ def branches(seed: int = 0) -> Network:
              description To the branch
              ip address 10.254.{n}.1 255.255.255.252
              ipv6 address 2001:db8:fe:{n}::1/64
+             ipv6 ospf 1 area 0
              keepalive 5 3
              tunnel source g0/1
              tunnel destination 198.51.100.6
@@ -522,20 +599,42 @@ def branches(seed: int = 0) -> Network:
              neighbor 10.255.0.{3 - n} next-hop-self
              neighbor {far} remote-as {provider}
              neighbor {far} prefix-list OURS out
+             neighbor {far6} remote-as {provider}
+             no neighbor {far6} activate
+             neighbor 2001:db8:10::{3 - n} remote-as 65010
+             no neighbor 2001:db8:10::{3 - n} activate
+             address-family ipv6
+              network 2001:db8:10::/64
+              network 2001:db8:113::/64
+              neighbor {far6} activate
+              neighbor {far6} prefix-list OURS6 out
+              neighbor {far6} prefix-list NO-BRANCH6 in
+              neighbor 2001:db8:10::{3 - n} activate
+              neighbor 2001:db8:10::{3 - n} next-hop-self
             ip prefix-list OURS permit 203.0.113.0/24
+            ipv6 prefix-list OURS6 permit 2001:db8:113::/64
+            ipv6 prefix-list OURS6 permit 2001:db8:10::/64
+            ipv6 prefix-list NO-BRANCH6 deny 2001:db8:20::/64
+            ipv6 prefix-list NO-BRANCH6 permit ::/0 le 64
+            ipv6 router ospf 1
+             router-id 10.255.0.{n}
+             passive-interface g0/2
             access-list 1 permit 10.10.0.0 0.0.0.255
-            ip nat inside source list 1 interface g0/1 overload
-            ipv6 route 2001:db8:20::/64 Tunnel0 2001:db8:fe:{n}::2""")
+            ip nat inside source list 1 interface g0/1 overload""")
     gw1.configure("""
         route-map FIRST permit 10
          set local-preference 200
         router bgp 65010
-         neighbor 198.51.100.1 route-map FIRST in""")
+         neighbor 198.51.100.1 route-map FIRST in
+         address-family ipv6
+          neighbor 2001:db8:51:1::1 route-map FIRST in""")
     gw2.configure("""
         route-map LONGER permit 10
          set as-path prepend 65010 65010
         router bgp 65010
-         neighbor 198.51.100.9 route-map LONGER out""")
+         neighbor 198.51.100.9 route-map LONGER out
+         address-family ipv6
+          neighbor 2001:db8:51:2::1 route-map LONGER out""")
     isp1.configure("""
         interface g0/0
          ip address 198.51.100.1 255.255.255.252
@@ -550,7 +649,27 @@ def branches(seed: int = 0) -> Network:
          redistribute connected
          neighbor 198.51.100.2 remote-as 65010
          neighbor 198.51.100.2 default-originate
-         neighbor 192.0.2.2 remote-as 64602""")
+         neighbor 192.0.2.2 remote-as 64602
+        ipv6 unicast-routing
+        interface g0/0
+         ipv6 address 2001:db8:51:1::1/64
+        interface g0/1
+         ipv6 address 2001:db8:51:3::1/64
+        interface g0/2
+         ipv6 address 2001:db8:51:4::1/64
+        ipv6 route 2001:db8:20::/64 2001:db8:51:3::2
+        router bgp 64601
+         bgp router-id 192.0.2.1
+         neighbor 2001:db8:51:1::2 remote-as 65010
+         no neighbor 2001:db8:51:1::2 activate
+         neighbor 2001:db8:51:4::2 remote-as 64602
+         no neighbor 2001:db8:51:4::2 activate
+         address-family ipv6
+          redistribute connected
+          redistribute static
+          neighbor 2001:db8:51:1::2 activate
+          neighbor 2001:db8:51:1::2 default-originate
+          neighbor 2001:db8:51:4::2 activate""")
     isp2.configure("""
         interface g0/0
          ip address 198.51.100.9 255.255.255.252
@@ -565,28 +684,54 @@ def branches(seed: int = 0) -> Network:
          redistribute connected
          neighbor 198.51.100.10 remote-as 65010
          neighbor 198.51.100.10 default-originate
-         neighbor 192.0.2.1 remote-as 64601""")
+         neighbor 192.0.2.1 remote-as 64601
+        ipv6 unicast-routing
+        interface g0/0
+         ipv6 address 2001:db8:51:2::1/64
+        interface g0/1
+         ipv6 address 2001:db8:64::1/64
+        interface g0/2
+         ipv6 address 2001:db8:51:4::2/64
+        router bgp 64602
+         bgp router-id 192.0.2.2
+         neighbor 2001:db8:51:2::2 remote-as 65010
+         no neighbor 2001:db8:51:2::2 activate
+         neighbor 2001:db8:51:4::1 remote-as 64601
+         no neighbor 2001:db8:51:4::1 activate
+         address-family ipv6
+          redistribute connected
+          neighbor 2001:db8:51:2::2 activate
+          neighbor 2001:db8:51:2::2 default-originate
+          neighbor 2001:db8:51:4::1 activate""")
     br1.configure("""
         ipv6 unicast-routing
         interface g0/0
          ip address 198.51.100.6 255.255.255.252
+         ipv6 address 2001:db8:51:3::2/64
+         ipv6 nd ra suppress
          ip nat outside
          no shutdown
         interface g0/1
          ip address 10.20.0.1 255.255.255.0
          ipv6 address 2001:db8:20::1/64
+         ipv6 nd managed-config-flag
+         ipv6 dhcp relay destination 2001:db8:10::10
+         ipv6 ospf 1 area 0
          ip helper-address 10.10.0.10
          ip nat inside
          no shutdown
         interface Tunnel1
          ip address 10.254.1.2 255.255.255.252
          ipv6 address 2001:db8:fe:1::2/64
+         ipv6 ospf 1 area 0
          keepalive 5 3
          tunnel source g0/0
          tunnel destination 198.51.100.2
         interface Tunnel2
          ip address 10.254.2.2 255.255.255.252
          ipv6 address 2001:db8:fe:2::2/64
+         ipv6 ospf 1 area 0
+         ipv6 ospf cost 2000
          keepalive 5 3
          tunnel source g0/0
          tunnel destination 198.51.100.10
@@ -597,8 +742,10 @@ def branches(seed: int = 0) -> Network:
         ip route 0.0.0.0 0.0.0.0 198.51.100.5
         access-list 1 permit 10.20.0.0 0.0.0.255
         ip nat inside source list 1 interface g0/0 overload
-        ipv6 route 2001:db8:10::/64 Tunnel1 2001:db8:fe:1::1
-        ipv6 route 2001:db8:10::/64 Tunnel2 2001:db8:fe:2::1 5""")
+        ipv6 router ospf 1
+         router-id 10.255.0.3
+         passive-interface g0/1
+        ipv6 route ::/0 2001:db8:51:3::1""")
 
     for port, name in enumerate(("gw1:g0/0", "gw2:g0/0", "server", "pc1"), 1):
         net.connect(f"lan:g0/{port}", name)

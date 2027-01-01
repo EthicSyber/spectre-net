@@ -70,7 +70,7 @@ def _options(args: list[str], values: str, flags: str) -> tuple[dict[str, str], 
     queue = list(args)
     while queue:
         arg = queue.pop(0)
-        if len(arg) >= 2 and arg[0] in "-/" and not arg[1:].isdigit():
+        if len(arg) >= 2 and arg[0] in "-/" and (not arg[1:].isdigit() or arg[1:] in flags):
             letter, attached = arg[1], arg[2:]
             if letter in values:
                 if not attached and not queue:
@@ -131,7 +131,7 @@ class HostTerminal(Terminal):
             "ip": (self._ip, "show or change addresses, links, routes and neighbours (-6 for IPv6)"),
             "ifconfig": (self._ifconfig, "show or change interfaces"),
             "ipconfig": (self._ipconfig, "show interfaces, Windows style (/all /renew /release /flushdns)"),
-            "dhclient": (self._dhclient, "get an address by DHCP (-r to release)"),
+            "dhclient": (self._dhclient, "get an address by DHCP (-6 for IPv6, -r to release)"),
             "arp": (self._arp, "show the IP to MAC table (-a), or delete an entry (-d)"),
             "netsh": (self._netsh, "netsh interface ipv6 show neighbors, or netsh wlan for Wi-Fi"),
             "nmcli": (lambda args: wifi.nmcli(self.device, args), "Wi-Fi: nmcli dev wifi [connect NAME ...]"),
@@ -597,7 +597,7 @@ class HostTerminal(Terminal):
         link = v6.links.get(iface)
         for a in [*iface.v6.addresses, *([link] if link else [])]:
             flags = {"tentative": " tentative", "duplicate": " tentative dadfailed"}.get(a.state, "")
-            flags = " dynamic" * (a.origin == "auto") + flags
+            flags = " dynamic" * (a.origin in ("auto", "dhcp")) + flags
             lives = ["forever" if t is None else f"{max(0, round(t - now))}sec"
                      for t in (a.valid_until, a.preferred_until)]
             out += [f"    inet6 {a} scope {'link' if a.ip.is_link_local else 'global'}{flags}",
@@ -846,8 +846,20 @@ class HostTerminal(Terminal):
                             f"{self._adapter(client.iface)} : unable to contact your DHCP server. "
                             "Request has timed out.")
             what = ""
+        if what in ("renew6", "release6"):
+            if not d.dhcp6_clients:
+                return ("\nWindows IP Configuration\n\nThe operation failed as no adapter is in the state "
+                        "permissible for\nthis operation.")
+            for six in list(d.dhcp6_clients.values()):
+                if what == "release6":
+                    six.stop()
+                elif self._lease6(six.iface.name, False):
+                    return (f"\nWindows IP Configuration\n\nAn error occurred while renewing interface "
+                            f"{self._adapter(six.iface)} : unable to contact your DHCP server. "
+                            "Request has timed out.")
+            what = ""
         if what not in ("", "all"):
-            return "\nError: unrecognized or incomplete command line.\n\nUSAGE:\n    ipconfig [/all | /renew | /release | /flushdns | /displaydns]"
+            return "\nError: unrecognized or incomplete command line.\n\nUSAGE:\n    ipconfig [/all | /renew | /release | /renew6 | /release6 | /flushdns | /displaydns]"
 
         def field(label: str, value: object) -> str:
             return f"   {label}{_dots(label)}: {value}".rstrip()
@@ -921,9 +933,11 @@ class HostTerminal(Terminal):
             raise results[0]
 
     def _dhclient(self, args: list[str]) -> str:
-        opts, rest = _options(args, "", "rv")
+        opts, rest = _options(args, "", "rv46")
         name = rest[0] if rest else next(iter(self.device.interfaces))
         self.device.interface(name)
+        if "6" in opts:
+            return self._dhclient6(name, "r" in opts, "v" in opts)
         if "r" in opts:
             if name in self.device.dhcp_clients:
                 self.device.dhcp_clients[name].stop()
@@ -936,6 +950,31 @@ class HostTerminal(Terminal):
         return (f"DHCPACK of {client.lease.your_ip} from {client.server}\n"
                 f"bound to {client.lease.your_ip} -- renewal in {(client.lease.lease or 0) // 2} seconds."
                 if "v" in opts else "")
+
+    def _lease6(self, name: str, address: bool = True) -> "SpectreError | None":
+        """Ask a DHCPv6 server for an address now. The error, if that failed."""
+        d, results = self.device, []
+        client = d.dhcp6_clients.get(name)
+        if not client or address and not client.address:
+            d.ask_dhcp6(name)
+            client = d.dhcp6_clients[name]
+        if not client.iface.is_up:
+            return DhcpTimeoutError(f"{name}: the link is down")
+        client.start(results.append)
+        d.clock.run(until=lambda: bool(results))
+        return results[0] if results else None
+
+    def _dhclient6(self, name: str, release: bool, talk: bool) -> str:
+        if release:
+            client = self.device.dhcp6_clients.pop(name, None)
+            if client:
+                client.stop()
+            return ""
+        if self._lease6(name):
+            return "No working leases in persistent database - sleeping."
+        client = self.device.dhcp6_clients[name]
+        return "\n".join(f"PRC: Bound to lease {client.server.hex(':')}.\nbound to {g.what}"
+                         for g in client.granted(False)) if talk else ""
 
     # --- tables ------------------------------------------------------------
     def _arp(self, args: list[str]) -> str:
@@ -1263,10 +1302,10 @@ class HostTerminal(Terminal):
 
     def _ffplay(self, args: list[str]) -> str:
         opts, rest = _options(args, "t", "")
-        found = re.fullmatch(r"rtsp://([^/:]+)(?::\d+)?(/.*)?", rest[0]) if len(rest) == 1 else None
+        found = re.fullmatch(r"rtsp://([^/:\[\]]+|\[[^/\[\]]+\])(?::\d+)?(/.*)?", rest[0]) if len(rest) == 1 else None
         if not found:
             raise UsageError("use: ffplay -t SECONDS rtsp://CAMERA/live")
-        self._lookup(found.group(1))
+        self._lookup(found.group(1).strip("[]"))
         seconds = _whole(opts.get("t", "5"), 1, 3600)
         try:
             result = self.device.watch_camera(rest[0], seconds)
@@ -1287,7 +1326,7 @@ class HostTerminal(Terminal):
         except NoRouteError:
             return f"nc: connect to {where} (tcp) failed: Network is unreachable"
         except TransportError as exc:
-            reason = "No route to host" if exc.code == "tcp.unreachable" else "Connection timed out"
+            reason = "Permission denied" if exc.details.get("prohibited") else "No route to host" if exc.code == "tcp.unreachable" else "Connection timed out"
             return f"nc: connect to {where} (tcp) failed: {reason}"
         conn.close()
         self.device.clock.run(until=lambda: conn.state in ("FIN_WAIT_2", "TIME_WAIT", "CLOSED"))

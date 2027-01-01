@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.14.0
+
+**New**
+
+- [IPv6 everywhere](docs/ipv6.md): OSPF version 3, BGP for IPv6, access lists, DHCPv6 with relays and networks lent to
+  customers, and IPv6 on firewalls, home routers, phones, printers and cameras.
+- The sample labs `internet` and `branches` run IPv6 next to IPv4, and go on working without IPv4.
+- [Copying files](docs/signing-in.md#copy-files) over SSH: `scp` and `sftp` on computers, `pc.sftp(...)` from Python, `copy` to and
+  from `scp:` and `sftp:` on routers and switches, and `ip scp server enable`. Compared with OpenSSH.
+- Routers and switches have flash memory: `copy ... flash:NAME`, `dir`, `more` and `delete`.
+- `serve_dhcp6`, `ask_dhcp6`, `HomeRouter.open_port` and `close_port`, `ip6=` and `gateway6=` for phones, printers and cameras.
+- Events `dhcp6.leased`, `dhcp6.bound`, `dhcp6.failed`, `dhcp6.refused`, `dhcp6.expired`, `dhcp6.released`, `dhcp6.exhausted`,
+  `dhcp6.relayed`, `copy.stored` and `copy.read`.
+
+**Changed**
+
+- Home routers, firewalls, phones, printers and cameras have IPv6 switched on, as most are sold today. A home router only
+  uses it when the provider offers it, and `ipv6=False` turns it off.
+- In the sample labs `internet` and `branches`, names lead to IPv6 addresses first. `curl -4` and `ping -4` show the IPv4 way.
+
+**Fixed**
+
+- A single command over SSH waits for its answer when a real computer needs a moment to think.
+- A home router asks its next DNS server when the first one stays silent.
+
 ## 0.13.0
 
 **New**

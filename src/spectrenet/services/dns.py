@@ -17,6 +17,7 @@ PORT = 53
 MOST = 1232  # bytes in one answer over UDP; most servers draw the line here, and longer ones need TCP
 TIMEOUT, ATTEMPTS = 2.0, 4
 FORWARD_TIMEOUT = 5.0
+FORWARD_NEXT = 1.0  # seconds before the next server is asked as well
 
 
 def clean(name: str) -> str:
@@ -34,6 +35,7 @@ class DnsServer:
                  forwarder: str | None = None) -> None:
         self.device = device
         self.records: list[DnsRecord] = []
+        self._answered: IP | None = None
         self.forwarder = to_any(forwarder) if forwarder else None
         for name, addresses in (records or {}).items():
             for address in [addresses] if isinstance(addresses, str) else addresses:
@@ -125,7 +127,7 @@ class DnsServer:
         code, answers = self.answer(query.question)
         self.device.emit("dns.query", client=src, query=query.question.name,
                          type=query.question.type, answers=len(answers))
-        if code == NXDOMAIN and self.forwarder:
+        if code == NXDOMAIN and self._upstreams():
             self._forward(query, reply)
             return
         reply(replace(query, response=True, rcode=code, answers=tuple(answers), authoritative=True))
@@ -141,9 +143,19 @@ class DnsServer:
         except NetworkError as exc:
             self.device.emit("dns.failed", client=dst, reason=str(exc))
 
+    def _upstreams(self) -> list[IP]:
+        return [self.forwarder] if self.forwarder else []
+
     def _forward(self, query: DnsMessage, answer: "Callable[[DnsMessage], None]") -> None:
+        """Ask the servers further on. When one stays silent or can't be reached, the next one is asked as well."""
+        servers = self._upstreams()
+        servers.sort(key=lambda s: s != self._answered)  # the one that answered last time goes first
+        waiting = iter(list(servers))
+        failed = replace(query, response=True, rcode=SERVFAIL)
+
         def finish(message: DnsMessage) -> None:
-            timer.cancel()
+            giving_up.cancel()
+            moving_on.cancel()
             upstream.close()
             answer(message)
 
@@ -152,16 +164,27 @@ class DnsServer:
                 message = DnsMessage.decode(data)
             except PacketError:
                 return
-            if src == self.forwarder and message.ident == query.ident and message.response:
+            if src in servers and message.ident == query.ident and message.response:
+                self._answered = src
                 finish(replace(message, authoritative=False))
 
-        failed = replace(query, response=True, rcode=SERVFAIL)
-        upstream = self.device.stack.udp_open(0, reply, lambda *_: finish(failed))
-        timer = self.device.clock.after(FORWARD_TIMEOUT, finish, failed)
-        try:
-            upstream.send(query.encode(), self.forwarder, PORT)
-        except NetworkError:
-            finish(failed)
+        def ask(silent: bool = False) -> None:
+            nonlocal moving_on
+            moving_on.cancel()
+            for server in waiting:
+                try:
+                    upstream.send(query.encode(), server, PORT)
+                except NetworkError:
+                    continue
+                moving_on = self.device.clock.after(FORWARD_NEXT, ask, True)
+                return
+            if not silent:  # nobody is left, and the last one can't be reached
+                finish(failed)
+
+        upstream = self.device.stack.udp_open(0, reply, lambda *_: ask())
+        giving_up = moving_on = self.device.clock.after(FORWARD_TIMEOUT, finish, failed)
+        moving_on = self.device.clock.after(FORWARD_NEXT, ask, True)
+        ask()
 
 
 Callback = Callable[["DnsMessage | None", "SpectreError | None"], None]

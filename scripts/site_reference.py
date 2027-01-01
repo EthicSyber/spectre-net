@@ -22,6 +22,7 @@ from spectrenet.errors import SpectreError
 from spectrenet.faults import Faults
 from spectrenet.link import Link
 from spectrenet.junos_schema import SCHEMA, Leaf, Many
+from spectrenet.copying import FileSession
 from spectrenet.remote import RemoteTerminal
 from spectrenet.routeros_menus import MENUS
 from spectrenet.terminal import FirewallTerminal, HostTerminal, Terminal
@@ -43,11 +44,11 @@ GROUPS = [
     ("Simple boxes", "They have no command line. `status()` shows what you would see by looking at them.",
      ["Hub", "UnmanagedSwitch", "MediaConverter", "PowerInjector"]),
     ("Recordings, results and terminals", "", ["Capture", "CapturedFrame", "Event", "PingResult", "PingReply",
-                                               "TraceResult", "Terminal", "RemoteTerminal"]),
+                                               "TraceResult", "Terminal", "RemoteTerminal", "FileSession"]),
 ]
 ELSEWHERE = {"Faults": Faults, "Link": Link, "CiscoDevice": CiscoDevice, "CapturedFrame": CapturedFrame,
              "PingResult": tools.PingResult, "PingReply": tools.PingReply, "TraceResult": tools.TraceResult,
-             "Terminal": Terminal, "RemoteTerminal": RemoteTerminal}
+             "Terminal": Terminal, "RemoteTerminal": RemoteTerminal, "FileSession": FileSession}
 
 NOTES = {
     "CapturedFrame": "One recorded frame: when, on which device and port, and its bytes. `str()` gives a tcpdump-style line.",
@@ -104,7 +105,8 @@ INSIDE = {"attached", "neighbor_heard", "address_bound", "addresses_changed", "r
           "sending", "urgent", "cable_power", "station_ready", "station_gone", "radio_changed", "bridge_frame", "missing",
           "apply", "native_vlan", "like", "push", "to_members", "update_dhcp", "level", "busy_until", "recent_ping_ids",
           "snmp_agent", "describe", "far_end_ready", "impair", "transmit", "deliver", "lan",
-          "admits", "set_ways", "swap", "arrive", "wait", "sign_in", "prove", "trust", "reach", "read", "greeting"}
+          "admits", "set_ways", "swap", "arrive", "wait", "sign_in", "prove", "trust", "reach", "read", "greeting", "finish",
+          "hears_dhcp6", "router_advised", "dhcp6_bound", "use_prefix", "shelf", "copies"}
 SAME = {"terminal", "status", "power_on", "set_ip", "free_port", "power_off"}  # described once, on Device
 
 
@@ -170,7 +172,7 @@ def _class(name: str, thing: type, known: set[str]) -> list[str]:
         out += [f"Also does everything a [{parent}](#{parent.lower()}) does.", ""]
     for key, value in ({**vars(Duties), **vars(thing)} if name == "Device" else vars(thing)).items():
         plain = value.__func__ if isinstance(value, (staticmethod, classmethod)) else value
-        if key.startswith("_") or key in INSIDE or key in SAME and name not in ("Device", "Faults"):
+        if key.startswith("_") or key in INSIDE and name != "FileSession" or key in SAME and name not in ("Device", "Faults"):
             continue
         words = NOTES.get(f"{name}.{key}")
         if isinstance(plain, property):
@@ -217,9 +219,9 @@ def api() -> str:
 FAMILIES = [
     ("Frames and packets", ("frame", "packet", "icmp")), ("Cables, ports and power", ("link", "device", "fault", "power", "port", "microwave")),
     ("Switching", ("mac", "stp", "channel", "security", "snooping", "guard", "storm", "cdp", "neighbor")),
-    ("Addresses and names", ("arp", "ndp", "dhcp", "dns", "ipv6", "router")),
+    ("Addresses and names", ("arp", "ndp", "dhcp", "dhcp6", "dns", "ipv6", "router")),
     ("Routing", ("ospf", "bgp", "gateway", "tunnel")), ("Filtering and address translation", ("acl", "filter", "nat", "firewall", "connection")),
-    ("Connections and services", ("tcp", "http", "tftp", "printer", "camera")),
+    ("Connections and services", ("tcp", "http", "tftp", "copy", "printer", "camera")),
     ("Signing in", ("login", "ssh", "radius", "tacacs", "config")),
     ("Phones", ("phone", "voice")), ("Wireless", ("wifi", "capwap")),
     ("Data centre", ("balancer", "proxy", "storage", "nfs", "iscsi", "monitor", "snmp", "syslog", "ntp")),
@@ -255,6 +257,11 @@ MEANING = {
     "dhcp.leased": "A server gave an address out.", "dhcp.bound": "A client has its address.", "dhcp.failed": "No server answered.",
     "dhcp.refused": "A server said no.", "dhcp.expired": "A lease ran out.", "dhcp.released": "A client gave its address back.",
     "dhcp.exhausted": "The pool is empty.", "dhcp.relayed": "A router passed a request on to a server elsewhere.",
+    "dhcp6.leased": "A DHCPv6 server gave out an address or a network.", "dhcp6.bound": "A client has what it asked for.",
+    "dhcp6.failed": "No DHCPv6 server answered.", "dhcp6.refused": "A DHCPv6 server said no.", "dhcp6.expired": "A DHCPv6 lease ran out.",
+    "dhcp6.released": "A client gave its IPv6 address or network back.", "dhcp6.exhausted": "The DHCPv6 pool is empty.",
+    "dhcp6.relayed": "A router passed a DHCPv6 message on, in either direction.",
+    "copy.stored": "Somebody put a file here over SSH.", "copy.read": "Somebody fetched a file over SSH.",
     "dhcp.untrusted_relay": "A server ignored a request that a switch had marked.",
     "dns.query": "A DNS server was asked.", "dns.failed": "A DNS server could not answer.", "ipv6.address": "An IPv6 address is ready for use.",
     "ipv6.duplicate": "An IPv6 address was already taken.", "ipv6.conflict": "Somebody else claims our IPv6 address.",
@@ -374,7 +381,9 @@ MODES = {"user": "Before `enable`", "exec": "After `enable`", "config": "`config
          "range": "`interface range`", "subif": "`interface g0/0.10`", "vlan": "`vlan N`", "dhcp": "`ip dhcp pool NAME`",
          "stdacl": "`ip access-list standard NAME`", "extacl": "`ip access-list extended NAME`", "arpacl": "`arp access-list NAME`",
          "voip": "`voice service voip`", "voipsip": "`sip`, under `voice service voip`", "vglobal": "`voice register global`",
-         "vdn": "`voice register dn N`", "vpool": "`voice register pool N`", "ospf": "`router ospf N`", "bgp": "`router bgp N`",
+         "vdn": "`voice register dn N`", "vpool": "`voice register pool N`", "ospf": "`router ospf N`", "bgp": "`router bgp N`", "ospf6": "`ipv6 router ospf N`",
+         "bgp4": "`address-family ipv4`, under `router bgp N`", "bgp6": "`address-family ipv6`, under `router bgp N`",
+         "acl6": "`ipv6 access-list NAME`", "dhcp6": "`ipv6 dhcp pool NAME`", "dhcp6phones": "`vendor-specific 9`, in an IPv6 pool",
          "routemap": "`route-map NAME`", "track": "`track N`", "object": "`object network NAME`", "policy": "`policy-map NAME`",
          "class": "`class NAME`, under a policy map", "bba": "`bba-group pppoe NAME`", "ikeproposal": "`crypto ikev2 proposal NAME`",
          "ikepolicy": "`crypto ikev2 policy NAME`", "keyring": "`crypto ikev2 keyring NAME`", "keypeer": "`peer NAME`, in a keyring",

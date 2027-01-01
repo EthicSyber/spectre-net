@@ -23,15 +23,16 @@ def _shut(port: str, cause: str) -> str:
 
 def _routing(event: "Event", debugging: "set[str] | frozenset[str]") -> list[str]:
     name = getattr(event, "interface", "")
+    protocol = "OSPFv3" if getattr(getattr(event, "ip", None), "version", 4) == 6 else "OSPF"
     if event.name == "ospf.neighbor":
         text = (f"Process {event.process}, Nbr {event.id} on {name} from {event.old} to {event.new}, {event.reason}")
         if "FULL" in (event.old, event.new) or event.new == "DOWN" and event.old not in ("INIT", "DOWN"):
-            return [f"%OSPF-5-ADJCHG: {text}"]
-        return [f"OSPF-{event.process} ADJ   {short_name(name)}: {event.id} from {event.old} to {event.new}, "
+            return [f"%{protocol}-5-ADJCHG: {text}"]
+        return [f"{protocol}-{event.process} ADJ   {short_name(name)}: {event.id} from {event.old} to {event.new}, "
                 f"{event.reason}"] if "ospf" in debugging else []
     if event.name == "ospf.duplicate_id":
         return [
-            f"%OSPF-4-DUP_RTRID_NBR: OSPF detected duplicate router-id {event.id} from {event.ip} on interface {name}"
+            f"%{protocol}-4-DUP_RTRID_NBR: {protocol} detected duplicate router-id {event.id} from {event.ip} on interface {name}"
         ]
     if event.name == "ospf.mismatch":
         return [f"OSPF HELLO {short_name(name)}: Mismatched parameters from {event.ip}: {event.reason}"] \
@@ -153,7 +154,15 @@ def console(event: "Event", device: "CiscoDevice", debugging: "set[str] | frozen
                    f"%LINEPROTO-5-UPDOWN: Line protocol on Interface {name}, changed state to {state}"]
     elif event.name == "acl.logged":
         action = "permitted" if event.permitted else "denied"
-        if not event.extended:
+        if event.src.version == 6:
+            ports = event.proto in ("tcp", "udp")
+            ends = [f"{ip}({port})" if ports else str(ip) for ip, port in (
+                (event.src, event.sport), (event.dst, event.dport))]
+            kind = {"icmp6": "DP"}.get(event.proto, "P" if ports else "NP")
+            about = f" ({event.icmp[0]}/{event.icmp[1]})" if kind == "DP" else ""
+            out = [f"%IPV6_ACL-6-ACCESSLOG{kind}: list {event.access_list} {action} "
+                   f"{'icmpv6' if kind == 'DP' else event.proto} {ends[0].upper()} -> {ends[1].upper()}{about}, 1 packet"]
+        elif not event.extended:
             out = [f"%SEC-6-IPACCESSLOGS: list {event.access_list} {action} {event.src} 1 packet"]
         elif event.proto == "icmp":
             out = [f"%SEC-6-IPACCESSLOGDP: list {event.access_list} {action} icmp {event.src} -> {event.dst} "

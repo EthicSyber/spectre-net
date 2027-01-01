@@ -4,6 +4,7 @@ from __future__ import annotations
 import heapq
 import math
 from dataclasses import dataclass, replace
+from functools import partial
 from ipaddress import IPv4Address, IPv6Address
 from typing import TYPE_CHECKING, Any, Iterable
 
@@ -115,11 +116,11 @@ class _Cloud(IPStack):
 
 
 class _Cloud6(IPv6Stack):
-    def _forward(self, packet: IPv6, came_in: Interface) -> None:
+    def _forward(self, packet: IPv6, came_in: Interface, split: bool = False) -> None:
         def expired(where: str) -> None:
             self.partner.drop("hop limit reached", packet)
             self.send_error(packet, Icmp6(Icmp6.TIME_EXCEEDED), self.partner.device.address_of(where, 6))
-        self.partner.device.carry(packet, came_in, self, super()._forward, expired)
+        self.partner.device.carry(packet, came_in, self, partial(super()._forward, split=split), expired)
 
     def is_local(self, ip: IPv6Address) -> bool:
         return super().is_local(ip) or self.partner.device.city_of(ip) is not None

@@ -69,6 +69,7 @@ class Ssh:
         self.on_end: "Callable[[SpectreError | None], None]" = lambda error: None
         self.on_data: "Callable[[bytes], None]" = lambda data: None
         self.on_eof: "Callable[[], None]" = lambda: None
+        self.on_aside: "Callable[[bytes], None]" = lambda data: self.on_data(data)  # what does not belong to a file
         self.ended = False
         self.theirs, self.session = b"", b""
         self._in, self._out = _Stream(), _Stream()
@@ -257,7 +258,7 @@ class Ssh:
             if self._heard > WINDOW // 2:
                 self._to(ADJUST, self._heard.to_bytes(4, "big"))
                 self._heard = 0
-            self.on_data(data)
+            (self.on_aside if kind == EXTENDED else self.on_data)(data)
         elif kind == EOF:
             self.on_eof()
         elif kind == CLOSE:
@@ -310,6 +311,7 @@ class SshServer(Ssh):
         self.on_login: "Callable[[str, str, Any], None]" = lambda *_: self.refuse()
         self.on_shell: "Callable[[str | None], None]" = lambda command: None
         self.on_allowed: "Callable[[str, bytes], bool]" = lambda user, blob: False
+        self.on_subsystem: "Callable[[str], bool]" = lambda name: False
         self.methods = "password"
 
     def _signatures(self) -> "tuple[str, ...]":
@@ -363,7 +365,8 @@ class SshServer(Ssh):
         elif kind == REQUEST:
             read.number()
             what, reply = read.text(), read.byte()
-            good = what in (b"pty-req", b"shell", b"exec", b"env", b"window-change")
+            good = what in (b"pty-req", b"shell", b"exec", b"env", b"window-change") \
+                or what == b"subsystem" and self.on_subsystem(read.text().decode("utf-8", "replace"))
             self.terminal = self.terminal or what == b"pty-req"
             if reply:
                 self._to(YES if good else NO)
@@ -410,6 +413,7 @@ class SshClient(Ssh):
         self.on_inside: "Callable[[], None]" = lambda: None
         self.on_banner: "Callable[[str], None]" = lambda said: None
         self.command: "str | None" = None
+        self.subsystem = ""
         self.screen = True
         self.code: "int | None" = None  # what the command said when it was done
         self._pending: "tuple[int, bytes] | None" = None
@@ -456,12 +460,20 @@ class SshClient(Ssh):
         elif kind == OPENED:
             read.number()
             self.channel, self._room, self._most = read.number(), read.number(), read.number()
+            if self.subsystem:
+                self._to(REQUEST, text("subsystem") + b"\1" + text(self.subsystem))
+                self._pour()
+                return True
             if self.screen and self.command is None:
                 self._to(REQUEST, text("pty-req") + b"\0" + text("xterm") + (80).to_bytes(4, "big")
                          + (24).to_bytes(4, "big") + bytes(8) + text("\0"))
             self._to(REQUEST, text("shell") + b"\0" if self.command is None else
                      text("exec") + b"\0" + text(self.command))
             self._pour()
+        elif kind == NO and self.subsystem:
+            raise SignInError("subsystem request failed on channel 0")
+        elif kind in (YES, NO):
+            pass
         elif kind == OPEN_FAILED:
             raise SignInError("The server does not open a session")
         elif kind == REQUEST:

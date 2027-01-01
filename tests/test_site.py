@@ -31,6 +31,9 @@ SOLUTIONS = {
     "Take a copy home": [("pc1", "ssh admin@core"), ("pc1", "yes"), ("pc1", "office"), ("pc1", "configure terminal"),
                          ("pc1", "ip scp server enable"), ("pc1", "end"), ("pc1", "exit"),
                          ("pc1", "scp -O admin@core:running-config core.txt"), ("pc1", "office")],
+    "Trust has to be earned": [("pc2", "curl -o ca.pem http://www.office.lab/ca.pem"), ("pc2", "certutil -addstore Root ca.pem"),
+                               ("pc2", "curl https://www.office.lab/")],
+    "Show your badge": [("desk1", "wpa_supplicant -D wired -i eth0 -c wired.conf"), ("desk1", "curl http://server.office.lab/")],
     "Goodbye, old addresses": [("web", "ip addr del 198.51.100.10/24 dev eth0"), ("pc1", "curl http://www.example.net/")],
     "The shop stays open": [("", "power lb1 off"), ("", "wait 5"), ("pc1", "curl http://shop.lab/")],
     "Cut the Atlantic": [("", 'cut London "New York"'), ("", "wait 10"), ("pc2", "ping files.corp.lab")],
@@ -84,7 +87,7 @@ def test_the_lab_terminal(what: str, tmp_path: Path) -> None:
     _python(str(Path(__file__).resolve()), what, str(tmp_path), cwd=tmp_path)
 
 
-@pytest.mark.parametrize("page", ["quickstart", "games"])
+@pytest.mark.parametrize("page", ["quickstart", "games", "https", "looking", "port-logins"])
 def test_the_code_in_the_docs_runs(page: str, tmp_path: Path) -> None:
     text = (ROOT / "docs" / f"{page}.md").read_text(encoding="utf-8")
     script = tmp_path / "example.py"

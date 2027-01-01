@@ -10,7 +10,8 @@ if TYPE_CHECKING:
     from .devices import Device
     from .interfaces import Port
 
-CAUSES = ("arp-inspection", "bpduguard", "channel-misconfig", "dhcp-rate-limit", "psecure-violation", "storm-control")
+CAUSES = ("arp-inspection", "bpduguard", "channel-misconfig", "dhcp-rate-limit", "psecure-violation", "security-violation",
+          "storm-control")
 
 
 class Recovery:

@@ -410,15 +410,13 @@ class Translation:
         addresses = list(named(inet, "address"))
         if has(inet, "dhcp"):
             self.add("ip address dhcp", where)
-        elif len(addresses) > 1:
-            self.fail(f"{place} family inet", "only one address on each unit is simulated")
         for text, more in addresses:
             address = IPv4Interface(text)
-            clash = next((i for a, i in self.addresses.items() if a.network.overlaps(address.network)), None)
+            clash = next((i for a, i in self.addresses.items() if i != inside and a.network.overlaps(address.network)), None)
             if clash:
                 self.fail(f"{place} family inet", f"address {text} is in the same network as {self.device.shown_name(clash)}")
             self.addresses[address] = inside
-            self.add(f"ip address {address.ip} {address.netmask}", where)
+            self.add(f"ip address {address.ip} {address.netmask}" + " secondary" * (text != addresses[0][0]), where)
             for group, how in named(more, "vrrp-group"):
                 self._vrrp(f"{place} family inet address {text} vrrp-group {group}", where, group, how or {})
 
@@ -834,8 +832,8 @@ class JunosFront(Front):
         if ("family", "ethernet-switching") in inner:
             _discard(tree, " ".join([*at, "family ethernet-switching"]))
         held = [key[1] for key in inet or {} if key[0] == "address"]
-        now = [str(iface.address)] if iface.address and iface.name not in d.dhcp_clients else []
-        if held != now:
+        now = [str(a) for a in iface.addresses] if iface.name not in d.dhcp_clients else []
+        if sorted(held) != sorted(now):
             for text in held:
                 _discard(tree, " ".join([*at, "family inet address", text]))
             for text in now:

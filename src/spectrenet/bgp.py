@@ -286,7 +286,7 @@ class Bgp:
     def _near(self, peer: Peer) -> "Interface | None":
         """The interface whose network the neighbour is on, if it is next to us."""
         if peer.ip.version == 4:
-            return next((i for i in self.device.stack.interfaces if i.is_up and peer.ip in i.address.network), None)
+            return next((i for i in self.device.stack.interfaces if i.is_up and i.reaches(peer.ip)), None)
         return next((r.interface for r in self.device.stack.v6.connected() if peer.ip in r.network), None)
 
     def _plan(self, peer: Peer, seconds: float) -> None:

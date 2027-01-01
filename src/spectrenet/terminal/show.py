@@ -96,6 +96,7 @@ def ip_interface(d: "CiscoDevice", name: str | None = None) -> str:
         if i.address:
             out += [f"  Internet address is {i.address}", "  Broadcast address is 255.255.255.255",
                     f"  MTU is {i.mtu} bytes"]
+            extra = [f"  Secondary address {a}" for a in i.secondary]
             if len(i.helpers) > 1:
                 out += [
                     "  Helper addresses are " + str(i.helpers[0]),
@@ -106,6 +107,7 @@ def ip_interface(d: "CiscoDevice", name: str | None = None) -> str:
             if d.like != "switch":
                 out += [f"  Outgoing access list is {i.access_out or 'not set'}",
                         f"  Inbound  access list is {i.access_in or 'not set'}"]
+            out += extra
         else:
             out.append("  Internet protocol processing disabled")
     return "\n".join(out)
@@ -177,7 +179,7 @@ def interfaces_status(d: "CiscoDevice") -> str:
                 state,
                 vlan,
                 "a-half" if p.is_up and p.half_duplex else "a-full" if p.is_up else "auto",
-                f"a-{speed}" if p.is_up else "auto",
+                speed if p.fixed_speed else f"a-{speed}" if p.is_up else "auto",
                 "10/100/1000BaseTX" if p.physical else "",
             )
         )
@@ -228,7 +230,7 @@ def mac_table(d: "CiscoDevice") -> str:
 
 def arp(d: "CiscoDevice") -> str:
     rows = [("Protocol", "Address", "Age (min)", "Hardware Addr", "Type", "Interface")]
-    entries = [(i.ip, "-", i.mac, i.name) for i in d.stack.interfaces if i.is_up and i.has_neighbours]
+    entries = [(a.ip, "-", i.mac, i.name) for i in d.stack.interfaces if i.is_up and i.has_neighbours for a in i.addresses]
     entries += [(ip, "-", mac, i.name) for i in d.stack.interfaces for mac, ip in i.virtual.items()]
     entries += [(ip, int((d.clock.now - e.updated) // 60), e.mac, i.name)
                 for (i, ip), e in d.stack.arp_table.items() if d.clock.now - e.updated <= d.arp_timeout]

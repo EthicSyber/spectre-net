@@ -7,10 +7,8 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable
 
 from ..addresses import is_any
-from ..errors import (ConfigurationError, FileError, NoFileError, ProxyError, SnmpError, SpectreError, TcpRefusedError,
-                      TerminalError, TcpTimeoutError, TcpUnreachableError, TransportError, NetworkError, DnsError)
+from ..errors import ConfigurationError, FileError, NoFileError, SnmpError, SpectreError, TerminalError
 from ..files import BLOCK, tidy
-from ..packets.http import split_url
 from ..packets.syslog import SHORT
 from .base import table
 
@@ -19,6 +17,7 @@ if TYPE_CHECKING:
     from .host import HostTerminal
 
 GB = 10 ** 9
+CERTIFICATES = "/usr/local/share/ca-certificates"
 
 
 def virtual_files(d: "PC") -> "dict[str, Callable[[], str]]":
@@ -101,7 +100,10 @@ class ServerCommands:
             text = "/home/user" + text[11:]
         if text == "~" or text.startswith("~/"):
             text = "/home/user" + text[1:]
-        return tidy(posixpath.join(self.t.cwd, text))
+        full = tidy(posixpath.join(self.t.cwd, text))
+        if full.startswith(CERTIFICATES):
+            self.d.files.own.folders_to(CERTIFICATES)  # it is there on a real computer
+        return full
 
     def read(self, name: str) -> str:
         path = self.path(name)
@@ -591,7 +593,7 @@ class ServerCommands:
         value = value.strip("\"'")
         if not equals:
             raise TerminalError("use: export http_proxy=http://HOST:3128")
-        if name.lower() == "http_proxy":
+        if name.lower() in ("http_proxy", "https_proxy"):
             self.d.set_proxy(value or None, self.d.no_proxy)
         elif name.lower() == "no_proxy":
             self.d.no_proxy = [v.strip().lower() for v in value.split(",") if v.strip()]
@@ -599,85 +601,11 @@ class ServerCommands:
 
     def unset(self, args: "list[str]") -> str:
         for name in args:
-            if name.lower() == "http_proxy":
+            if name.lower() in ("http_proxy", "https_proxy"):
                 self.d.proxy = None
             elif name.lower() == "no_proxy":
                 self.d.no_proxy = []
         return ""
-
-    def curl(self, args: "list[str]") -> str:
-        options: "dict[str, list[str]]" = {}
-        flags, urls, queue = "", [], list(args)
-        while queue:
-            arg = queue.pop(0)
-            arg = {"--proxy": "-x", "--cookie": "-b", "--cookie-jar": "-c", "--header": "-H", "--data": "-d",
-                   "--request": "-X", "--output": "-o", "--head": "-I", "--include": "-i"}.get(arg, arg)
-            if re.fullmatch("-[xbcHdXo]", arg):
-                if not queue:
-                    return f"curl: option {arg}: requires parameter"
-                options.setdefault(arg[1], []).append(queue.pop(0))
-            elif arg.startswith("-"):
-                flags += arg.lstrip("-") if not arg.startswith("--") else ""
-            else:
-                urls.append(arg)
-        if len(urls) != 1:
-            return "curl: try 'curl http://host/path'"
-        url = urls[0]
-        parts = split_url(url)
-        if not parts:
-            return "curl: (3) URL rejected: only http:// addresses are supported"
-        host, port, path = parts
-        headers = {}
-        for line in options.get("H", []):
-            name, _, value = line.partition(":")
-            headers[name.strip()] = value.strip()
-        cookies = []
-        for text in options.get("b", []):
-            try:
-                cookies += [text] if "=" in text else [
-                    "=".join(line.split("\t")[5:7]) for line in self.read(text).splitlines()
-                    if line.count("\t") == 6 and line.split("\t")[0] == host]
-            except TerminalError:
-                pass  # curl goes on without cookies too
-        if cookies:
-            headers["Cookie"] = "; ".join(cookies)
-        body = "&".join(options.get("d", []))
-        method = options.get("X", ["HEAD" if "I" in flags else "POST" if body else "GET"])[-1].upper()
-        start = self.d.clock.now
-
-        def since() -> int:
-            return round((self.d.clock.now - start) * 1000)
-
-        try:
-            answer = self.d.http_request(url, method, body, headers=headers, proxy=options.get("x", [None])[-1])
-        except ProxyError as exc:
-            if isinstance(exc.__cause__, (TransportError, NetworkError)):
-                return f"curl: (7) {exc.message}"
-            return f"curl: (5) {exc.message}"
-        except DnsError:
-            return f"curl: (6) Could not resolve host: {host.strip('[]')}"
-        except TcpRefusedError:
-            return (f"curl: (7) Failed to connect to {host.strip('[]')} port {port} after {since()} ms: "
-                    "Couldn't connect to server")
-        except (TransportError, NetworkError) as exc:
-            if isinstance(exc, (TcpTimeoutError, TcpUnreachableError, NetworkError)):
-                number = 28 if isinstance(exc, TcpTimeoutError) else 7
-                return (f"curl: ({number}) Failed to connect to {host.strip('[]')} port {port} after {since()} ms: "
-                        + ("Connection timed out" if number == 28 else "Couldn't connect to server"))
-            return f"curl: (52) {exc.message}"
-        if "c" in options:
-            rows = [value.partition(";")[0].partition("=") for name, value in answer.headers
-                    if name.lower() == "set-cookie"]
-            if rows:
-                self.write(options["c"][-1], "".join(f"{host}\tFALSE\t/\tFALSE\t0\t{k}\t{v}\n" for k, _, v in rows))
-        text = answer.body.decode("utf-8", "replace")
-        if "o" in options:
-            self.write(options["o"][-1], text)
-            text = ""
-        if "i" in flags or "I" in flags:
-            head = "\n".join([answer.start, *(f"{k}: {v}" for k, v in answer.headers)])
-            return f"{head}\n\n{text}"
-        return text
 
 
 def _reason(error: SpectreError) -> str:

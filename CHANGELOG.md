@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.15.0
+
+**New**
+
+- [HTTPS](docs/https.md) with TLS 1.3 and real certificates: `serve_https`, `CertificateAuthority`, `trust`, `curl https://`, `wget`,
+  `update-ca-certificates` and `certutil`. Compared with OpenSSL, curl and wget.
+- [Logins on switch ports](docs/port-logins.md) (802.1X): `port_login`, `ask_radius` and `sign_in`, `add_device` for printers and phones,
+  guest and other VLANs, the Cisco-style commands, and `wpa_supplicant` on PCs. Compared with wpa_supplicant, hostapd and FreeRADIUS.
+- [Tools on every PC](docs/looking.md): `tcpdump`, `nmap`, `iperf3`, `ethtool`, and on Windows `pathping`, `getmac` and
+  `Test-NetConnection`. `scan_ports`, `measure_speed` and `serve_speed_tests` from Python. Programs run in the background with `&`.
+- TCP slows down when a line is full, with the rules of Linux (CUBIC), selective acknowledgements and window scaling.
+- Several IPv4 addresses per interface on all devices: `add_ip`, `remove_ip`, `ip addr add`, and `secondary` on Cisco-style ones.
+- `set_speed` and `speed 100` make a port slower.
+- In the sample labs, the `office` server has HTTPS, and `wireless` has `desk1`, whose port asks for a login.
+- Events `tls.established`, `tls.failed`, `dot1x.started`, `dot1x.accepted`, `dot1x.refused`, `dot1x.ended`, `dot1x.violation`,
+  `dot1x.signed_in` and `dot1x.sign_in_failed`. Errors `TlsError`, `CertificateError` and `PortLoginError`.
+
+**Changed**
+
+- Large downloads over slow or lossy lines take as long as they would in reality, which is often longer than before.
+- OSPF announces every address of a loopback interface.
+
 ## 0.14.0
 
 **New**

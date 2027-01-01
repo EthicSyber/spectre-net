@@ -5,11 +5,13 @@ import inspect
 from collections import deque
 from typing import TYPE_CHECKING, Any, Callable
 
-from ..errors import ConfigurationError, NetworkError, PacketError, SpectreError, TcpResetError, TcpTimeoutError
+from ..errors import ConfigurationError, NetworkError, PacketError, ProxyError, SpectreError, TcpResetError, TcpTimeoutError
 from ..packets.http import HttpMessage, HttpReader, request, response
 from ..tcp import TcpConnection
+from ..tls import TlsConnection, Trust
 
 if TYPE_CHECKING:
+    from ..certificates import Certificate
     from ..clock import Timer
     from ..devices import Device
 
@@ -21,14 +23,17 @@ class HttpServer:
 
     A function may take the request, an HttpMessage. ``root`` serves files from a folder of the device
     instead, which may well be on another machine. A page takes ``delay`` seconds of work, and only
-    ``workers`` pages are worked on at a time; the others wait.
+    ``workers`` pages are worked on at a time; the others wait. With a ``certificate`` it speaks https.
     """
 
     def __init__(self, device: "Device", pages: "dict[str, Any] | None" = None, port: int = 80, *, delay: float = 0.0,
-                 workers: int = 8, root: str = "", max_age: int | None = None) -> None:
+                 workers: int = 8, root: str = "", max_age: int | None = None,
+                 certificate: "Certificate | None" = None) -> None:
         if delay < 0 or workers < 1:
             raise ConfigurationError("A web server needs at least one worker, and a delay of 0 or more")
-        self.device, self.port = device, port
+        if certificate and not certificate.key:
+            raise ConfigurationError("A web server needs the private key of its certificate too")
+        self.device, self.port, self.certificate = device, port, certificate
         self.pages = pages if pages is not None else {} if root else {"/": f"<h1>{device.name}</h1>\n"}
         self.delay, self.workers, self.root, self.max_age = delay, workers, root, max_age
         self.requests = self.busy = 0
@@ -60,7 +65,9 @@ class HttpServer:
         """Requests in progress or waiting."""
         return self.busy + len(self._waiting)
 
-    def _accept(self, conn: TcpConnection) -> None:
+    def _accept(self, conn: Any) -> None:
+        if self.certificate:
+            conn = TlsConnection(self.device, conn, certificate=self.certificate)
         reader = HttpReader()
 
         def data(_: TcpConnection, chunk: bytes) -> None:
@@ -139,17 +146,19 @@ class HttpServer:
 class Fetch:
     """One question to a web server. ``on_done(message, error)`` gets the answer.
 
-    ``ip`` and ``port`` say where to connect, which is the proxy if one is used.
+    ``ip`` and ``port`` say where to connect, which is the proxy if one is used. With a ``trust`` the connection is
+    encrypted, and ``tunnel`` is the host and port that a proxy must connect it to.
     """
 
     def __init__(self, device: "Device", ip: Any, port: int, message: HttpMessage, on_done: Callable, *,
                  timeout: float = 30.0, background: bool = False, src: Any = None,
-                 connect_timeout: float | None = None) -> None:
+                 connect_timeout: float | None = None, trust: Trust | None = None, tunnel: str = "") -> None:
         self.device, self.on_done, self.done = device, on_done, False
         self.sent = False  # whether the server was reached and got the question
         self.reader = HttpReader(response=True, head_only=message.method == "HEAD")
         self.timer = device.clock.after(timeout, self._late, timeout, background=background)
-        self.conn: TcpConnection | None = None
+        self.conn: Any = None
+        self.message, self.trust, self.tunnel = message, trust, tunnel
         self._impatient: Any = None
         try:
             self.conn = device.stack.tcp.connect(ip, port, src=src, background=background)
@@ -159,11 +168,36 @@ class Fetch:
         self._impatient = connect_timeout and device.clock.after(
             connect_timeout, self._unreached, connect_timeout, background=background)
 
-        def ask(conn: TcpConnection) -> None:
-            self.sent = True
-            conn.send(message.encode())
-        self.conn.on_connect = ask
+        self.conn.on_connect = self._through if tunnel else self._secure if trust else self._ask
         self.conn.on_data, self.conn.on_close = self._data, self._closed
+
+    def _ask(self, conn: Any) -> None:
+        self.sent = True
+        conn.send(self.message.encode())
+
+    def _secure(self, conn: TcpConnection) -> None:
+        self.conn = TlsConnection(self.device, conn, trust=self.trust)
+        self.conn.on_connect, self.conn.on_data, self.conn.on_close = self._ask, self._data, self._closed
+
+    def _through(self, conn: TcpConnection) -> None:
+        """Ask the proxy for a way to the server, and then talk to the server through it."""
+        reader = HttpReader(response=True, head_only=True)
+
+        def answered(_: TcpConnection, data: bytes) -> None:
+            try:
+                answer = reader.feed(data)
+            except PacketError as exc:
+                self._finish(None, exc)
+                conn.abort()
+                return
+            if answer and answer.status == 200:
+                self._secure(conn)
+            elif answer:
+                self._finish(None, ProxyError(f"CONNECT tunnel failed, response {answer.status}", status=answer.status))
+                conn.close()
+        conn.on_data = answered
+        conn.send(HttpMessage(f"CONNECT {self.tunnel} HTTP/1.1", [("Host", self.tunnel), ("User-Agent", "spectre-net")]
+                              ).encode())
 
     def _unreached(self, timeout: float) -> None:
         if not self.sent:
@@ -173,7 +207,7 @@ class Fetch:
         self._finish(None, TcpTimeoutError(f"No answer within {timeout:g} seconds"))
         self.conn.abort()
 
-    def _data(self, conn: TcpConnection, data: bytes) -> None:
+    def _data(self, conn: Any, data: bytes) -> None:
         if self.done:
             return
         try:
@@ -183,10 +217,11 @@ class Fetch:
             conn.abort()
             return
         if message:
+            message.conn = conn
             self._finish(message, None)
             conn.close()
 
-    def _closed(self, conn: TcpConnection) -> None:
+    def _closed(self, conn: Any) -> None:
         message = self.reader.end() if conn.peer_closed else None
         self._finish(message, None if message else conn.error or TcpResetError("The server closed the connection early"))
         conn.close()

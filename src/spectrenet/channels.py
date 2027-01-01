@@ -99,6 +99,8 @@ class Channels:
             raise ConfigurationError(f"The channel mode must be one of {', '.join(MODES)}")
         if not port.physical:
             raise InterfaceError(f"{port.name} is itself a port-channel")
+        if port.access.control != "force-authorized":
+            raise ConfigurationError(f"Command rejected: {port.name} asks for logins (802.1X).")
         if port.security.enabled:
             raise ConfigurationError(f"Command rejected: port security is enabled on {port.name}.")
         if port.address or port.name in self.device.dhcp_clients:

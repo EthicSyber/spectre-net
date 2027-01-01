@@ -24,8 +24,12 @@ from ..tools import PingReply
 from ..names import Names
 from . import wifi, wireguard
 from .base import Terminal, table
+from .inspecting import InspectCommands
 from .remote_access import RemoteCommands
 from .server import ServerCommands
+from .web import WebCommands
+from .windows import WindowsCommands
+from .wired import WiredCommands
 
 if TYPE_CHECKING:
     from ..devices import PC
@@ -119,7 +123,7 @@ class HostTerminal(Terminal):
         self.cwd = "/home/user"
         self.stdin: str | None = None  # what came through a pipe
         more = self._more = ServerCommands(self)
-        remote = RemoteCommands(self)
+        remote, self._inspect = RemoteCommands(self), InspectCommands(self, more)
         self._brief = False  # after "ip -br"
         self._family: int | None = None  # 4 or 6 after "ip -4" or "ip -6"
         self.commands: dict[str, tuple[Callable[[list[str]], str], str]] = {
@@ -143,7 +147,6 @@ class HostTerminal(Terminal):
             "nslookup": (self._nslookup, "look up a name or an address in DNS"),
             "dig": (self._dig, "query DNS in detail (-x for reverse)"),
             "host": (self._host, "look up a name or an address briefly"),
-            "curl": (more.curl, "fetch a web page (-i headers, -x proxy, -b and -c cookies, -o file)"),
             "wg": (lambda args: wireguard.wg(self, args), "WireGuard: who is connected (wg genkey, wg pubkey, wg set)"),
             "wg-quick": (lambda args: wireguard.wg_quick(self, args), "start or stop a VPN (wg-quick up wg0)"),
             "lp": (self._lp, "print some text (lp -h PRINTER TEXT)"),
@@ -160,7 +163,9 @@ class HostTerminal(Terminal):
             "exit": (self._exit, "close the terminal"),
         }
         last = {name: self.commands.pop(name) for name in ("history", "clear", "cls", "help", "exit")}
-        self.commands |= {**more.commands(), **remote.commands(), **last}
+        self.commands |= {**more.commands(), **WebCommands(self, more).commands(), **self._inspect.commands(),
+                          **WindowsCommands(self).commands(), **WiredCommands(self, more).commands(),
+                          **remote.commands(), **last}
 
     @property
     def windows(self) -> bool:
@@ -189,10 +194,20 @@ class HostTerminal(Terminal):
 
     def _execute(self, line: str) -> str:
         if not line.strip():
-            return ""
+            return self._inspect.news()
         self.history.append(self._typed)
         if not self.device.powered:
             return "The computer is switched off."
+        self._inspect.behind = line.rstrip().endswith("&") and not line.rstrip().endswith("&&")
+        out = self._pipeline(line.rstrip()[:-1] if self._inspect.behind else line)
+        self._inspect.behind = False
+        return "\n".join(filter(None, (out, self._inspect.news())))
+
+    def _started_again(self) -> None:
+        self._inspect.reset()
+        super()._started_again()
+
+    def _pipeline(self, line: str) -> str:
         steps, target, more = _plumbing(line)
         self.stdin = None
         for step in steps:
@@ -227,7 +242,7 @@ class HostTerminal(Terminal):
             return ("The syntax of the command is incorrect." if self.windows else
                     "bash: syntax error near unexpected token"), False
         try:
-            quoted = line.split()[0].lower().startswith(("netsh", "echo", "findstr"))
+            quoted = line.split()[0].lower().startswith(("netsh", "echo", "findstr", "certutil"))
             words = (wifi.words(line) if quoted else line.split()) if self.windows \
                 else shlex.split(line)
         except ValueError as exc:
@@ -297,7 +312,7 @@ class HostTerminal(Terminal):
             return "ping: connect: Network is unreachable"
         lines = [f"PING {rest[0]}({target}) {size} data bytes" if v6 else
                  f"PING {rest[0]} ({target}) {size}({size + 28}) bytes of data."]
-        own = {str(a) for a in (*(i.ip for i in self.device.stack.interfaces), *self.device.ip6())}
+        own = {str(a) for a in (*(a.ip for i in self.device.stack.interfaces for a in i.addresses), *self.device.ip6())}
         # somebody who asks for a name gets names back
         names = {} if numbers or is_any(rest[0]) else self._names(reply.source for reply in result.replies)
         for reply in result.replies:
@@ -517,14 +532,14 @@ class HostTerminal(Terminal):
             elif args[0] == "flush" and self._family == 6:
                 self.device.stack.v6.remove_address(iface)
             elif args[0] == "add":
-                if iface.address and str(iface.address) == args[1]:
+                wanted = ip_interface(args[1])
+                if iface.has_ip(wanted.ip):
                     raise PlainError("Error: ipv4: Address already assigned.")
-                if iface.address:
-                    raise TerminalError(f"{name} already has {iface.address}; remove it first "
-                                        "(one address per interface)")
-                self.device.set_ip(name, args[1])
-            elif args[0] == "del" and str(iface.address) != args[1]:
-                raise PlainError("Error: ipv4: Address not found.")
+                self.device.add_ip(name, str(wanted))
+            elif args[0] == "del":
+                if ip_interface(args[1]) not in iface.addresses:
+                    raise PlainError("Error: ipv4: Address not found.")
+                self.device.remove_ip(name, args[1])
             else:
                 self.device.set_ip(name, None)
             return ""
@@ -561,6 +576,10 @@ class HostTerminal(Terminal):
                     f"    inet {i.address}{brd} scope global{dynamic} {i.name}",
                     f"       valid_lft {life} preferred_lft {life}",
                 ]
+                # an address added by hand has no broadcast address, unless somebody asks for one
+                out += [line for n, a in enumerate(i.secondary, 1) for line in (
+                    f"    inet {a} scope global{' secondary' * any(a.network == b.network for b in i.addresses[:n])} {i.name}",
+                    "       valid_lft forever preferred_lft forever")]
                 out += [line for ip in i.shared for line in (
                     f"    inet {ip}/32 scope global {i.name}", "       valid_lft forever preferred_lft forever")]
             if not link_only and self._family != 4:
@@ -581,7 +600,7 @@ class HostTerminal(Terminal):
                  " ".join(["127.0.0.1/8"] * (self._family != 6) + ["::1/128"] * (self._family != 4)))]
         for i in self.device.interfaces.values():
             state = "DOWN" if not i.is_up else "UNKNOWN" if i.point_to_point else "UP"
-            found = [str(i.address), *(f"{ip}/32" for ip in i.shared)] if i.address and self._family != 6 else []
+            found = [*map(str, i.addresses), *(f"{ip}/32" for ip in i.shared)] if i.address and self._family != 6 else []
             if self._family != 4:
                 link = self.device.stack.v6.links.get(i)
                 found += [str(a) for a in (*i.v6.addresses, *([link] if link else []))]
@@ -656,7 +675,7 @@ class HostTerminal(Terminal):
         for r in stack.routes():
             if r.source == "C":
                 proto = "dhcp" if r.interface.name in self.device.dhcp_clients else "kernel"
-                out.append(f"{r.network} dev {r.interface.name} proto {proto} scope link src {r.interface.ip}")
+                out.append(f"{r.network} dev {r.interface.name} proto {proto} scope link src {r.interface.ip_near(r.network.network_address)}")
             else:
                 where = "default" if r.network.prefixlen == 0 else str(r.network).removesuffix("/32")
                 found = stack._resolve(r)
@@ -889,7 +908,8 @@ class HostTerminal(Terminal):
                 out.append(field("Link-local IPv6 Address", f"{a.ip}%{number}{sure}") if a.ip.is_link_local else
                            field("IPv6 Address", f"{a.ip}{sure}"))
             if i.address:
-                out += [field("IPv4 Address", f"{i.ip}{sure}"), field("Subnet Mask", i.address.netmask)]
+                out += [line for a in i.addresses for line in (
+                    field("IPv4 Address", f"{a.ip}{sure}"), field("Subnet Mask", a.netmask))]
             leased = what == "all" and client and client.lease
             if leased:
                 out += [field("Lease Obtained", _long_date(d.wall.date(client.obtained))),
@@ -917,7 +937,7 @@ class HostTerminal(Terminal):
 
     def _gateway_for(self, iface: Interface) -> str:
         gateway = self.device.gateway
-        return str(gateway) if gateway and iface.address and gateway in iface.address.network else ""
+        return str(gateway) if gateway and iface.reaches(gateway) else ""
 
     def _lease(self, name: str) -> None:
         d = self.device
@@ -1337,7 +1357,7 @@ class HostTerminal(Terminal):
         if not args:
             return self.device.hostname
         if args == ["-I"]:
-            return " ".join(map(str, [*(i.ip for i in self.device.stack.interfaces),
+            return " ".join(map(str, [*(a.ip for i in self.device.stack.interfaces for a in i.addresses),
                                       *(ip for ip in self.device.ip6() if not ip.is_link_local)]))
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", args[0]):
             raise TerminalError("the specified hostname is invalid")

@@ -91,7 +91,7 @@ PLACES: dict[str, dict[str, tuple[float, float]]] = {
               "server": (94, 78), "web": (94, 22)},
     "vendors": {"www": (7, 14), "isp": (30, 14), "edge": (54, 14), "core": (76, 40), "files": (94, 14), "access": (54, 66),
                 "pc1": (30, 52), "pc2": (30, 88), "branch": (7, 52), "pc3": (7, 88)},
-    "wireless": {"core": (50, 88), "wlc1": (68, 95), "server": (30, 95), "www": (90, 95)},
+    "wireless": {"core": (50, 88), "desk1": (8, 88), "wlc1": (68, 95), "server": (30, 95), "www": (90, 95)},
 }
 KINDS = {"layer3switch": "switch3", "unmanaged": "switch", "homerouter": "home", "wlc": "controller"}
 
@@ -360,6 +360,10 @@ CHALLENGES = [
      "use pc1, ssh admin@core, yes, office, configure terminal, ip scp server enable, end, exit, then "
      "scp -O admin@core:running-config core.txt, office",
      lambda line, out: _by("pc1") and "running-config" in out and "100%" in out),
+    ("office", "Trust has to be earned", "pc2 does not trust the company's certificates. Fetch ca.pem from www.office.lab, put it where "
+     "Windows keeps the ones it trusts, and open https://www.office.lab/ without -k.",
+     "use pc2, curl -o ca.pem http://www.office.lab/ca.pem, certutil -addstore Root ca.pem, curl https://www.office.lab/",
+     lambda line, out: _by("pc2") and "https://" in line and " -k" not in line and "--insecure" not in line and "<h1>" in out),
     ("internet", "A door in the wall", "Forward a port on the home router, so that web can open the page on pc1.",
      "forward home 8080 pc1 80, use web, curl http://203.0.113.100:8080/",
      lambda line, out: _by("web") and "curl" in line and "8080" in line and "<" in out),
@@ -389,6 +393,10 @@ CHALLENGES = [
      _second_thoughts),
     ("wireless", "Walk through walls", "Carry the laptop across the floor until it moves on to another access point.",
      "walk laptop 26 8, then walk laptop 44 12", _heard("wifi.roamed", device="laptop")),
+    ("wireless", "Show your badge", "desk1 hangs on a cable, and its port asks for a login too. Sign in there as grace, and open the staff "
+     "notice board at http://server.office.lab/.",
+     "use desk1, wpa_supplicant -D wired -i eth0 -c wired.conf, curl http://server.office.lab/",
+     lambda line, out: _by("desk1") and "curl" in line and "Staff notice board" in out),
     *(("haunted", h.title, f"{h.task} Let it loose with haunt {h.name}, before and after.", h.hint, _held(h.name))
       for h in HAUNTINGS.values()),
 ]
@@ -399,6 +407,10 @@ TOURS: dict[str, list[tuple[str, list[tuple[str, str]]]]] = {
     "office": [("Ping the server", [("pc1", "ping www.office.lab")]),
                ("Trace the route from Windows", [("pc2", "tracert www.office.lab")]),
                ("Open a web page", [("pc1", "curl http://www.office.lab/")]),
+               ("Open a page in private", [("pc1", "curl -v https://www.office.lab/"), ("pc2", "curl https://www.office.lab/")]),
+               ("Listen in with tcpdump", [("pc1", "tcpdump -n not stp &"), ("pc1", "curl http://www.office.lab/"), ("pc1", "kill %1")]),
+               ("Which doors are open?", [("pc1", "nmap www.office.lab"), ("pc1", "nmap -sn 10.0.10.0/24")]),
+               ("How fast is the line?", [("server", "iperf3 -s &"), ("pc1", "iperf3 -c www.office.lab -t 3")]),
                ("Read the switch's spanning tree", [("core", "enable"), ("core", "show spanning-tree vlan 10")]),
                ("Cut a cable, wait for the repair", [("", "unplug sw1 core"), ("", "wait 60"),
                                                      ("pc1", "ping www.office.lab")]),
@@ -451,6 +463,8 @@ TOURS: dict[str, list[tuple[str, list[tuple[str, str]]]]] = {
                 ("From the outside", [("www", "curl http://203.0.113.80/"), ("edge", "show security flow session")])],
     "wireless": [("Where everything is", [("", "map")]),
                  ("Take the laptop for a walk", [("", "walk laptop 26 8"), ("", "walk laptop 44 12")]),
+                 ("Sign in at a wall socket", [("desk1", "wpa_supplicant -D wired -i eth0 -c wired.conf"), ("core", "enable"),
+                                               ("core", "show authentication sessions")]),
                  ("Networks in range", [("laptop", "nmcli dev wifi")]),
                  ("A wrong password, then the right one", [("", "leave phone1"), ("", "join phone1 Guest wrong-password"),
                                                            ("", "join phone1 Guest welcome-in")])],

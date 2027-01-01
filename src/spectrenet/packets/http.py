@@ -3,23 +3,28 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..errors import MalformedPacketError
 
-HTTP_PORT, PROXY_PORT = 80, 3128
+HTTP_PORT, HTTPS_PORT, PROXY_PORT = 80, 443, 3128
 MOST_HEAD = 65536
 REASONS = {200: "OK", 204: "No Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified",
            400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 429: "Too Many Requests",
            500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"}
-URL = re.compile(r"(?:http://)?(\[[^]/]+\]|[^/:@\s]+)(?::(\d{1,5}))?(/\S*)?")
+URL = re.compile(r"(?i:(https?://))?(\[[^]/]+\]|[^/:@\s]+)(?::(\d{1,5}))?(/\S*)?")
 
 
-def split_url(url: str) -> "tuple[str, int, str] | None":
-    """The host, port and path of an http:// address."""
+def is_secure(url: str) -> bool:
+    return url[:8].lower() == "https://"
+
+
+def split_url(url: str, secure: bool = False) -> "tuple[str, int, str] | None":
+    """The host, port and path of an http:// address, and of an https:// one where that is fine."""
     found = URL.fullmatch(url)
-    if not found or found.group(2) and not 1 <= int(found.group(2)) <= 65535:
+    if not found or found.group(3) and not 1 <= int(found.group(3)) <= 65535 or is_secure(url) and not secure:
         return None
-    return found.group(1), int(found.group(2) or HTTP_PORT), found.group(3) or "/"
+    return found.group(2), int(found.group(3) or (HTTPS_PORT if is_secure(url) else HTTP_PORT)), found.group(4) or "/"
 
 
 @dataclass
@@ -29,6 +34,7 @@ class HttpMessage:
     start: str
     headers: list[tuple[str, str]] = field(default_factory=list)
     body: bytes = b""
+    conn: Any = field(default=None, compare=False, repr=False)  # what an answer came through
 
     def get(self, name: str, default: str = "") -> str:
         return next((v for k, v in self.headers if k.lower() == name.lower()), default)
@@ -97,6 +103,8 @@ class HttpReader:
     def feed(self, data: bytes) -> HttpMessage | None:
         self.rest += data
         if self.message is None:
+            if not self.response and not 65 <= self.rest[0] <= 90:
+                raise MalformedPacketError("HTTP: that is something else")
             head, found, rest = bytes(self.rest).partition(b"\r\n\r\n")
             if not found:
                 if len(self.rest) > MOST_HEAD:

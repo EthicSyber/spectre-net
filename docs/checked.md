@@ -9,11 +9,17 @@ text or code was copied from anywhere.
 
 ## Checked against real programs
 
-The comparison ran on Ubuntu 24.04 on 31 December 2026, with the versions that Ubuntu ships.
+The comparison ran on Ubuntu 24.04 on 31 December 2026 and 1 January 2027, with the versions that Ubuntu ships.
 
 | In the simulator | Compared with | What was compared |
 | --- | --- | --- |
 | Cables, ARP, IPv4, ICMP, UDP, TCP | the Linux network stack | ping both ways, large packets in fragments, web pages both ways, closed ports, a route with a small packet size on the way |
+| TCP when a line is full | the Linux network stack | both share a narrow line fairly well, lost packets one by one and in groups, windows, how fast it recovers |
+| HTTPS and certificates | OpenSSL 3.0, curl, wget | our pages in real programs and theirs in ours, chains, dates, names, unknown authorities, and our certificates and keys as files |
+| `tcpdump` | tcpdump 4.99 | the same recordings of every sample lab read by both, line by line, and 40 filters with their mistakes |
+| `nmap` | nmap 7.94 | both scan the same computer and print the same, and the real one scans ours |
+| `iperf3` | iperf3 3.16 | our client with their server and the other way round, TCP and UDP, both directions, several streams, and the layout of the text |
+| Logins on switch ports (802.1X) | wpa_supplicant 2.10, hostapd 2.10, FreeRADIUS 3.2 | a real computer on our port and ours on theirs, right and wrong passwords, MAC addresses, and a VLAN from the login server |
 | Spanning tree (802.1D) | the Linux bridge | who becomes root, which port closes, with either side as root |
 | Rapid spanning tree | Open vSwitch 3.3 | the same, and how fast the ports open |
 | EtherChannel (LACP) | Open vSwitch | active and passive on both sides |
@@ -72,7 +78,10 @@ These differences were found this way and are fixed. A test keeps each of them f
 ## Known differences that stay
 
 * `ping` on Linux stops after four requests here. The real one goes on until you stop it.
-* Every interface has one IPv4 address, so `ip addr add` refuses a second one.
+* `tcpdump` says less than the real one about CDP and NFS, and with `-v` about most protocols.
+* `tcpdump` without `&` stops after 10 seconds, and `iperf3` really sends 8 MB and works the rest out.
+* `nmap` has its own idea of which 1000 ports are usual, because its list may not be copied, and it cannot guess operating systems,
+  ask for versions or run scripts.
 * `dig` does not show the EDNS lines, because our DNS does not use that extension.
 * `netstat` leaves out the sockets inside the computer, `route print` the IPv6 half, and `arp -a` on Windows the fixed
   entries for multicast.
@@ -91,6 +100,8 @@ Nobody has compared these with the real thing. They follow standards, public man
 * HSRP, Rapid PVST+ with several VLANs between two vendors, port security, DHCP snooping, ARP inspection, source guard,
   storm control and PoE.
 * How a firewall decides, and the inside of a home router.
+* The commands and the timing of 802.1X on a switch: guest, failed and critical VLANs, several computers on a port, and phones.
+* `pathping`, `getmac`, `Test-NetConnection` and `certutil` on Windows, and what `curl` on Windows says about certificates.
 * Radio: ranges, walls, speeds, roaming, WPA2 and WPA3 between a real card and ours, and CAPWAP.
 * PPP, PPPoE, serial lines, GRE, modems, mobile networks, and the times and distances on the simulated internet.
 * RAID rebuild times, printers, phones beyond the calls above, and the monitoring pages.

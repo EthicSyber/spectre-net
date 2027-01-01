@@ -24,6 +24,7 @@ from .interfaces import Interface, Loopback, Null, Port, PortChannel, SubInterfa
 from .packets.dhcp6 import Dhcp6Message
 from .packets import DhcpMessage, DnsRecord, Ethernet, UdpDatagram
 from .packets.ppp import ETH_PPPOE, ETH_PPPOE_DATA, is_serial
+from .packets.dot11 import ETH_EAPOL
 from .packets.lacp import ETH_SLOW, SLOW_MAC
 from .packets.stp import IEEE_MAC, PVST_MAC
 from .nat import RouterGate
@@ -45,7 +46,7 @@ from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, Resolver
 from .services.dns import reverse_name
 from .services.dhcp import relay
 from .services.dhcp6 import MONTH, WEEK, Dhcp6Client, Dhcp6Pool, Dhcp6Server
-from .services.radius import RadiusServer
+from .services.radius import LoginServer, RadiusServer
 from .services.tacacs import TacacsServer
 from .services.printing import print_document
 from .services.rtsp import StreamResult, watch
@@ -58,6 +59,10 @@ from .styles import engine_name, port_names, shown_name, style_of
 from .tcp import TcpConnection
 from .tunnels import Tunnel
 from .wlan import Heard, Profile, WlanPort
+from .dot1x import Supplicant
+from .port_access import PortAccess
+from .scan import ScanResult, scan
+from . import iperf
 from .tools import Ping, PingResult, Traceroute, TraceResult
 
 if TYPE_CHECKING:
@@ -125,6 +130,7 @@ class Device(Duties):
         self.logins = Logins(self)  # who may use this device itself, and through which lines
         self.doors = Doors(self)
         self.boots = 0  # how often it was reloaded
+        self._programs: list[Any] = []  # what runs in the background of a PC, such as tcpdump
         self.local_pools: dict[str, tuple[IPv4Address, IPv4Address]] = {}  # addresses to hand out to them
         self._start_duties()
         self._dhcp_socket: Any = None
@@ -220,6 +226,8 @@ class Device(Duties):
             self.dhcp_clients[iface.name].interface_changed()
         if self.pppoe:
             self.pppoe.changed(iface)
+        if isinstance(iface, Port) and iface.supplicant:
+            iface.supplicant.begin()
         self.addresses_changed()
 
     def receive(self, port: Port, raw: bytes) -> None:
@@ -240,6 +248,10 @@ class Device(Duties):
 
     def handle_frame(self, port: Port, frame: Ethernet) -> None:
         iface: Interface = port
+        if frame.ethertype == ETH_EAPOL:
+            if port.supplicant:
+                port.supplicant.receive(frame)
+            return
         if frame.vlan is not None:
             iface = next((i for i in self.interfaces.values() if isinstance(i, SubInterface)
                           and i.parent is port and i.vlan == frame.vlan and i.is_up), None)
@@ -375,6 +387,10 @@ class Device(Duties):
     def power_off(self) -> None:
         self.switched_on = False
         if self.powered:
+            programs, self._programs = self._programs, []
+            for program in programs:
+                program.killed = True
+                program.stop()
             if self.pppoe:
                 self.pppoe.reset()
             self.stack.reset()
@@ -425,6 +441,29 @@ class Device(Duties):
                 self.dhcp_clients[iface.name].start()
         else:
             self.stack.set_address(iface, address)
+
+    def add_ip(self, interface: str, address: str) -> None:
+        """One more IPv4 address, such as "10.0.2.10/24", next to the ones that are there."""
+        iface = self.interface(interface)
+        if isinstance(iface, Port) and iface.switched or iface.name in self.dhcp_clients or not iface.address:
+            self.set_ip(interface, address)
+        else:
+            self.stack.add_address(iface, address)
+
+    def remove_ip(self, interface: str, address: str) -> None:
+        """Take one IPv4 address away. The next one, if any, becomes the first."""
+        self.stack.remove_address(self.interface(interface), to_ip(address.partition("/")[0]))
+
+    def set_speed(self, interface: str, megabits: int | None) -> None:
+        """Make a port slower than it could be: 10, 100 or 1000 Mbit/s. None lets both ends agree on the best."""
+        port = self.interface(interface)
+        if not isinstance(port, Port) or not port.physical or port.wireless:
+            raise InterfaceError(f"{port.name} takes no cable, so it has no speed to choose")
+        if getattr(self, "os", "") in ("eos", "junos", "routeros"):
+            raise ConfigurationError(f"The speed of a port can't be chosen on {self.os} yet")
+        if megabits is not None and (megabits not in (10, 100, 1000) or megabits * 1_000_000 > port.rated):
+            raise InterfaceError(f"{port.name} can't do {megabits} Mbit/s")
+        port.fixed_speed = megabits * 1_000_000 if megabits else None
 
     def add_ip6(self, interface: str, address: str = "auto") -> None:
         """Give an interface an IPv6 address, such as "2001:db8::10/64". It may have several.
@@ -694,6 +733,27 @@ class Device(Duties):
         self._finish(lambda: ping.done)
         return ping.result
 
+    def scan_ports(self, target: "str | IP", ports: "Iterable[int] | None" = None, kind: str = "syn", *,
+                   version: int | None = None, look: bool = True) -> ScanResult:
+        """Find out which ports are open, as nmap does. ``kind`` is "syn", "connect" or "udp". Without ``ports`` it tries
+        the 1000 most usual ones, and with an empty list it only looks whether anybody is there. ``look=False`` skips that."""
+        ip = self.resolve(target, version)
+        self._settle(ip)
+        return scan(self, ip, ports, kind, look=look)
+
+    def measure_speed(self, target: "str | IP", seconds: float = 10.0, *, port: int = iperf.PORT, parallel: int = 1,
+                      udp: bool = False, reverse: bool = False, rate: float = 0.0) -> iperf.Report:
+        """How fast data gets to ``target``, as iperf3 measures it. The other side must run ``serve_speed_tests()``.
+        ``rate`` is in bits per second; 0 means as fast as it goes, and 1 Mbit/s with ``udp``."""
+        ip = self.resolve(target)
+        self._settle(ip)
+        return self._wait(lambda done: iperf.IperfTest(self, ip, done, port=port, seconds=seconds, parallel=parallel, udp=udp,
+                                                       reverse=reverse, rate=rate))
+
+    def serve_speed_tests(self, port: int = iperf.PORT) -> iperf.IperfServer:
+        """Answer the speed tests of ``measure_speed`` and iperf3."""
+        return iperf.IperfServer(self, port)
+
     def traceroute(self, target: "str | IP", *, version: int | None = None, **options: Any) -> TraceResult:
         """Options: max_hops, probes, timeout, method ("udp" or "icmp")."""
         ip = self.resolve(target, version)
@@ -849,6 +909,34 @@ class PC(Device):
             raise WirelessError(f"{self.name} did not join {ssid!r}")
         if card.name in self.dhcp_clients:
             self.clock.run(10, until=lambda: card.address is not None or not card.network)
+
+    def sign_in(self, user: str, password: str, interface: str = "eth0") -> None:
+        """Sign in on the switch port this computer is plugged into (802.1X), and wait until that worked.
+
+        The login is remembered, and used whenever the cable goes in. Before the computer is part of a network this only
+        notes it down.
+        """
+        port = self.interface(interface)
+        if not isinstance(port, Port) or port.wireless or not port.physical:
+            raise InterfaceError(f"{port.name} has no cable to sign in on", hint="For Wi-Fi, use join().")
+        if port.supplicant:
+            port.supplicant.leave()
+        port.supplicant = supplicant = Supplicant(port, user, password)
+        if self.network is None or not port.is_up:
+            return
+        supplicant.begin()
+        self._finish(lambda: supplicant.settled)
+        if supplicant.error:
+            raise supplicant.error
+        if port.name in self.dhcp_clients:
+            self.clock.run(10, until=lambda: port.address is not None)
+
+    def sign_out(self, interface: str = "eth0") -> None:
+        """Sign out of the switch port, and forget the login."""
+        port = self.interface(interface)
+        if isinstance(port, Port) and port.supplicant:
+            port.supplicant.leave()
+            port.supplicant = None
 
     def leave(self) -> None:
         """Disconnect from the wireless network, and stay off it until told to join again."""
@@ -1362,6 +1450,36 @@ class Switch(CiscoDevice):
             security.allow(mac)
         security.set_enabled(True)
         return security
+
+    def port_login(self, port: str, *, mab: bool = False, **settings: Any) -> PortAccess:
+        """Keep a port shut until whoever is on it has signed in (802.1X). ``ask_radius`` names the server that decides.
+
+        ``mab`` lets devices that cannot sign in try with their MAC address. More settings: ``host_mode`` ("single-host",
+        "multi-host", "multi-domain" or "multi-auth"), ``violation``, and ``fail_vlan``, ``guest_vlan`` and ``dead_vlan`` for
+        those with a wrong password, those who never answer, and when no server answers.
+        """
+        entry = self._switch_port(port)
+        if self.os != "ios":
+            raise ConfigurationError("Only switches with os=\"ios\" ask for logins on their ports")
+        for vlan in (settings.get(name) for name in ("fail_vlan", "guest_vlan", "dead_vlan")):
+            if vlan is not None and vlan not in self.bridge.vlans:
+                self.bridge.add_vlan(vlan)
+        self.bridge.set_port(entry, mode="access")
+        if not self.bridge.dot1x.on:
+            self.bridge.dot1x.set_on(True)
+        entry.access.set(**{"control": "auto", "authenticator": True, "mab": mab, **settings})
+        return entry.access
+
+    def ask_radius(self, address: str, secret: str, name: str = "LOGIN") -> None:
+        """Let this login server decide who may use the ports that ask for a login, and into which VLAN they go.
+
+        This turns on "aaa new-model", so Telnet and SSH to the switch itself ask for a local account from now on.
+        """
+        logins = self.logins
+        logins.aaa = True
+        logins.radius[name] = LoginServer(to_ip(address), secret)
+        logins.lists.setdefault("dot1x default", ["group radius"])
+        logins.lists.setdefault("network default", ["group radius"])
 
 
 class Layer3Switch(Switch):

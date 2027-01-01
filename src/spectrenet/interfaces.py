@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, Iterable
 from .addresses import Mac
 from .errors import InterfaceError, VlanError
 from .packets import ETH_IPV4, Ethernet
+from .port_access import PortAccess
 from .port_security import PortSecurity
 from .snooping import PortGuard
 from .stack6 import Settings
 
 if TYPE_CHECKING:
+    from .dot1x import Supplicant
     from .channels import Member
     from .devices import Device
     from .gateways import SharedGateway
@@ -93,6 +95,7 @@ class Interface:
         self.admin_up = True
         self.description = ""
         self.address: IPv4Interface | None = None
+        self.secondary: list[IPv4Interface] = []  # more of them on the same cable
         self.mtu = 1500
         self.v6 = Settings()
         self.virtual: dict[Mac, IPv4Address] = {}  # shared gateway addresses this device answers for now
@@ -126,6 +129,26 @@ class Interface:
     @property
     def ip(self) -> IPv4Address | None:
         return self.address.ip if self.address else None
+
+    @property
+    def addresses(self) -> list[IPv4Interface]:
+        """Its address, followed by the others it has."""
+        return [self.address, *self.secondary] if self.address else []
+
+    def ip_near(self, ip: IPv4Address) -> IPv4Address | None:
+        """Which of its own addresses to use towards a neighbour."""
+        return next((a.ip for a in self.addresses if ip in a.network), self.ip)
+
+    def has_ip(self, ip: object) -> bool:
+        return any(a.ip == ip for a in self.addresses)
+
+    def reaches(self, ip: IPv4Address) -> bool:
+        """Is that a neighbour, as far as its addresses say?"""
+        return any(ip in a.network for a in self.addresses)
+
+    def is_broadcast(self, ip: IPv4Address) -> bool:
+        """Does a packet to this address go to everybody on the cable?"""
+        return any(a.network.prefixlen < 31 and ip == a.network.broadcast_address for a in self.addresses)
 
     @property
     def shared(self) -> Iterable[IPv4Address]:
@@ -171,7 +194,8 @@ class Port(Interface):
         self.link: "Link | None" = None
         self.switched = switched
         self.mode = "access"
-        self.access_vlan = 1
+        self.written_vlan = 1  # the VLAN of an access port, as configured
+        self.lent_vlan: int | None = None  # the one that a login gave it instead
         self.voice_vlan: int | None = None  # a second, tagged VLAN on an access port, for a phone
         self.native_vlan = 1
         self.allowed_vlans: frozenset[int] | None = None  # None means all
@@ -184,19 +208,39 @@ class Port(Interface):
         self.err_reason = ""
         self.was_wired = False
         self.security = PortSecurity(self)
+        self.access = PortAccess(self)  # who has to sign in here, see dot1x.py
         self.member: "Member | None" = None  # its place in an EtherChannel
         self.lacp_priority = 32768
         self.medium = "copper"
+        self.fixed_speed: int | None = None  # bits per second, when somebody chose it ("speed 100")
         self.own_vlan: int | None = None  # the VLAN a phone tags its own traffic with
         self.guard = PortGuard()
         self.protected = False  # hears nothing from other protected ports on the same switch
         self.monitoring = False  # only sends copies of other ports' traffic
         self.trust, self.trust_phone, self.priority_queue = "", False, False  # see qos.py
+        self.supplicant: "Supplicant | None" = None  # signs this computer in on a switch port
         self.cdp = self.lldp_transmit = self.lldp_receive = True
 
     @property
     def mac(self) -> Mac:
         return Mac(self.device.base_mac.value + 1 + self.index)
+
+    @property
+    def bandwidth(self) -> int:
+        return self.fixed_speed or self.rated
+
+    @property
+    def access_vlan(self) -> int:
+        return self.lent_vlan or self.written_vlan
+
+    @access_vlan.setter
+    def access_vlan(self, vlan: int) -> None:
+        self.written_vlan = vlan
+
+    @property
+    def rated(self) -> int:
+        """Bits per second that it could do."""
+        return super().bandwidth
 
     @property
     def carrier(self) -> bool:

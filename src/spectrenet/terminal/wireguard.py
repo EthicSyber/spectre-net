@@ -149,7 +149,7 @@ def wg_quick(t: "HostTerminal", args: list[str]) -> str:
     except ConfigurationError as exc:
         raise TerminalError(exc.message) from None
     out = [f"[#] ip link add {name} type wireguard", f"[#] wg setconf {name} /dev/fd/63"]
-    out += [f"[#] ip -{6 if ':' in a else 4} address add {a} dev {name}" for a in iface.addresses]
+    out += [f"[#] ip -{6 if ':' in a else 4} address add {a} dev {name}" for a in iface.written]
     out.append(f"[#] ip link set mtu {iface.mtu} up dev {name}")
     out += [f"[#] resolvconf -a tun.{name} -m 0 -x"] * bool(iface.dns)
     for table in (d.stack, d.stack.v6):

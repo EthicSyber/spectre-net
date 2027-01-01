@@ -68,6 +68,11 @@ class AddressOverlapError(AddressError):
     code = "config.address.overlap"
 
 
+class UnknownAddressError(AddressError):
+    """The interface does not have this address."""
+    code = "config.address.unknown"
+
+
 class DeviceError(ConfigurationError):
     """A device is missing, duplicated or unattached."""
     code = "config.device"
@@ -247,6 +252,16 @@ class ServiceError(SpectreError):
     code = "service"
 
 
+class TlsError(ServiceError):
+    """An encrypted connection could not be set up."""
+    code = "service.tls"
+
+
+class CertificateError(TlsError):
+    """The server could not prove that it is who it says."""
+    code = "service.tls.certificate"
+
+
 class DnsError(ServiceError):
     """A name could not be resolved."""
     code = "service.dns"
@@ -295,6 +310,11 @@ class NetworkNotHeardError(WirelessError):
 class SignInError(WirelessError):
     """The network refused the password or login."""
     code = "service.wifi.sign_in"
+
+
+class PortLoginError(ServiceError):
+    """A switch port did not let a computer in (802.1X)."""
+    code = "service.dot1x"
 
 
 class SnmpError(ServiceError):

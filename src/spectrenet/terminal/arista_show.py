@@ -68,7 +68,8 @@ def ip_interface(d: "CiscoDevice", name: str | None = None) -> str:
         status, protocol = _status(i)
         up = f"{'administratively down' if status == 'admin down' else status}, line protocol is {protocol}"
         out.append(f"{_name(d, i)} is {up}" + (" (connected)" if i.is_up else ""))
-        out += [f"  Internet address is {i.address}", "  Broadcast address is 255.255.255.255"] if i.address else \
+        out += [f"  Internet address is {i.address}", *(f"  Secondary address is {a}" for a in i.secondary),
+                "  Broadcast address is 255.255.255.255"] if i.address else \
             ["  Internet protocol processing disabled"]
         out += [f"  IP MTU {i.mtu} bytes"] if i.address else []
     return "\n".join(out)
@@ -260,9 +261,9 @@ def _translate(d: "CiscoDevice", line: str, mode: str) -> "str | None":
     if text in ("no ip address", "no shutdown", "ip routing", "no ip routing", "exit") or text.startswith(
             ("version", "ip nat", "ip dhcp", "access-list", "ip domain-name")) and mode == "":
         return None
-    found = re.fullmatch(r"ip address (\S+) (\S+)", text)
+    found = re.fullmatch(r"ip address (\S+) ([\d.]+)( secondary)?", text)
     if found:
-        return f"ip address {found.group(1)}/{_prefix(*found.groups())}"
+        return f"ip address {found.group(1)}/{_prefix(*found.group(1, 2))}{found.group(3) or ''}"
     found = re.fullmatch(r"ip route (\S+) (\S+) (.+)", text)
     if found:
         return f"ip route {found.group(1)}/{_prefix(*found.group(1, 2))} {found.group(3)}"

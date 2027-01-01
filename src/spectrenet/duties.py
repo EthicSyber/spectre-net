@@ -1,13 +1,15 @@
 """Things any device can do besides its main job: keep time, keep a log, answer a monitor, use files and the web."""
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any, Callable
 
 from .addresses import to_any
 from .clocks import WallClock
+from .certificates import Certificate, CertificateAuthority, public_authority, self_signed
 from .errors import ConfigurationError, NetworkError, ProxyError, ServiceError, SpectreError, TransportError
 from .files import Entry, FileSystem, tidy
-from .packets.http import PROXY_PORT, HttpMessage, request, split_url
+from .packets.http import HTTP_PORT, HTTPS_PORT, PROXY_PORT, HttpMessage, is_secure, request, split_url
 from .packets.snmp import SET, Value
 from .services.http import Fetch, HttpServer
 from .services.iscsi import Disks
@@ -16,6 +18,7 @@ from .services.ntp import TimeService
 from .services.snmp import Agent, ask, fetch, label, number, show
 from .services.syslog import Journal, LogServer
 from .services.tftp import TftpServer
+from .tls import Trust
 
 if TYPE_CHECKING:
     from .addresses import IP
@@ -57,6 +60,7 @@ class Duties:
         self.http_servers: dict[int, HttpServer] = {}
         self.proxy: "tuple[str, int] | None" = None  # where web pages are asked for, instead of at their servers
         self.no_proxy: list[str] = []
+        self.trusted: "list[Certificate]" = []  # authorities that its owner believes, besides the public one
         self.disks = Disks(self)
         self._files: FileSystem | None = None
         self.tftp_server: TftpServer | None = None
@@ -251,6 +255,30 @@ class Duties:
         self.http_servers[port] = HttpServer(self, pages, port, **options)
         return self.http_servers[port]
 
+    def serve_https(self, pages: "dict[str, Any] | None" = None, port: int = HTTPS_PORT, *,
+                    names: "str | list[str] | tuple[str, ...]" = (), certificate: Certificate | None = None,
+                    **options: Any) -> HttpServer:
+        """Start an encrypted web server. Give the ``names`` and addresses people reach it by, and the public
+        authority signs a certificate for them, which every device believes. Or bring your own ``certificate``, see
+        ``CertificateAuthority``. With neither, the server signs its own, and visitors get a warning."""
+        if names and certificate:
+            raise ConfigurationError("Give names or a certificate, not both")
+        if names:
+            certificate = public_authority().issue(*([names] if isinstance(names, str) else names))
+        return self.serve_http(pages, port, certificate=certificate or self_signed(
+            re.sub(r"[^a-z0-9_.-]+", "-", self.hostname.lower()).strip(".-") or self.kind), **options)
+
+    def trust(self, *who: "Certificate | CertificateAuthority | str") -> None:
+        """Believe the certificates that these authorities sign. Takes authorities, certificates or their text."""
+        for one in who:
+            for certificate in Certificate.read_all(one) if isinstance(one, str) else [
+                    one.certificate if isinstance(one, CertificateAuthority) else one]:
+                if certificate not in self.trusted:
+                    self.trusted.append(Certificate(certificate.der))
+
+    def _trust(self, host: str, verify: bool = True, also: "tuple[Certificate, ...]" = ()) -> Trust:
+        return Trust(host, (public_authority().certificate, *self.trusted, *also), verify)
+
     def serve_tftp(self, folder: str = "/srv/tftp") -> TftpServer:
         """Keep files for others, such as copies of router configurations. Anybody may read and write there."""
         def find(name: str) -> "bytes | None":
@@ -280,9 +308,11 @@ class Duties:
                    for s in self.no_proxy)
 
     def http_request(self, url: str, method: str = "GET", body: "bytes | str" = b"", *,
-                     headers: "dict[str, str] | None" = None, proxy: "str | None" = None) -> HttpMessage:
-        """Ask a web server for something and return its whole answer. ``proxy=""`` goes there directly."""
-        message, where, port, through = self._web_question(url, method, body, headers, proxy)
+                     headers: "dict[str, str] | None" = None, proxy: "str | None" = None, verify: bool = True,
+                     trust: "tuple[Certificate, ...]" = ()) -> HttpMessage:
+        """Ask a web server for something and return its whole answer. ``proxy=""`` goes there directly.
+        For https, ``verify=False`` takes any certificate, and ``trust`` adds authorities for this one time."""
+        message, where, port, through, secure = self._web_question(url, method, body, headers, proxy, verify, trust)
         try:
             ips = self.resolve_all(where)
         except SpectreError as exc:
@@ -292,7 +322,7 @@ class Duties:
         for last, ip in enumerate(ips, 1 - len(ips)):
             self._settle(ip)
             try:
-                return self._wait(lambda done, ip=ip: Fetch(self, ip, port, message, done, timeout=300.0))
+                return self._wait(lambda done, ip=ip: Fetch(self, ip, port, message, done, timeout=300.0, **secure))
             except (NetworkError, TransportError) as exc:
                 if last:
                     continue
@@ -302,23 +332,24 @@ class Duties:
         raise ServiceError("nothing to ask")
 
     def _web_question(self, url: str, method: str = "GET", body: "bytes | str" = b"",
-                      headers: "dict[str, str] | None" = None,
-                      proxy: "str | None" = None) -> "tuple[HttpMessage, str, int, bool]":
-        """What to send, the host and port to send it to, and whether that is a proxy."""
-        parts = split_url(url)
+                      headers: "dict[str, str] | None" = None, proxy: "str | None" = None, verify: bool = True,
+                      trust: "tuple[Certificate, ...]" = ()) -> "tuple[HttpMessage, str, int, bool, dict[str, Any]]":
+        """What to send, the host and port to send it to, whether that is a proxy, and what https needs."""
+        parts, secure = split_url(url, secure=True), is_secure(url)
         if not parts:
-            raise ConfigurationError(f"{url!r} is not an http:// address")
+            raise ConfigurationError(f"{url!r} is not an http:// or https:// address")
         host, port, path = parts
         through = proxy_address(proxy) if proxy else self.proxy if proxy is None and not self._skips_proxy(host) \
             else None
-        name = host if port == 80 else f"{host}:{port}"
-        message = request(method, f"http://{name}{path}" if through else path, name,
+        name = host if port == (HTTPS_PORT if secure else HTTP_PORT) else f"{host}:{port}"
+        message = request(method, f"http://{name}{path}" if through and not secure else path, name,
                           body.encode() if isinstance(body, str) else body, headers)
+        options = {"trust": self._trust(host, verify, trust), "tunnel": f"{host}:{port}" if through else ""} if secure else {}
         where, port = through or (host.strip("[]"), port)
-        return message, where, port, bool(through)
+        return message, where, port, bool(through), options
 
     def http_get(self, url: str, **options: Any) -> tuple[int, str]:
-        """Fetch ``http://host[:port]/path`` and return the status and body. IPv6 addresses go in [brackets]."""
+        """Fetch ``http://host[:port]/path`` or its https form, and return the status and body. IPv6 addresses go in [brackets]."""
         answer = self.http_request(url, **options)
         return answer.status, answer.body.decode("utf-8", "replace")
 
@@ -328,7 +359,7 @@ class Duties:
 
         For game loops and event handlers, where the clock already runs.
         """
-        message, where, port, through = self._web_question(url, **options)
+        message, where, port, through, secure = self._web_question(url, **options)
 
         def failed(error: SpectreError) -> None:
             on_done(None, ProxyError(f"The proxy {where} port {port} cannot be reached: {error.message}")
@@ -347,7 +378,7 @@ class Duties:
                     found(others, None)
                 else:
                     failed(problem)
-            Fetch(self, ip, port, message, answered, timeout=300.0)
+            Fetch(self, ip, port, message, answered, timeout=300.0, **secure)
         self.resolver.resolve(where, found)
 
 

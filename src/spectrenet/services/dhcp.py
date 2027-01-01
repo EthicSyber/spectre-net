@@ -188,7 +188,7 @@ def relay(device: "Device", data: bytes, iface: "Interface | None") -> bool:
         return False
     stack = device.stack
     if message.kind in (OFFER, ACK, NAK):
-        out = next((i for i in stack.interfaces if i.ip == message.relay_ip), None)
+        out = next((i for i in stack.interfaces if i.has_ip(message.relay_ip)), None)
         if not out:
             return False
         device.emit(

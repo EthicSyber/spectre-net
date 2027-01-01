@@ -144,11 +144,11 @@ class Agent:
             put("ifHCOutOctets", (n,), COUNTER64, c["tx_bytes"])
             put("ifHighSpeed", (n,), GAUGE, speed // 1_000_000)
             put("ifAlias", (n,), OCTETS, i.description.encode())
-            if i.address:
-                where = tuple(i.ip.packed)
-                put("ipAdEntAddr", where, ADDRESS, i.ip)
+            for a in i.addresses:
+                where = tuple(a.ip.packed)
+                put("ipAdEntAddr", where, ADDRESS, a.ip)
                 put("ipAdEntIfIndex", where, INTEGER, n)
-                put("ipAdEntNetMask", where, ADDRESS, i.address.netmask)
+                put("ipAdEntNetMask", where, ADDRESS, a.netmask)
         put("ipForwarding", (0,), INTEGER, 1 if d.stack.forwarding else 2)
         return sorted(out, key=lambda row: row[0])
 

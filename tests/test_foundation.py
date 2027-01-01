@@ -169,7 +169,7 @@ def test_random_bytes_only_raise_packet_errors():
              DhcpMessage(1, 1, M1, dns=(A,), lease=1).encode(), TcpSegment(1, 2, 3, 4, 2, mss=9).encode(A, B)]
     decoders = [Ethernet.decode, IPv4.decode, Arp.decode, Icmp.decode, DnsMessage.decode, DhcpMessage.decode,
                 lambda d: UdpDatagram.decode(d, A, B), lambda d: TcpSegment.decode(d, A, B),
-                lambda d: TcpSegment._read_mss(d), lambda d: Bpdu.decode(d, len(d))]
+                lambda d: TcpSegment._read_options(d), lambda d: Bpdu.decode(d, len(d))]
     for _ in range(4000):
         data = bytearray(rng.choice(seeds)) if rng.random() < 0.8 else bytearray(rng.randbytes(rng.randrange(80)))
         for _ in range(rng.randrange(4)):

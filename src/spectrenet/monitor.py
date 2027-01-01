@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .devices import PC
 from .errors import ConfigurationError, NetworkError, PacketError, SpectreError
-from .packets.http import request, split_url
+from .packets.http import is_secure, request, split_url
 from .packets.snmp import OCTETS, OID, TRAP, TRAP_PORT, Name, Snmp, Value
 from .services.http import Fetch
 from .services.snmp import fetch, label, number
@@ -106,7 +106,7 @@ class Monitor(PC):
             raise ConfigurationError(f"A check is one of {', '.join(KINDS)}, not {kind!r}")
         if every < 5:
             raise ConfigurationError("Checks need at least 5 seconds in between")
-        if kind in ("http", "tcp") and not split_url(target) or kind == "tcp" and ":" not in target:
+        if kind in ("http", "tcp") and not split_url(target, secure=kind == "http") or kind == "tcp" and ":" not in target:
             raise ConfigurationError(f"{target!r} is not a web address" if kind == "http" else
                                      f"{target!r} is not a host and port, such as 10.0.0.5:22")
         name = name or f"{target} {kind}"
@@ -152,7 +152,7 @@ class Monitor(PC):
         def result(problem: str) -> None:
             if watch.timer is timer:
                 self._checked(watch, problem, self.clock.now - begun)
-        parts = split_url(watch.target) if watch.kind in ("http", "tcp") else (watch.target, 0, "/")
+        parts = split_url(watch.target, secure=True) if watch.kind in ("http", "tcp") else (watch.target, 0, "/")
         host, port, path = parts
 
         def found(ips: "list[IP]", error: SpectreError | None) -> None:
@@ -165,7 +165,8 @@ class Monitor(PC):
                     Ping(self, ip, count=1, timeout=4.0, background=True, on_done=lambda r: result(_pinged(r)))
                 elif watch.kind == "http":
                     Fetch(self, ip, port, request("GET", path, host), lambda m, e: result(
-                        e.message if e else "" if m.status < 400 else f"status {m.status}"), timeout=4.0, background=True)
+                        e.message if e else "" if m.status < 400 else f"status {m.status}"), timeout=4.0, background=True,
+                          trust=self._trust(host) if is_secure(watch.target) else None)
                 elif watch.kind == "tcp":
                     self._knock(ip, port, result)
                 else:

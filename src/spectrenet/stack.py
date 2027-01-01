@@ -9,7 +9,7 @@ from .addresses import (BROADCAST_MAC, IP, LIMITED_BROADCAST, UNSPECIFIED, Mac, 
                         without_zone)
 from .clock import Timer
 from .errors import (AddressOverlapError, MessageTooLongError, NetworkError, NoRouteError,
-                     NoSourceAddressError, PacketDecodeError, PacketError, PortInUseError)
+                     NoSourceAddressError, PacketDecodeError, PacketError, PortInUseError, UnknownAddressError)
 from .flows import Gate, limit_segments
 from .interfaces import Interface, Null
 from .packets import (ARP_REPLY, ARP_REQUEST, ETH_ARP, ETH_IPV4, ETH_IPV6, ICMP, TCP, UDP, Arp, Icmp, Icmp6, IPv4,
@@ -81,13 +81,14 @@ class IPStack(RoutingTable):
         return [i for i in self.device.interfaces.values() if i.address]
 
     def set_address(self, iface: Interface, address: IPv4Interface | str | None) -> None:
+        """Its first address. None takes the others away too."""
         new = None if address is None else to_host_interface(address)
         if new:
-            for other in self.interfaces:
-                if other is not iface and other.address.network.overlaps(new.network) \
-                        and (self.forwarding or not (iface.wireless or other.wireless)):  # laptops do both at once
-                    raise AddressOverlapError(f"{new.network} overlaps with {other.name}",
-                                              network=new.network, interface=other.name)
+            self._check_overlap(iface, new)
+            iface.secondary = [a for a in iface.secondary if a.ip != new.ip]
+        else:
+            self._address_gone(*iface.secondary)
+            iface.secondary = []
         self._forget(iface)
         if self.gate and iface.ip and (new is None or new.ip != iface.ip):
             self.gate.address_gone(iface.ip)
@@ -96,11 +97,53 @@ class IPStack(RoutingTable):
             self.announce(iface)
         self.device.addresses_changed()
 
-    def announce(self, iface: Interface) -> None:
+    def _check_overlap(self, iface: Interface, new: IPv4Interface) -> None:
+        for other in self.interfaces:
+            if other is not iface and any(a.network.overlaps(new.network) for a in other.addresses) \
+                    and (self.forwarding or not (iface.wireless or other.wireless)):  # laptops do both at once
+                raise AddressOverlapError(f"{new.network} overlaps with {other.name}",
+                                          network=new.network, interface=other.name)
+
+    def _address_gone(self, *addresses: IPv4Interface) -> None:
+        for address in addresses if self.gate else ():
+            self.gate.address_gone(address.ip)
+
+    def add_address(self, iface: Interface, address: IPv4Interface | str) -> None:
+        """One more address. The first one stays what it is."""
+        new = to_host_interface(address)
+        if not iface.address:
+            self.set_address(iface, new)
+            return
+        if iface.has_ip(new.ip):
+            raise AddressOverlapError(f"{iface.name} already has {new.ip}", network=new.network, interface=iface.name)
+        self._check_overlap(iface, new)
+        iface.secondary.append(new)
+        if iface.is_up:
+            self.announce(iface, new.ip)
+        self.device.addresses_changed()
+
+    def remove_address(self, iface: Interface, ip: IPv4Address) -> None:
+        """Take one away. When it was the first, the next one takes its place."""
+        gone = next((a for a in iface.addresses if a.ip == ip), None)
+        if gone is None:
+            raise UnknownAddressError(f"{iface.name} does not have {ip}", interface=iface.name)
+        if gone in iface.secondary:
+            iface.secondary.remove(gone)
+        elif iface.secondary:
+            iface.address = iface.secondary.pop(0)
+        else:
+            self.set_address(iface, None)
+            return
+        self._address_gone(gone)
+        for key in [k for k in self.arp_table if k[0] is iface and not iface.reaches(k[1])]:
+            del self.arp_table[key]
+        self.device.addresses_changed()
+
+    def announce(self, iface: Interface, only: IPv4Address | None = None) -> None:
         """Gratuitous ARP: tell neighbours, and find anyone else using this address."""
-        if iface.ip and not iface.point_to_point:
-            iface.send(BROADCAST_MAC, ETH_ARP,
-                       Arp(ARP_REQUEST, iface.mac, iface.ip, Mac(0), iface.ip).encode())
+        for ip in [only] if only else [a.ip for a in iface.addresses]:
+            if not iface.point_to_point:
+                iface.send(BROADCAST_MAC, ETH_ARP, Arp(ARP_REQUEST, iface.mac, ip, Mac(0), ip).encode())
 
     def table(self, version: int) -> RoutingTable:
         """The routing table for IPv4 or IPv6."""
@@ -109,11 +152,12 @@ class IPStack(RoutingTable):
     def is_local(self, ip: IP) -> bool:
         if ip.version == 6:
             return self.v6.is_local(ip)
-        return ip in LOOPBACK_NET or any(i.ip == ip or ip in i.shared for i in self.device.interfaces.values())
+        return ip in LOOPBACK_NET or any(i.has_ip(ip) or ip in i.shared for i in self.device.interfaces.values())
 
     def connected(self) -> list[Route]:
         ends = [Route(IPv4Network(i.peer), "C", None, i) for i in self.device.interfaces.values() if i.peer and i.is_up]
-        return [Route(i.address.network, "C", None, i) for i in self.interfaces if i.is_up] + ends
+        return [Route(net, "C", None, i) for i in self.interfaces if i.is_up
+                for net in dict.fromkeys(a.network for a in i.addresses)] + ends
 
     # --- sending -----------------------------------------------------------
     def source_for(self, dst: IP, avoid: Interface | None = None) -> IP:
@@ -122,10 +166,11 @@ class IPStack(RoutingTable):
             return self.v6.source_for(dst, self.v6.lookup(dst, avoid)[0] if avoid else None)
         if self.is_local(dst):
             return dst
-        iface = self.lookup(dst, avoid)[0]
-        if iface.ip is None:
+        iface, hop = self.lookup(dst, avoid)
+        own = iface.ip_near(hop)
+        if own is None:
             raise NoSourceAddressError(f"{iface.name} has no IP address")
-        return iface.ip
+        return own
 
     def send(self, proto: int, payload: bytes, dst: IP, *, src: IP | None = None,
              ttl: int | None = None, dont_fragment: bool = False,
@@ -176,9 +221,7 @@ class IPStack(RoutingTable):
             if packet.dst.is_multicast:
                 iface.send(group_mac(packet.dst), ETH_IPV4, part.encode(), mac)
                 continue
-            if packet.dst == LIMITED_BROADCAST or (
-                    iface.address and iface.address.network.prefixlen < 31
-                    and packet.dst == iface.address.network.broadcast_address):
+            if packet.dst == LIMITED_BROADCAST or iface.is_broadcast(packet.dst):
                 iface.send(BROADCAST_MAC, ETH_IPV4, part.encode())
                 continue
             entry = self._arp_get(iface, hop)
@@ -212,7 +255,7 @@ class IPStack(RoutingTable):
 
     def _arp_request(self, iface: Interface, ip: IPv4Address) -> None:
         iface.send(BROADCAST_MAC, ETH_ARP,
-                   Arp(ARP_REQUEST, iface.mac, iface.ip or UNSPECIFIED, Mac(0), ip).encode())
+                   Arp(ARP_REQUEST, iface.mac, iface.ip_near(ip) or UNSPECIFIED, Mac(0), ip).encode())
 
     def _arp_retry(self, key: tuple[Interface, IPv4Address], tries: int) -> None:
         waiting = self._arp_waiting[key][0]
@@ -232,18 +275,18 @@ class IPStack(RoutingTable):
         arp = Arp.decode(payload)
         if iface.address is None or arp.sender_mac == iface.mac:
             return
-        if arp.sender_ip == iface.ip:
+        if iface.has_ip(arp.sender_ip):
             self.device.emit("arp.conflict", interface=iface.name, ip=arp.sender_ip, mac=arp.sender_mac)
-            if arp.op == ARP_REQUEST and arp.target_ip == iface.ip:  # defend the address
+            if arp.op == ARP_REQUEST and arp.target_ip == arp.sender_ip:  # defend the address
                 iface.send(arp.sender_mac, ETH_ARP, Arp(
-                    ARP_REPLY, iface.mac, iface.ip, arp.sender_mac, arp.sender_ip).encode())
+                    ARP_REPLY, iface.mac, arp.sender_ip, arp.sender_mac, arp.sender_ip).encode())
             return
         shared = next((mac for mac, ip in iface.virtual.items() if ip == arp.target_ip), None)
-        for_us = arp.target_ip == iface.ip or shared is not None or (
-            iface.proxy_neighbours and arp.target_ip != arp.sender_ip and arp.target_ip in iface.address.network) or (
+        for_us = iface.has_ip(arp.target_ip) or shared is not None or (
+            iface.proxy_neighbours and arp.target_ip != arp.sender_ip and iface.reaches(arp.target_ip)) or (
             self.gate is not None and arp.target_ip != arp.sender_ip and self.gate.answers_for(arp.target_ip, iface))
         key = (iface, arp.sender_ip)
-        if arp.sender_ip in iface.address.network and (
+        if iface.reaches(arp.sender_ip) and (
                 for_us or key in self.arp_table or key in self._arp_waiting):
             old = self.arp_table.get(key)
             if not (old and old.static):
@@ -310,9 +353,7 @@ class IPStack(RoutingTable):
             self.drop(str(exc))
 
     def _receive_ip(self, iface: Interface, packet: IPv4, broadcast: bool) -> None:
-        net = iface.address.network if iface.address else None
-        to_all = packet.dst == LIMITED_BROADCAST or (
-            net is not None and net.prefixlen < 31 and packet.dst == net.broadcast_address)
+        to_all = packet.dst == LIMITED_BROADCAST or iface.is_broadcast(packet.dst)
         if packet.dst in LOOPBACK_NET or packet.src in LOOPBACK_NET:
             self.drop("loopback address on the wire", packet)
             return
@@ -345,8 +386,7 @@ class IPStack(RoutingTable):
             # Cisco routers answer "host unreachable" when they have no route
             self.send_icmp_error(packet, Icmp(Icmp.UNREACHABLE, Icmp.HOST), came_in.ip)
             return
-        if iface.address and iface.address.network.prefixlen < 31 \
-                and packet.dst == iface.address.network.broadcast_address:
+        if iface.is_broadcast(packet.dst):
             self.drop("directed broadcasts are not forwarded", packet)
             return
         if self.gate:

@@ -206,6 +206,11 @@ class Ospf:
         found = [(n, a) for n, a in self.networks if iface.ip in n]
         return max(found, key=lambda f: f[0].prefixlen)[1] if found else None
 
+    def _others(self, link: "Link") -> "set[Any]":
+        """The networks of more addresses on the same interface. Nobody is looked for there, but others hear of them."""
+        every = link.iface.ospf.area is not None
+        return {a.network for a in link.iface.secondary if every or any(a.ip in n for n, _ in self.networks)} - {link.network}
+
     def is_passive(self, iface: "Interface") -> bool:
         return (iface.name in self.passive) != self.passive_default
 
@@ -909,6 +914,9 @@ class Ospf:
                 cost, stub = self.cost_of(link.iface), True
                 if link.kind == "loopback":
                     links.append(RouterLink(STUB, link.ip, IPv4Address("255.255.255.255"), cost))
+                    others = self._others(link)
+                    links += [RouterLink(STUB, more.ip, IPv4Address("255.255.255.255"), cost)
+                              for more in link.iface.secondary if more.network in others]
                     continue
                 if link.kind == "point-to-point":
                     links += [RouterLink(P2P, n.id, link.ip, cost) for n in link.full]
@@ -917,6 +925,7 @@ class Ospf:
                     stub = False
                 if stub:
                     links.append(RouterLink(STUB, link.network.network_address, link.network.netmask, cost))
+                links += [RouterLink(STUB, net.network_address, net.netmask, cost) for net in self._others(link)]
                 if link.state == "DR" and link.full:
                     out[area, (NETWORK, link.ip, self.id)] = NetworkBody(
                         link.network.prefixlen, (self.id, *sorted(n.id for n in link.full)))

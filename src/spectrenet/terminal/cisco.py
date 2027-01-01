@@ -19,7 +19,8 @@ from ..port_security import VIOLATIONS, PortSecurity
 from ..services.dhcp import DhcpPool
 from ..snooping import ArpList
 from ..tools import Ping, Traceroute
-from . import access, dhcp6, everyday, ipv6, messages, monitoring, ports, routing, show, show_routing, voice, vpn, wan, wireless
+from . import access, dhcp6, dot1x, everyday, ipv6, messages, monitoring, ports, routing, show, show_routing, voice, vpn, wan
+from . import wireless
 from .base import Terminal
 from .parser import Command, complete, match
 from .rules import expected, parse_rule
@@ -231,6 +232,7 @@ class CiscoTerminal(Terminal):
         tables = self._commands()
         for more in (
             ports.commands(self, parse_vlans),
+            dot1x.commands(self),
             voice.commands(self),
             ipv6.commands(self), dhcp6.commands(self),
             routing.commands(self),
@@ -404,11 +406,19 @@ class CiscoTerminal(Terminal):
             Command("shutdown", lambda: on_if(lambda i: i.set_admin(False))),
             Command("no shutdown", lambda: on_if(lambda i: i.set_admin(True))),
             Command("ip address <ip> <mask>", self._address),
+            Command("ip address <ip> <mask> secondary", lambda ip, m: self._address(ip, m, True)),
+            Command("no ip address <ip> <mask>", self._no_address),
+            Command("no ip address <ip> <mask> secondary", self._no_address),
             Command("ip address dhcp", lambda: on_if(lambda i: d.set_ip(self._routed(i).name, "dhcp"))),
             Command("no ip address", lambda: on_if(lambda i: d.set_ip(i.name, None))),
             *(Command(f"{no}{words}", lambda on=not no, name=name: self._each_cable(lambda p: setattr(p, name, on)))
               for words, name in (("cdp enable", "cdp"), ("lldp transmit", "lldp_transmit"),
                                   ("lldp receive", "lldp_receive")) for no in ("", "no ")),
+            *([Command(f"speed {n}", lambda n=n: self._each_cable(lambda p: d.set_speed(p.name, n))) for n in (10, 100, 1000)]
+              + [Command(words, lambda: self._each_cable(lambda p: d.set_speed(p.name, None)))
+                 for words in ("speed auto", "no speed")]
+              + [Command(words, lambda: self._each_cable(lambda p: None))
+                 for words in ("duplex auto", "duplex full", "no duplex")] if d.os == "ios" else []),
             Command("ip mtu <mtu>", lambda n: on_if(lambda i: setattr(i, "mtu", n))),
             *(Command(f"{no}ip access-group <word> {way}",
                       lambda name, on=not no, way=way: self._access_group(name if on else "", way), ROUTED)
@@ -899,14 +909,28 @@ class CiscoTerminal(Terminal):
             raise InvalidInputError("ip address", column=0, position=1)
         return iface
 
-    def _address(self, ip: IPv4Address, prefix: int) -> None:
+    def _no_address(self, ip: IPv4Address, _: int) -> None:
+        for iface in self.targets:
+            if not iface.has_ip(ip):
+                raise TerminalError("Invalid address")
+            if iface.ip == ip and iface.secondary:
+                raise TerminalError("Must delete secondary before deleting primary")
+            self.device.remove_ip(iface.name, str(ip))
+
+    def _address(self, ip: IPv4Address, prefix: int, more: bool = False) -> None:
         def assign(iface: Interface) -> None:
             self._routed(iface)
             if isinstance(iface, SubInterface) and iface.vlan is None:
                 raise TerminalError("Configuring IP routing on a LAN subinterface is only allowed if that\n"
                                     "subinterface is already configured as part of an IEEE 802.10, IEEE 802.1Q,\n"
                                     "or ISL vLAN.")
-            self.device.set_ip(iface.name, f"{ip}/{prefix}")
+            if more:
+                if not iface.address:
+                    raise TerminalError("Secondary address needs a primary one first")
+                iface.secondary = [a for a in iface.secondary if a.ip != ip]
+                self.device.add_ip(iface.name, f"{ip}/{prefix}")
+            else:
+                self.device.set_ip(iface.name, f"{ip}/{prefix}")
         self._each(assign)
 
     def _encapsulation(self, vlan: int) -> None:

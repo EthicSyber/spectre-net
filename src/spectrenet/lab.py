@@ -93,6 +93,9 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
             interfaces={
                 i.name: {
                     "address": "dhcp" if i.name in device.dhcp_clients else str(i.address) if i.address else None,
+                    **({"more": [str(a) for a in i.secondary]} if i.secondary else {}),
+                    **({"speed": i.fixed_speed} if getattr(i, "fixed_speed", None) else {}),
+                    **({"login": [i.supplicant.user, i.supplicant.password]} if getattr(i, "supplicant", None) else {}),
                     "up": i.admin_up,
                     "ipv6": _ipv6(device, i),
                 }
@@ -143,7 +146,8 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
     if device.radius_server:
         server = device.radius_server
         data["radius_server"] = {"secret": server.secret, "clients": {str(ip): s for ip, s in server.clients.items()},
-                                 "users": [[name, p.password, p.vlan, p.privilege] for name, p in server.users.items()]}
+                                 "users": [[name, p.password, p.vlan, p.privilege] for name, p in server.users.items()],
+                                 "phones": [name for name, p in server.users.items() if p.voice]}
     if device.tacacs_server:
         tacacs = device.tacacs_server
         data["tacacs_server"] = {"secret": tacacs.secret, "enable": tacacs.enable,
@@ -246,6 +250,12 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
         for name, settings in data["interfaces"].items():
             device.interface(name).admin_up = settings["up"]
             device.set_ip(name, settings["address"])
+            for address in settings.get("more", []):
+                device.add_ip(name, address)
+            if "speed" in settings:
+                device.interface(name).fixed_speed = settings["speed"]
+            if "login" in settings:
+                device.sign_in(*settings["login"], interface=name)
             if "ipv6" in settings:  # labs from before 0.6.0 lack it, and get what a new PC has
                 iface, saved = device.interface(name), settings["ipv6"]
                 iface.v6.autoconf, iface.v6.enabled = saved["auto"], saved["enabled"]
@@ -298,6 +308,8 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
         server.clients = {IPv4Address(ip): secret for ip, secret in saved["clients"].items()}
         for name, *settings in saved["users"]:
             server.add(name, *settings)
+        for name in saved.get("phones", []):
+            server.users[name].voice = True
     if "tacacs_server" in data:
         saved = data["tacacs_server"]
         tacacs = device.serve_tacacs(saved["secret"], saved["enable"])

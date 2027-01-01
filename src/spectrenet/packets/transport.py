@@ -51,6 +51,10 @@ class TcpSegment:
     window: int = 65535
     payload: bytes = b""
     mss: int | None = None
+    scale: int | None = None  # how many bits the sender shifts its windows by (RFC 7323), only with SYN
+    sack_ok: bool = False  # it understands the next one, only with SYN
+    sacks: "tuple[tuple[int, int], ...]" = ()  # what arrived beyond a gap (RFC 2018)
+    timestamps: "tuple[int, int] | None" = None  # read, but never sent by our own devices
 
     FIN, SYN, RST, PSH, ACK = 1, 2, 4, 8, 16
 
@@ -65,7 +69,7 @@ class TcpSegment:
         return "".join(letter for bit, letter in names if self.flags & bit)
 
     def encode(self, src: IP, dst: IP) -> bytes:
-        options = b"" if self.mss is None else pack("TCP", "!BBH", 2, 4, self.mss)
+        options = self._options()
         head = pack("TCP", "!HHIIBBHHH", self.sport, self.dport, self.seq, self.ack,
                     (20 + len(options)) // 4 << 4, self.flags, self.window, 0, 0) + options
         data = head + self.payload
@@ -83,18 +87,39 @@ class TcpSegment:
         if checksum(_pseudo(src, dst, TCP, len(data)) + data):
             raise ChecksumError("TCP: checksum mismatch")
         return cls(sport, dport, seq, ack, flags & 0x3F, window, data[header:],
-                   cls._read_mss(data[20:header]))
+                   **cls._read_options(data[20:header]))
+
+    def _options(self) -> bytes:
+        out = b"" if self.mss is None else pack("TCP", "!BBH", 2, 4, self.mss)
+        if self.scale is not None:
+            out += bytes([1, 3, 3, self.scale])
+        if self.sack_ok:
+            out += b"\1\1\4\2"
+        if self.timestamps:
+            out += b"\1\1" + pack("TCP", "!BBII", 8, 10, *self.timestamps)
+        if self.sacks:
+            out += bytes([1, 1, 5, 2 + 8 * len(self.sacks)]) + b"".join(struct.pack("!II", *s) for s in self.sacks)
+        return out
 
     @staticmethod
-    def _read_mss(options: bytes) -> int | None:
-        i = 0
+    def _read_options(options: bytes) -> dict:
+        i, found = 0, {}
         while i < len(options) and options[i] != 0:
             if options[i] == 1:
                 i += 1
                 continue
             if i + 1 >= len(options) or options[i + 1] < 2 or i + options[i + 1] > len(options):
                 raise MalformedPacketError("TCP: broken options")
-            if options[i] == 2 and options[i + 1] == 4:
-                return struct.unpack("!H", options[i + 2:i + 4])[0]
-            i += options[i + 1]
-        return None
+            kind, size, data = options[i], options[i + 1], options[i + 2:i + options[i + 1]]
+            if kind == 2 and size == 4:
+                found.setdefault("mss", struct.unpack("!H", data)[0])
+            elif kind == 3 and size == 3:
+                found["scale"] = min(data[0], 14)
+            elif kind == 4 and size == 2:
+                found["sack_ok"] = True
+            elif kind == 5 and size % 8 == 2:
+                found["sacks"] = tuple((a, b) for a, b in struct.iter_unpack("!II", data))
+            elif kind == 8 and size == 10:
+                found["timestamps"] = struct.unpack("!II", data)
+            i += size
+        return found

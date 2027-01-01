@@ -337,7 +337,7 @@ class WgPort(Interface):
         self.public = x25519(self.private)
         self.wanted = port
         self.peers: dict[bytes, WgPeer] = {}
-        self.addresses: list[str] = []
+        self.written: list[str] = []
         self.dns: list[str] = []
         self.sharing = False  # others may go out through this computer's own address
         self._socket: Any = None
@@ -578,7 +578,7 @@ def up(device: "PC", name: str, text: str) -> WgPort:
         raise ConfigurationError(f"{name} needs an [Interface] with a PrivateKey")
     iface = WgPort(device, name, main["privatekey"], _whole(main, "listenport", 0, 65535, 0))
     iface.mtu = _whole(main, "mtu", 576, 9000, MTU)
-    iface.addresses, iface.dns = _list(main, "address"), _list(main, "dns")
+    iface.written, iface.dns = _list(main, "address"), _list(main, "dns")
     iface.sharing = "MASQUERADE" in main.get("postup", "")
     for kind, settings in sections:
         if kind == "peer":
@@ -589,7 +589,7 @@ def up(device: "PC", name: str, text: str) -> WgPort:
             raise ConfigurationError(f"Line unrecognized: `[{kind}]'")
     device.interfaces[name] = iface
     try:
-        for address in iface.addresses:
+        for address in iface.written:
             if ":" in address:
                 device.add_ip6(name, address if "/" in address else f"{address}/128")
             else:
@@ -668,11 +668,11 @@ def text_of(iface: WgPort, quick: bool = True) -> str:
     """The configuration file of an interface as it is now."""
     out = ["[Interface]"]
     if quick:
-        out += [f"Address = {a}" for a in iface.addresses]
+        out += [f"Address = {a}" for a in iface.written]
     out += [f"ListenPort = {iface.wanted}"] * bool(iface.wanted) + [f"PrivateKey = {show_key(iface.private)}"]
     if quick:
         out += [f"DNS = {', '.join(iface.dns)}"] * bool(iface.dns) + [f"MTU = {iface.mtu}"] * (iface.mtu != MTU)
-        out += [f"PostUp = iptables -t nat -A POSTROUTING -s {a} -j MASQUERADE" for a in iface.addresses[:1]
+        out += [f"PostUp = iptables -t nat -A POSTROUTING -s {a} -j MASQUERADE" for a in iface.written[:1]
                 if iface.sharing]
     for p in iface.peers.values():
         out += ["", "[Peer]", f"PublicKey = {p.key}"]

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 EVENTS = ("power.*", "snooping.dropped", "arp.refused", "guard.rate", "storm.detected", "port.recovering",
           "voice.registered", "voice.unregistered", "ospf.neighbor", "ospf.duplicate_id", "ospf.mismatch",
           "bgp.neighbor", "bgp.notification", "gateway.*", "tunnel.recursion", "ipv6.duplicate",
-          "vpn.up", "vpn.down", "vpn.refused", "vpn.failed", "ppp.up", "ppp.down", "ppp.refused")
+          "vpn.up", "vpn.down", "vpn.refused", "vpn.failed", "ppp.up", "ppp.down", "ppp.refused", "dot1x.*")
 
 
 def _shut(port: str, cause: str) -> str:
@@ -78,6 +78,29 @@ def _lines(event: "Event") -> list[str]:
             f"%DIALER-6-UNBIND: Interface {short_name(who)} is logged out: {event.reason}"]
 
 
+def _logins(event: "Event") -> list[str]:
+    """Logins on ports (802.1X)."""
+    port = short_name(event.interface)
+    who = f"client ({event.mac.cisco}) on Interface {port}"
+    if event.name == "dot1x.started":
+        return [f"%AUTHMGR-5-START: Starting '{event.method}' for {who}"]
+    if event.name == "dot1x.accepted":
+        first = {"dot1x": "%DOT1X-5-SUCCESS", "mab": "%MAB-5-SUCCESS"}.get(event.method)
+        out = [f"{first}: Authentication successful for {who}"] if first else []
+        if event.vlan:
+            out.append(f"%AUTHMGR-5-VLANASSIGN: VLAN {event.vlan} assigned to Interface {port}")
+        return [*out, f"%AUTHMGR-5-SUCCESS: Authorization succeeded for {who}"]
+    if event.name == "dot1x.refused":
+        first = {"dot1x": "%DOT1X-5-FAIL", "mab": "%MAB-5-FAIL"}.get(event.method)
+        return [f"{first}: Authentication failed for {who}"] if first else \
+            [f"%AUTHMGR-5-FAIL: Authorization failed or unapplied for {who}"]
+    if event.name == "dot1x.violation":
+        out = [f"%AUTHMGR-5-SECURITY_VIOLATION: Security violation on the interface {event.interface}, "
+               f"new MAC address ({event.mac.cisco}) is seen."]
+        return [*out, _shut(port, "security-violation")] if event.action == "shutdown" else out
+    return []
+
+
 def lines(event: "Event", device: "CiscoDevice", debugging: "set[str] | frozenset[str]" = frozenset()) -> list[str]:
     if event.name.startswith(("vpn.", "ppp.")):
         return _lines(event)
@@ -85,6 +108,8 @@ def lines(event: "Event", device: "CiscoDevice", debugging: "set[str] | frozense
         return _routing(event, debugging)
     name = getattr(event, "interface", "")
     port = short_name(name)
+    if event.name.startswith("dot1x."):
+        return _logins(event)
     if event.name == "power.granted":
         return [f"%ILPOWER-7-DETECT: Interface {port}: Power Device detected: IEEE PD",
                 f"%ILPOWER-5-POWER_GRANTED: Interface {port}: Power granted"]

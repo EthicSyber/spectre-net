@@ -6,10 +6,12 @@ from typing import TYPE_CHECKING, Callable
 
 from .addresses import Mac
 from .channels import Channels
+from .dot1x import EVERYBODY, Authenticator
 from .mirror import Mirror
 from .errors import ConfigurationError, PacketDecodeError, VlanError
 from .interfaces import Port, PortChannel, Svi, check_vlan
 from .packets import Ethernet
+from .packets.dot11 import ETH_EAPOL
 from .packets.stp import IEEE_MAC, PVST_MAC, Bpdu
 from .qos import Qos
 from .snooping import Snooping
@@ -44,6 +46,7 @@ class Bridge:
         self.channels = Channels(self)
         self.snooping, self.storm = Snooping(self), StormControl(self)
         self.qos, self.mirror = Qos(self), Mirror(self)
+        self.dot1x = Authenticator(self)
 
     @property
     def ports(self) -> list[Port]:
@@ -75,6 +78,8 @@ class Bridge:
         """Change port settings. Settings on a port-channel apply to its cables too."""
         if settings.get("mode") == "trunk" and port.security.enabled:
             raise ConfigurationError(f"Command rejected: port security is enabled on {port.name}.")
+        if settings.get("mode") == "trunk" and port.access.control != "force-authorized":
+            raise ConfigurationError(f"Command rejected: {port.name} asks for logins (802.1X).")
         targets = [port] + ([m.port for m in port.members] if isinstance(port, PortChannel) else [])
         for target in targets:
             if any(settings.get(name, getattr(target, name)) != getattr(target, name)
@@ -153,6 +158,12 @@ class Bridge:
             except PacketDecodeError as exc:
                 self._drop(port, str(exc))
             return
+        if frame.dst == EVERYBODY or frame.ethertype == ETH_EAPOL:
+            self.dot1x.receive(port, frame)
+            return
+        if port.access.active and not port.access.admit(frame.src, frame.vlan or port.access_vlan):
+            self._drop(port, "nobody has signed in on this port")
+            return
         if port.mode == "access":
             vlan = frame.vlan or port.access_vlan
             if not port.carries(vlan):
@@ -215,7 +226,7 @@ class Bridge:
         ways: dict[bool, Ethernet] = {}  # with and without a tag, made once for all ports
         for port in [known] if known else self.ports:
             if port is came_in or not port.is_up or not port.carries(vlan) \
-                    or not self.stp.forwarding(port, vlan):
+                    or not self.stp.forwarding(port, vlan) or not port.access.lets(vlan):
                 continue
             if allowed and not allowed(port) or came_in is not None and came_in.protected and port.protected:
                 continue
@@ -231,6 +242,7 @@ class Bridge:
         if not port.is_up:
             self.flush(port=port)
             port.security.clear("dynamic")
+        self.dot1x.interface_changed(port)
         self.changed()
 
     def reset(self) -> None:
@@ -238,3 +250,4 @@ class Bridge:
         self.stp.reset()
         self.snooping.reset()
         self.storm.reset()
+        self.dot1x.reset()

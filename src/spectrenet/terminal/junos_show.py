@@ -90,6 +90,7 @@ def terse(d: "CiscoDevice", only: str | None = None) -> str:
             if unit is port and not proto:
                 continue
             rows.append((d.shown_name(unit.name), _up(unit.admin_up), _up(unit.is_up), proto, remote or unit.address or "", ""))
+            rows += [("", "", "", "", a, "") for a in unit.secondary]
     return table(rows, (24, 6, 5, 9, 22, 10))
 
 
@@ -126,11 +127,12 @@ def interfaces(d: "CiscoDevice", only: str | None = None) -> str:
             if getattr(unit, "switched", False):
                 out += [f"    Protocol eth-switch, MTU: 1514, {'Trunk' if unit.mode == 'trunk' else 'Access'}-Mode"]
             elif unit.address:
-                net = unit.address.network
                 out += [f"    Protocol inet, MTU: {unit.mtu}"]
-                out += ["      Addresses, Flags: Is-Preferred Is-Primary",
-                        f"        Destination: {net}, Local: {unit.ip}" + (f", Broadcast: {net.broadcast_address}"
-                                                                          if net.prefixlen < 31 else "")]
+                for a in unit.addresses:
+                    net = a.network
+                    out += ["      Addresses, Flags: Is-Preferred Is-Primary" if a is unit.address else "      Addresses, Flags: Is-Preferred",
+                            f"        Destination: {net}, Local: {a.ip}" + (f", Broadcast: {net.broadcast_address}"
+                                                                            if net.prefixlen < 31 else "")]
         out.append("")
     return "\n".join(out).rstrip()
 

@@ -293,7 +293,7 @@ class Resolver:
             callback(known, None)
             return
         if key == "localhost" or key == self.device.hostname.lower():
-            own: list[IP] = self.device.ip6() if version == 6 else [i.ip for i in self.device.stack.interfaces]
+            own: list[IP] = self.device.ip6() if version == 6 else [a.ip for i in self.device.stack.interfaces for a in i.addresses]
             home = to_any("::1" if version == 6 else "127.0.0.1")
             callback([home] if key == "localhost" or not own else own[:1], None)
             return

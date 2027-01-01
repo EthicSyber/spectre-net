@@ -1,19 +1,19 @@
 """Company logins: a RADIUS server that knows people and passwords, and the access point's questions to it."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-from ..addresses import to_ip
+from ..addresses import Mac, to_ip
 from ..clock import Timer
 from ..dragonfly import GROUP, Login
 from ..errors import ConfigurationError, PacketError, SignInError, SpectreError
 from ..interfaces import check_vlan
 from ..packets.eapol import (FAILURE, IDENTITY, PWD, PWD_COMMIT, PWD_CONFIRM, PWD_ID, REQUEST, SUCCESS, Eap)
 from ..packets.radius import (ACCESS_ACCEPT, ACCESS_CHALLENGE, ACCESS_REJECT, ACCESS_REQUEST, CALLED, CALLING, EAP,
-                              NAS_IP, NAS_NAME, PASSWORD, PORT_TYPE, RADIUS_PORT, SIGNATURE, STATE, TUNNEL_GROUP, TUNNEL_MEDIUM,
-                              TUNNEL_TYPE, USER, Radius, find_key, hide_keys, level, uncover)
+                              NAS_IP, NAS_NAME, PASSWORD, PORT_TYPE, RADIUS_PORT, SERVICE, SIGNATURE, STATE, TUNNEL_GROUP, TUNNEL_MEDIUM,
+                              TUNNEL_TYPE, USER, VENDOR, VOICE, Radius, cover, find_key, hide_keys, level, uncover)
 
 if TYPE_CHECKING:
     from ..devices import Device
@@ -32,6 +32,14 @@ class Person:
     password: str
     vlan: int | None = None
     privilege: int = 1
+    voice: bool = False
+
+    @property
+    def place(self) -> "tuple[tuple[int, bytes], ...]":
+        """Which VLAN their device belongs in (RFC 3580)."""
+        out = ((TUNNEL_TYPE, b"\0\0\0\x0d"), (TUNNEL_MEDIUM, b"\0\0\0\6"), (TUNNEL_GROUP, str(self.vlan).encode())) \
+            if self.vlan else ()
+        return out + (((VENDOR, VOICE),) if self.voice else ())
 
 
 @dataclass
@@ -70,6 +78,12 @@ class RadiusServer:
         if not name or not password:
             raise ConfigurationError("A login needs a name and a password")
         self.users[name] = Person(password, check_vlan(vlan) if vlan is not None else None, privilege)
+
+    def add_device(self, mac: "Mac | str", vlan: int | None = None, *, voice: bool = False) -> None:
+        """Let a device in by its MAC address, if the switch asks for that ("mab"). ``voice`` says that it is a phone."""
+        name = Mac(mac).value.to_bytes(6, "big").hex()
+        self.add(name, name, vlan)
+        self.users[name].voice = voice
 
     def remove(self, name: str) -> None:
         if self.users.pop(name, None) is None:
@@ -123,7 +137,9 @@ class RadiusServer:
         good = person is not None and person.password == uncover(request.get(PASSWORD) or b"", secret, request.authenticator)
         self.accepted, self.refused = self.accepted + good, self.refused + (not good)
         self.device.emit("radius.verdict", user=user, accepted=good, client=src)
-        attributes = (*(level(person.privilege) if good and person else ()), (SIGNATURE, bytes(16)))
+        device = request.get(SERVICE) == (10).to_bytes(4, "big")  # asked by its address, not by a person
+        about = () if not good or not person else person.place if device else level(person.privilege)
+        attributes = (*about, (SIGNATURE, bytes(16)))
         self.socket.send(Radius(ACCESS_ACCEPT if good else ACCESS_REJECT, request.ident, bytes(16), attributes).encode(
             secret, request.authenticator), src, port)
 
@@ -152,10 +168,7 @@ class RadiusServer:
         extra = ((USER, session.user.encode()),) + hide_keys(
             session.login.session_key(client=False), secret, request.authenticator,
             self.device.clock.random.randrange(1, 32000))
-        if person.vlan:
-            extra += ((TUNNEL_TYPE, b"\0\0\0\x0d"), (TUNNEL_MEDIUM, b"\0\0\0\6"),
-                      (TUNNEL_GROUP, str(person.vlan).encode()))
-        return ACCESS_ACCEPT, Eap(SUCCESS, message.ident), extra
+        return ACCESS_ACCEPT, Eap(SUCCESS, message.ident), extra + person.place
 
     @property
     def _name(self) -> bytes:
@@ -190,14 +203,17 @@ class Verdict:
     mark: bytes = b""  # comes back with the next answer
     key: bytes = b""
     user: str = ""
-    vlan: int | None = None
+    vlan: "int | str | None" = None  # a number, or a name
+    voice: bool = False
 
 
 @dataclass
 class _Question:
-    station: "Station"
-    network: "WirelessNetwork"
+    about: Any  # who it is that wants to come in
     request: Radius
+    told: "Callable[[Verdict], None]"
+    servers: "list[tuple[IPv4Address, str]]"
+    password: str = ""
     tries: int = 0
     server: int = 0
     timer: Timer | None = None
@@ -217,11 +233,8 @@ class RadiusClient:
         self.servers = [(to_ip(ip), secret) for ip, secret in servers]
 
     def ask(self, network: "WirelessNetwork", station: "Station", eap: bytes) -> None:
-        for number, old in list(self._waiting.items()):
-            if old.station is station:
-                if old.request.get(EAP) == eap:
-                    return  # still thinking about exactly that
-                self._drop(number)
+        if any(old.about is station and old.request.get(EAP) == eap for old in self._waiting.values()):
+            return  # still thinking about exactly that
         own = network.host.stack
         mark = station.login.mark if station.login and Eap.decode(eap).type != IDENTITY else b""
         attributes = [(USER, station.user.encode()), (CALLED, f"{network.bssid}:{network.ssid.name}".encode()),
@@ -232,10 +245,22 @@ class RadiusClient:
             attributes.insert(1, (NAS_IP, address.packed))
         if mark:
             attributes.insert(1, (STATE, mark))
+        self.put(station, attributes, lambda verdict: network._judged(station, verdict))
+
+    def put(self, about: Any, attributes: "list[tuple[int, Any]]", told: "Callable[[Verdict], None]",
+            servers: "list[tuple[IPv4Address, str]] | None" = None) -> None:
+        """Ask about somebody, in place of any earlier question about them. A password is given as plain text."""
+        self.forget(about)
         self._next = (self._next + 1) % 256
+        password = next((value for kind, value in attributes if kind == PASSWORD), "")
         request = Radius(ACCESS_REQUEST, self._next, self.device.clock.random.randbytes(16), tuple(attributes))
-        self._waiting[self._next] = question = _Question(station, network, request)
+        self._waiting[self._next] = question = _Question(about, request, told, self.servers if servers is None else servers, password)
         self._send(question)
+
+    def forget(self, about: Any) -> None:
+        for number, old in list(self._waiting.items()):
+            if old.about is about:
+                self._drop(number)
 
     def _drop(self, number: int) -> "_Question | None":
         question = self._waiting.pop(number, None)
@@ -246,12 +271,16 @@ class RadiusClient:
     def _send(self, question: _Question) -> None:
         if question.tries >= TRIES:
             question.tries, question.server = 0, question.server + 1
-        if question.server >= len(self.servers):
+        if question.server >= len(question.servers):
             self._drop(question.request.ident)
-            question.network._judged(question.station, Verdict("silent"))
+            question.told(Verdict("silent"))
             return
         question.tries += 1
-        address, secret = self.servers[question.server]
+        address, secret = question.servers[question.server]
+        if question.password:
+            hidden = cover(question.password.encode(), secret, question.request.authenticator)
+            question.request = replace(question.request, attributes=tuple(
+                (kind, hidden if kind == PASSWORD else value) for kind, value in question.request.attributes))
         if self._socket is None:
             self._socket = self.device.stack.udp_open(0, self._receive, lambda *_: None)
         try:
@@ -268,19 +297,20 @@ class RadiusClient:
         question = self._waiting.get(answer.ident)
         if not question:
             return
-        address, secret = self.servers[question.server] if question.server < len(self.servers) else (None, "")
+        address, secret = question.servers[question.server] if question.server < len(question.servers) else (None, "")
         first = question.request.authenticator
-        if src != address or not answer.signed_with(secret, first):
+        proven = answer.proven_by if question.password else answer.signed_with
+        if src != address or not proven(secret, first):
             self.device.emit("radius.ignored", client=src, reason="its answer has the wrong signature")
             return
         self._drop(answer.ident)
-        group = answer.get(TUNNEL_GROUP)
+        group = (answer.get(TUNNEL_GROUP) or b"").lstrip(bytes(range(32))).decode("utf-8", "replace")  # a tag may come first
         state = {ACCESS_ACCEPT: "accept", ACCESS_CHALLENGE: "challenge"}.get(answer.code, "reject")
         verdict = Verdict(state, answer.get(EAP) or b"", answer.get(STATE) or b"",
                           find_key(answer, secret, first)[:32], (answer.get(USER) or question.request.get(USER)
                                                                  or b"").decode("utf-8", "replace"),
-                          int(group) if group and group.isdigit() else None)
-        question.network._judged(question.station, verdict)
+                          int(group) if group.isdigit() else group or None, (VENDOR, VOICE) in answer.attributes)
+        question.told(verdict)
 
     def reset(self) -> None:
         for number in list(self._waiting):

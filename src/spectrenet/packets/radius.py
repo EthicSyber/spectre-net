@@ -14,7 +14,7 @@ ACCESS_REQUEST, ACCESS_ACCEPT, ACCESS_REJECT, ACCESS_CHALLENGE = 1, 2, 3, 11
 CODES = {1: "Access-Request", 2: "Access-Accept", 3: "Access-Reject", 11: "Access-Challenge"}
 USER, NAS_IP, REPLY, STATE, CALLED, CALLING, NAS_NAME = 1, 4, 18, 24, 30, 31, 32
 PORT_TYPE, TUNNEL_TYPE, TUNNEL_MEDIUM, EAP, SIGNATURE, TUNNEL_GROUP, VENDOR = 61, 64, 65, 79, 80, 81, 26
-PASSWORD, SERVICE = 2, 6
+PASSWORD, NAS_PORT, SERVICE, NAS_PORT_NAME = 2, 5, 6, 87
 _SEND_KEY, _RECEIVE_KEY = 16, 17
 _CISCO = 9
 
@@ -92,6 +92,9 @@ def level(number: int) -> "tuple[tuple[int, bytes], ...]":
     text = f"shell:priv-lvl={number}".encode()
     return ((SERVICE, (6 if number == 15 else 1).to_bytes(4, "big")),
             (VENDOR, struct.pack("!IBB", _CISCO, 1, len(text) + 2) + text))
+
+
+VOICE = struct.pack("!IBB", _CISCO, 1, 34) + b"device-traffic-class=voice"  # this device is a phone
 
 
 def privilege_of(answer: Radius) -> int:

@@ -162,15 +162,15 @@ def _access_lists(device: "CiscoDevice") -> list[str]:
 
 
 def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
-    from . import dhcp6, ipv6, routing, vpn, wan, wireless
+    from . import dhcp6, dot1x, ipv6, routing, vpn, wan, wireless
     out = []
     if iface.description:
         out.append(f"description {iface.description}")
     if isinstance(iface, SubInterface) and iface.vlan:
         out.append(f"encapsulation dot1Q {iface.vlan}")
     if isinstance(iface, Port) and iface.switched:
-        if iface.access_vlan != 1:
-            out.append(f"switchport access vlan {iface.access_vlan}")
+        if iface.written_vlan != 1:
+            out.append(f"switchport access vlan {iface.written_vlan}")
         if iface.native_vlan != 1:
             out.append(f"switchport trunk native vlan {iface.native_vlan}")
         if iface.allowed_vlans is not None:
@@ -191,7 +191,7 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
             out.append(f"spanning-tree cost {iface.stp_cost}")
         if iface.stp_priority != 128:
             out.append(f"spanning-tree port-priority {iface.stp_priority}")
-        out += _security(iface) + _guard(iface)
+        out += _security(iface) + _guard(iface) + dot1x.running_port(iface)
     else:
         if isinstance(iface, Port) and device.like == "layer3switch":
             out.append("no switchport")
@@ -201,7 +201,7 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
         elif getattr(iface, "negotiated", False):
             out.append("ip address negotiated")
         elif iface.address:
-            out.append(f"ip address {iface.ip} {iface.address.netmask}")
+            out += [f"ip address {a.ip} {a.netmask}" + " secondary" * (a is not iface.address) for a in iface.addresses]
         elif not getattr(iface, "unnumbered", None):
             out.append("no ip address")
         out += ipv6.running_interface(iface) + dhcp6.running_interface(device, iface) + wan.running_interface(device, iface) + routing.running_interface(iface)
@@ -212,6 +212,8 @@ def _interface(device: "CiscoDevice", iface: Interface) -> list[str]:
     if isinstance(iface, Port):
         out += [f"no {words}" for words, on in (("cdp enable", iface.cdp), ("lldp transmit", iface.lldp_transmit),
                                                 ("lldp receive", iface.lldp_receive)) if not on]
+    if isinstance(iface, Port) and iface.fixed_speed:
+        out.append(f"speed {iface.fixed_speed // 1_000_000}")
     if isinstance(iface, Port) and device.supply and iface.physical:
         o = device.supply.outlet(iface)
         limit = f" max {round(o.maximum * 1000)}" if o.maximum != MOST and o.mode != "never" else ""
@@ -255,7 +257,8 @@ def _security(port: Port) -> list[str]:
 def _protection(device: "CiscoDevice") -> list[str]:
     """Global settings from ports.py that the interfaces do not depend on."""
     s, qos, recovery = device.bridge.snooping, device.bridge.qos, device.recovery
-    out = ["ip dhcp snooping"] if s.enabled else []
+    out = ["dot1x system-auth-control"] if device.bridge.dot1x.on else []
+    out += ["ip dhcp snooping"] if s.enabled else []
     if s.vlans:
         out.append(f"ip dhcp snooping vlan {vlan_ranges(s.vlans)}")
     if not s.agent:

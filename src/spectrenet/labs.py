@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .appliances import Camera, Printer
 from .access_point import AccessPoint
+from .certificates import CertificateAuthority
 from .controller import WirelessController
 from .devices import PC, Laptop, Layer3Switch, Router, Switch
 from .firewall import Firewall
@@ -96,7 +97,13 @@ def office(seed: int = 0) -> Network:
     server.serve_dns({"www.office.lab": "10.0.99.10", "core.office.lab": "10.0.0.1", "r1.office.lab": "10.0.0.2",
                       "sw1.office.lab": "10.0.10.2", "sw2.office.lab": "10.0.10.3"})
     server.dns_server.add("intranet.office.lab", "www.office.lab", "CNAME")
-    server.serve_http({"/": "<h1>Office intranet</h1>\n"})
+    # the company signs its own certificates. pc1 and pc3 know that, and nobody has told pc2
+    ca = CertificateAuthority("Office CA")
+    server.serve_http({"/": "<h1>Office intranet</h1>\n", "/ca.pem": ca.certificate.pem})
+    server.serve_https({"/": "<h1>Office intranet, in private</h1>\n"},
+                       certificate=ca.issue("www.office.lab", "intranet.office.lab", "10.0.99.10"))
+    pc1.trust(ca.certificate)
+    pc3.trust(ca.certificate)
 
     net.connect("sw1:g0/1", "core:g0/1")
     net.connect("sw2:g0/1", "core:g0/2")
@@ -760,6 +767,15 @@ def branches(seed: int = 0) -> Network:
     return net
 
 
+DESK_LOGIN = """network={
+    key_mgmt=IEEE8021X
+    eap=PWD
+    identity="grace"
+    password="cobol-forever"
+}
+"""
+
+
 def wireless(seed: int = 0) -> Network:
     """An office floor of 48 by 20 metres with three access points under one controller. Take the laptop for a walk.
 
@@ -775,6 +791,9 @@ def wireless(seed: int = 0) -> Network:
     "Staff" is for employees, who sign in with their own name (ada or grace); it leads to VLAN 10.
     "Guest" has one password for everyone, "welcome-in". It leads to VLAN 20, from where an access
     list only lets people out to the internet.
+
+    The desk in the corner, desk1, hangs on a cable whose port asks for a login as well. Until somebody signs in there, it
+    is a guest: "wpa_supplicant -D wired -i eth0 -c wired.conf" on desk1 does that as grace.
     """
     net = Network(seed)
     core = net.add(Layer3Switch("core", 9, poe=125))
@@ -786,8 +805,17 @@ def wireless(seed: int = 0) -> Network:
     phone = net.add(Smartphone("phone1", "Guest", "welcome-in"))
     pc1 = net.add(Laptop("pc1", "Staff", "cobol-forever", user="grace", os="windows"))
     oven = net.add(Microwave("oven"))
+    desk = net.add(PC("desk1", "dhcp"))
+    desk.write_file("/home/user/wired.conf", DESK_LOGIN)
     core.configure("""
         ip routing
+        aaa new-model
+        aaa authentication dot1x default group radius
+        aaa authorization network default group radius
+        radius server LOGINS
+         address ipv4 10.0.10.5 auth-port 1812 acct-port 1813
+         key between-us
+        dot1x system-auth-control
         vlan 10
          name STAFF
         vlan 20
@@ -799,6 +827,14 @@ def wireless(seed: int = 0) -> Network:
         interface g0/5
          switchport access vlan 10
          spanning-tree portfast
+        interface g0/6
+         switchport access vlan 20
+         spanning-tree portfast
+         authentication event fail retry 1 action authorize vlan 20
+         authentication event no-response action authorize vlan 20
+         dot1x pae authenticator
+         dot1x timeout tx-period 5
+         authentication port-control auto
         interface g0/9
          no switchport
          ip address 198.51.100.1 255.255.255.0
@@ -864,7 +900,9 @@ def wireless(seed: int = 0) -> Network:
         wireless tag policy default-policy-tag
          wlan staff policy staff
          wlan guest policy guest""")
-    server.serve_radius({"ada": "difference-engine", "grace": "cobol-forever"}, "between-us")
+    logins = server.serve_radius(secret="between-us")
+    logins.add("ada", "difference-engine", vlan=10)
+    logins.add("grace", "cobol-forever", vlan=10)
     server.serve_dns({"server.office.lab": "10.0.10.5", "core.office.lab": "10.0.10.1",
                       "www.example.com": "198.51.100.10"})
     server.serve_http({"/": "<h1>Staff notice board</h1>"})
@@ -874,6 +912,7 @@ def wireless(seed: int = 0) -> Network:
         net.connect(core[f"g0/{number}"], ap)
         net.place(ap, 16 * number - 24, 10)
     net.connect(core["g0/5"], server)
+    net.connect(core["g0/6"], desk)
     net.connect(core["g0/9"], www)
     net.wall(16, 0, 16, 20, "brick")
     net.wall(32, 0, 32, 20, "concrete")

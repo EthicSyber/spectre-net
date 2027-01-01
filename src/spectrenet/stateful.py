@@ -147,8 +147,7 @@ class FlowGate(RouterGate):
             return None
         if not self.book.tracking:
             return passed
-        network = iface.address.network if iface.address else None
-        to_all = network and network.prefixlen < 31 and passed.dst == network.broadcast_address
+        to_all = iface.is_broadcast(passed.dst)
         if passed.dst == LIMITED_BROADCAST or passed.dst.is_multicast or to_all:
             return passed if self._settled(self.book.input(passed, iface, "new"), passed, iface, "input") else None
         whole = self.device.stack.whole(passed)

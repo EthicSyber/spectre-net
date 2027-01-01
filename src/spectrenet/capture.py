@@ -18,7 +18,8 @@ from .packets import bgp, ospf, ospf3
 from .packets.bgp import BGP_PORT
 from .packets.capwap import CONTROL_PORT, DATA_PORT, Capwap, unload
 from .packets.capwap import NAMES as CAPWAP_NAMES
-from .packets.eapol import Eap
+from .packets.dot11 import ETH_EAPOL
+from .packets.eapol import Eap, read_eapol
 from .packets.gateways import HSRP_PORT, VRRP, HsrpMessage, VrrpMessage
 from .packets.ike import (ANSWER, ESP, EXCHANGES, IKE_PORT, INIT, NAT_PORT, PAYLOADS, EspPacket, IkeMessage)
 from .packets.iscsi import ISCSI_PORT
@@ -36,11 +37,14 @@ from .packets.syslog import SHORT, SYSLOG_PORT, SyslogMessage
 from .services.snmp import label
 from .packets.lacp import COLLECTING, ETH_SLOW, SYNC, Lacpdu
 from .packets.stp import IEEE_MAC, PVST_MAC, Bpdu
+from .tls import server_name
 from .tunnels import GRE, GrePacket
 
 if TYPE_CHECKING:
     from .events import Event
     from .network import Network
+
+TLS_RECORDS = {20: "Change Cipher Spec", 21: "Alert", 22: "Handshake", 23: "Application Data"}
 
 
 def describe(raw: bytes) -> tuple[str, str]:
@@ -69,6 +73,10 @@ def describe(raw: bytes) -> tuple[str, str]:
                 decode_cdp(frame.payload, frame.ethertype)
             who = f"{info.device or info.chassis} port {info.port}"
             return info.protocol, f"{info.protocol}, {who}, hold {info.ttl}s"
+        if frame.ethertype == ETH_EAPOL:
+            kind, body = read_eapol(frame.payload)
+            return "EAPOL", f"EAP, {Eap.decode(body).text}" if kind == 0 else \
+                f"EAPOL {({1: 'start', 2: 'logoff'}).get(kind, 'key')}"
         if frame.ethertype == ETH_SLOW:
             pdu = Lacpdu.decode(frame.payload)
             us = pdu.actor
@@ -258,6 +266,8 @@ def _describe_data(tcp: TcpSegment) -> "tuple[str, str] | None":
     line = data[:200].split(b"\r\n")[0]
     if re.match(rb"HTTP/1\.[01] \d{3}|[A-Z]{3,7} \S+ HTTP/1\.[01]$", line):
         return "HTTP", "HTTP: " + line.decode("latin-1")
+    if data[:1] in (b"\x14", b"\x15", b"\x16", b"\x17") and data[1:2] == b"\3" and len(data) > 5:
+        return "TLS", "TLS: " + _describe_tls(data)
     try:
         if ports & {NFS_PORT, MOUNT_PORT, PORTMAP_PORT} and len(data) > 12 and data[0] & 0x80:
             message = read_rpc(data[4:].ljust(int.from_bytes(data[1:4], "big"), b"\0"))
@@ -272,6 +282,22 @@ def _describe_data(tcp: TcpSegment) -> "tuple[str, str] | None":
     except PacketError:
         pass
     return None
+
+
+def _describe_tls(data: bytes) -> str:
+    """The records that start in this segment. Only the first few messages can be read by others."""
+    out, at = [], 0
+    while at + 5 < len(data) and data[at] in TLS_RECORDS and data[at + 1] == 3:
+        kind = data[at]
+        what = TLS_RECORDS[kind]
+        if kind == 22:
+            what = {1: "Client Hello", 2: "Server Hello"}.get(data[at + 5], what)
+            if data[at + 5] == 1:
+                what += f" ({name})" if (name := server_name(data[at:])) else ""
+        if what not in out:
+            out.append(what)
+        at += 5 + int.from_bytes(data[at + 3:at + 5], "big")
+    return ", ".join(out)
 
 
 def _describe_ospf(message: "ospf.Message") -> str:
@@ -359,7 +385,7 @@ class Capture:
     def _keep(self, frame: CapturedFrame) -> None:
         if isinstance(self._only, str):
             names = self._only.upper().split(",")
-            wanted = frame.protocol in names or "TCP" in names and frame.protocol in ("HTTP", "NFS", "ISCSI")
+            wanted = frame.protocol in names or "TCP" in names and frame.protocol in ("HTTP", "TLS", "NFS", "ISCSI")
         else:
             wanted = self._only is None or self._only(frame)
         if wanted:

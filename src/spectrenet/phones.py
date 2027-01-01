@@ -5,14 +5,17 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .addresses import IP, in_url, to_any
+from .addresses import IP, Mac, in_url, to_any
 from .appliances import Appliance
 from .clock import Timer
 from .discovery import Discovery
+from .dot1x import EVERYBODY
 from .errors import ConfigurationError, VoiceError
 from .interfaces import Interface, Port
 from .packets import DhcpMessage, Ethernet
 from .packets.dhcp6 import Dhcp6Message
+from .packets.dot11 import ETH_EAPOL
+from .packets.eapol import LOGOFF, eapol
 from .packets.sip import SipMessage, make_sdp, read_sdp
 from .packets.stp import IEEE_MAC
 from .services.sip import Endpoint, Leg
@@ -83,6 +86,7 @@ class Phone(Appliance):
         self._fetch: Fetch | None = None
         self._timers: dict[str, Timer] = {}
         self._gave_up = False
+        self._signed_in: "Mac | None" = None  # the PC behind it, if that talks to the switch about a login
         self.sip = Endpoint(self)
         self.sip.on_invite = self._ringing
 
@@ -103,8 +107,10 @@ class Phone(Appliance):
     def handle_frame(self, port: Port, frame: Ethernet) -> None:
         if frame.vlan == self.voice_vlan and (frame.dst == self.lan.mac or frame.dst.is_group):
             self.stack.receive(self.lan, frame.ethertype, frame.payload, broadcast=frame.dst.is_group)
-        if frame.dst == self.lan.mac or IEEE_MAC.value < frame.dst.value <= IEEE_MAC.value + 0x0F:
+        if frame.dst == self.lan.mac or frame.dst != EVERYBODY and IEEE_MAC.value < frame.dst.value <= IEEE_MAC.value + 0x0F:
             return
+        if frame.ethertype == ETH_EAPOL and port is not self.lan:
+            self._signed_in = frame.src
         other = self.ports[port is self.lan]
         if other.is_up:
             other.send_frame(frame)
@@ -136,6 +142,9 @@ class Phone(Appliance):
             timer.cancel()
 
     def interface_changed(self, iface: Interface) -> None:
+        if iface is self.ports[-1] and not iface.is_up and self._signed_in and self.lan.is_up:
+            self.lan.send_frame(Ethernet(EVERYBODY, self._signed_in, ETH_EAPOL, eapol(LOGOFF)))  # the switch cannot see this
+            self._signed_in = None
         if iface is self.lan and not iface.is_up:
             self._disconnected()
             self.lan.own_vlan = None

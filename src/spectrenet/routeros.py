@@ -350,20 +350,23 @@ class RouterOsFront(Front):
 
     def _read_addresses(self) -> None:
         d = self.device
-        held = {self.real_name(e["interface"]): e for e in self.entries("/ip/address")
-                if e.on and (self.find(e["interface"]) or ("",))[0] != "/interface/vrrp"}
+        held: "dict[str, list[Entry]]" = {}
+        for entry in self.entries("/ip/address"):
+            if entry.on and (self.find(entry["interface"]) or ("",))[0] != "/interface/vrrp":
+                held.setdefault(self.real_name(entry["interface"]), []).append(entry)
         for iface in list(d.interfaces.values()):
             if getattr(iface, "negotiated", False):
                 continue
-            now = str(iface.address) if iface.address and iface.name not in d.dhcp_clients else ""
-            entry = held.get(iface.name)
-            if entry and entry["address"] != now:
-                if now:
-                    entry.values["address"] = now
+            now = [str(a) for a in iface.addresses] if iface.name not in d.dhcp_clients else []
+            here = held.get(iface.name, [])
+            new = [a for a in now if all(e["address"] != a for e in here)]
+            for old in [e for e in here if e["address"] not in now]:
+                if new:
+                    old.values["address"] = new.pop(0)
                 else:
-                    self.entries("/ip/address").remove(entry)
-            elif now and not entry:
-                self.new("/ip/address", {"address": now, "interface": self.shown_name(iface.name)})
+                    self.entries("/ip/address").remove(old)
+            for address in new:
+                self.new("/ip/address", {"address": address, "interface": self.shown_name(iface.name)})
         clients = {self.real_name(e["interface"]): e for e in self.entries("/ip/dhcp-client") if e.on}
         for name in d.dhcp_clients.keys() - clients.keys():
             self.new("/ip/dhcp-client", {"interface": self.shown_name(name)})
@@ -614,6 +617,7 @@ class Translation:
         self.front, self.device = front, front.device
         self.items: list[tuple[str, str]] = []
         self.addresses: dict[str, IPv4Interface] = {}  # by the name of the interface inside
+        self.networks: list[tuple[str, IPv4Interface]] = []  # every address, with where it is
         self.switch, self.router = self.device.kind != "router", self.device.kind != "switch"
         self._all()
 
@@ -851,14 +855,14 @@ class Translation:
                 continue
             if name in members:
                 self.fail(f"{entry['interface']} is in a bridge. Put the address on the bridge")
-            if name in self.addresses:
-                self.fail("only one address on each interface is simulated")
-            if any(address.network.overlaps(other.network) for other in self.addresses.values()):
+            if any(address.network.overlaps(other.network) for where, other in self.networks if where != name):
                 self.fail("the network of this address is already on another interface")
-            self.addresses[name] = address
+            self.networks.append((name, address))
+            more = " secondary" * (name in self.addresses)
+            self.addresses.setdefault(name, address)
             if name == "Loopback0":
                 self.add("interface Loopback0")
-            self.add(f"ip address {address.ip} {address.netmask}", f"interface {name}")
+            self.add(f"ip address {address.ip} {address.netmask}{more}", f"interface {name}")
         for entry in self.on("/ip/dhcp-client"):
             name = front.real_name(entry["interface"])
             if name in self.addresses:

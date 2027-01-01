@@ -254,6 +254,9 @@ class AristaTerminal(CiscoTerminal):
         ]
         interface = [
             Command("ip address <hostcidr>", lambda i: self._address(i.ip, i.network.prefixlen)),
+            Command("ip address <hostcidr> secondary", lambda i: self._address(i.ip, i.network.prefixlen, True)),
+            Command("no ip address <hostcidr>", lambda i: self._no_address(i.ip, i.network.prefixlen)),
+            Command("no ip address <hostcidr> secondary", lambda i: self._no_address(i.ip, i.network.prefixlen)),
             Command("no switchport", lambda: None if d.like == "router" else self._switchport(False)),
             Command("spanning-tree portfast edge", lambda: self._portfast(True), SWITCHES),
             Command("ip ospf area <area>", lambda area: self._ospf_here(area), ROUTED),

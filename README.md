@@ -48,6 +48,9 @@ Things to try:
 | `use pc1` | `traceroute www.office.lab`, `arp -a`, `nslookup 10.0.99.10` | Linux output |
 | `use pc2` | `ipconfig /all`, `tracert www.office.lab` | Windows output |
 | `use core` | `enable`, `show spanning-tree vlan 10`, `show ip route` | Cisco-style output |
+| `use pc1` | `curl -v https://www.office.lab/`, then the same on `pc2` | a certificate that only one of them trusts. [HTTPS](docs/https.md) |
+| `use pc1` | `tcpdump -n not stp &`, `curl http://www.office.lab/`, `kill %1` | every packet of a visit. [Look at the network](docs/looking.md) |
+| `use pc1` | `nmap www.office.lab`, `nmap -sn 10.0.10.0/24` | which doors are open, and who is there |
 | `use pc1` | `ssh admin@core`, `yes`, `office`, then `show users` | sign in to the switch from your desk; `sw1`, `sw2` and `r1` too |
 | `lab>` | `unplug sw1 core`, then `wait 60` | spanning tree moves to the spare link |
 | `lab>` | `capture lab.pcap`, do something, `capture stop` | a file for Wireshark |
@@ -98,6 +101,7 @@ In the `wireless` lab (`spectre-net wireless`), where devices have a place, in m
 | At | Type | What happens |
 |---|---|---|
 | `lab>` | `map`, `walk laptop 26 8`, `walk laptop 44 12` | the laptop moves on to the next access point and keeps its address |
+| `use desk1` | `wpa_supplicant -D wired -i eth0 -c wired.conf`, `curl http://server.office.lab/` | [sign in on a wall socket](docs/port-logins.md), which is a guest's until then |
 | `use laptop` | `nmcli dev wifi`, `iw dev wlan0 link`, `ping -c 3 server` | what is in range, and how well |
 | `use pc1` | `netsh wlan show interfaces` | the same on Windows |
 | `lab>` | `leave phone1`, `join phone1 Guest wrong-password`, `join phone1 Guest welcome-in` | signing in fails, then works |
@@ -402,6 +406,9 @@ same on all of them, and `net.save` keeps everything.
   `power_off` and `clear`.
 * **Sign in:** `pc.ssh("10.0.0.1", "ada", "engine").execute("show version")`, with accounts, SSH, Telnet, RADIUS and
   TACACS+: [signing in](docs/signing-in.md).
+* **Lock it:** `web.serve_https(pages, names=["www.lab"])` and `CertificateAuthority`: [HTTPS](docs/https.md).
+  `switch.port_login("g0/2")` and `pc.sign_in("anna", "secret")`: [logins on switch ports](docs/port-logins.md).
+* **Measure it:** `pc.measure_speed("10.0.0.2")` and `pc.scan_ports("10.0.0.2")`: [look at the network](docs/looking.md).
 * **Rename it:** `Network(names=Names(devices={"switch": "relay"}, commands={"ping": "knock"}))` gives things the names
   of your own world, and everything works the same: [your own names](docs/names.md).
 * **Keep it:** `net.save("lab.json")` and `Network.load("lab.json")`, with
@@ -414,6 +421,12 @@ same on all of them, and `net.save` keeps everything.
   With `spanning-tree mode rapid-pvst`, links between switches settle in well under a second instead.
 * A lost cable in an EtherChannel is not noticed by anything above it. Ports with different settings are suspended.
 * An LACP port with no neighbour acts as an ordinary port. Mode `on` assumes a neighbour, and is shut if that is wrong.
+* TCP speeds up until something gets lost and then slows down, by the same rules as Linux. Downloads share a line, and a full
+  queue makes everybody wait.
+* A switch port that asks for a login stays shut until somebody signs in. A printer waits 90 seconds until its address counts,
+  and the VLAN from the login server is ignored without `aaa authorization network`.
+* A certificate has to come from an authority the visitor trusts, carry the right name, and be valid by the visitor's own clock.
+* An interface can have several IPv4 addresses. It answers on all and speaks with the one nearest to the other side.
 * Port security keeps "sticky" addresses in the configuration and forgets the others when the cable comes out.
 * Nobody gets into a new router over the network until it has a password, and SSH needs `crypto key generate rsa` first.
 * Telnet shows every password to whoever records the traffic. SSH shows only who talks to whom.
@@ -520,9 +533,12 @@ switch ports, a DHCPv6 relay on the firewall, and NFS, iSCSI and the load balanc
 
 Time-based and reflexive access lists, access lists on switch ports, NAT of outside addresses, NAT on layer 3 switches,
 firewall failover, TCP sequence checks on the firewall, UPnP, PAgP, MST, port security on trunks, VLAN access
-maps, private VLANs, 802.1X, remote mirroring, policing, shaping and policy maps, encrypted calls, video calls,
-transfer, hold and voicemail, calls through NAT, Cisco's own phone protocol (SCCP), TCP congestion control
-and more than one IPv4 address per interface.
+maps, private VLANs, remote mirroring, policing, shaping and policy maps, encrypted calls, video calls,
+transfer, hold and voicemail, calls through NAT, and Cisco's own phone protocol (SCCP).
+
+Of 802.1X: certificates (EAP-TLS), PEAP, trunk ports, MACsec, access lists and redirects from the login server, and ports on any
+switch but Cisco's. Of HTTPS: TLS 1.2 and older, visitors' certificates, revoked ones, and HTTPS on the load balancer. Of the
+tools: `nmap` scripts, versions and operating systems, and `tcpdump` on a WireGuard tunnel.
 
 Of signing in and copying: SFTP on routers and switches, SCP on any but Cisco's, times and permissions of files, SSH tunnels and agents, SSH version 1, any key exchange but curve25519 and any cipher but
 aes128-ctr, accounting, command-by-command authorization, custom privilege levels for commands, login blocking, and a
@@ -537,7 +553,7 @@ not encrypted and use a format of our own inside. On access points, `aaa` lines 
 bridged without `bridge-group` lines, and WPA3 is set from Python. `netsh wlan connect` takes `key=` and `user=`, which
 the real one does not. Sign-in and encryption are there to learn from, not to protect real data.
 
-Of the data centre: HTTPS and certificates, HTTP/2, load balancing below HTTP except plain TCP, SNMP version 3, syslog
+Of the data centre: HTTP/2, load balancing below HTTP except plain TCP, SNMP version 3, syslog
 over TCP, NTP passwords, Windows file sharing (SMB), Fibre Channel, NVMe, NFS version 4, file permissions and locks,
 several paths to one disk, snapshots, virtual machines and containers. The settings files of the load balancer and the
 proxy take common HAProxy and Squid lines, not all.

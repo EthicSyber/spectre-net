@@ -384,7 +384,7 @@ class RouterGate(Gate):
 
     def _refuse(self, packet: IPv4, came_in: "Interface") -> None:
         now = self.device.clock.now
-        if came_in.address and packet.dst == came_in.address.network.broadcast_address:
+        if came_in.is_broadcast(packet.dst):
             return
         if self._told is None or now - self._told >= UNREACHABLE_GAP:
             self._told = now

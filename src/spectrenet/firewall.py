@@ -239,9 +239,7 @@ class FirewallGate(Gate):
         six = packet.src.version == 6
         if six and (packet.dst.is_multicast or is_discovery(packet)):
             return self._for_all(packet, iface)
-        network = iface.address.network if iface.address else None
-        if not six and (packet.dst == LIMITED_BROADCAST or packet.dst.is_multicast or network and network.prefixlen < 31 \
-                and packet.dst == network.broadcast_address):
+        if not six and (packet.dst == LIMITED_BROADCAST or packet.dst.is_multicast or iface.is_broadcast(packet.dst)):
             if iface.zone and packet.proto != ICMP \
                     and flow_of(packet).dst[1] in self.device.stack.ports_in_use(packet.proto):
                 return packet

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from typing import Any
 
+from .certificates import Certificate
 from .devices import PC
 from .errors import ConfigurationError
 from .files import BLOCK, MemoryFiles
@@ -48,15 +49,23 @@ def web_servers(device: Any) -> dict[str, Any]:
         changed = {k: getattr(server, k) for k, usual in OPTIONS.items() if getattr(server, k) != usual}
         if not server.running:
             changed["running"] = False
+        if server.certificate:
+            own = server.certificate
+            changed["certificate"] = "".join([own.pem, own.key.pem, *(c.pem for c in own.chain)])
         if changed:
             options[str(port)] = changed
-    return {**({"http_servers": pages} if pages else {}), **({"http_options": options} if options else {})}
+    trusted = [c.pem for c in device.trusted]
+    return {**({"http_servers": pages} if pages else {}), **({"http_options": options} if options else {}),
+            **({"trusted": trusted} if trusted else {})}
 
 
 def load_web_servers(device: Any, data: dict[str, Any]) -> None:
+    device.trust(*data.get("trusted", []))
     for port, pages in data.get("http_servers", {}).items():
         options = dict(data.get("http_options", {}).get(port, {}))
         running = options.pop("running", True)
+        if "certificate" in options:
+            options["certificate"] = Certificate.read(options["certificate"])
         server: HttpServer = device.serve_http(pages, int(port), **options)
         if not running:
             server.close()

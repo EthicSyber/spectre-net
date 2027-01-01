@@ -167,7 +167,8 @@ def commands(t: "CiscoTerminal") -> "dict[str, list[Command]]":
         while words:
             word = words.pop(0)
             method = f"group {words.pop(0)}" if word == "group" and words else word
-            allowed = METHODS if what != "exec" else ("group radius", "group tacacs+", "local", "if-authenticated", "none")
+            allowed = METHODS if what in ("login", "enable") else ("group radius",) if what == "dot1x" else (
+                "group radius", "local", "none") if what == "network" else ("group radius", "group tacacs+", "local", "if-authenticated", "none")
             if method not in allowed:
                 raise InvalidInputError(t._line, column=max(0, t._line.lower().rfind(method.split()[-1])), position=99)
             found.append(method)
@@ -231,14 +232,15 @@ def commands(t: "CiscoTerminal") -> "dict[str, list[Command]]":
         config += [Command("ip scp server enable", lambda: setattr(logins, "scp", True)),
                    Command("no ip scp server enable", lambda: setattr(logins, "scp", False))]
     if d.like not in KEEPERS:
+        kinds = [("authentication login", "login"), ("authentication enable", "enable"), ("authorization exec", "exec")]
+        if d.like in ("switch", "layer3switch") and d.os == "ios":
+            kinds += [("authentication dot1x", "dot1x"), ("authorization network", "network")]
         config += [
             Command("aaa new-model", lambda: model(True)), Command("no aaa new-model", lambda: model(False)),
             *(Command(f"aaa {long} <word> <line>", lambda name, text, w=short: methods(w, name, text))
-              for long, short in (("authentication login", "login"), ("authentication enable", "enable"),
-                                  ("authorization exec", "exec"))),
+              for long, short in kinds),
             *(Command(f"no aaa {long} <word>", lambda name, w=short: no_methods(f"{w} {name}"))
-              for long, short in (("authentication login", "login"), ("authentication enable", "enable"),
-                                  ("authorization exec", "exec"))),
+              for long, short in kinds),
             *(command for kind in ("radius", "tacacs") for command in (
                 Command(f"{kind} server <word>", lambda name, kind=kind: server(kind, name)),
                 Command(f"no {kind} server <word>", lambda name, kind=kind: no_server(kind, name)),
@@ -478,7 +480,8 @@ def running(d: "CiscoDevice") -> "list[str]":
         out.append("enable password " + (word(logins.password) if logins.hidden else logins.password))
     if logins.aaa:
         out += ["!", "aaa new-model"]
-        long = {"login": "authentication login", "enable": "authentication enable", "exec": "authorization exec"}
+        long = {"login": "authentication login", "enable": "authentication enable", "exec": "authorization exec",
+                "dot1x": "authentication dot1x", "network": "authorization network"}
         for key, methods in logins.lists.items():
             what, _, name = key.partition(" ")
             out.append(f"aaa {long[what]} {name} {' '.join(methods)}")

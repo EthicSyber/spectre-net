@@ -354,9 +354,9 @@ class Gateways:
     def set_ip(self, group: SharedGateway, ip: IPv4Address | None) -> None:
         iface = group.iface
         if ip is not None:
-            if iface.address and ip not in iface.address.network:
+            if iface.address and not iface.reaches(ip):
                 raise ConfigurationError("Address is not within a subnet on this interface")
-            if group.protocol == "HSRP" and ip == iface.ip:
+            if group.protocol == "HSRP" and iface.has_ip(ip):
                 raise ConfigurationError("Address already assigned to this interface")
         if group.ip != ip:
             if group.state == group.leading:

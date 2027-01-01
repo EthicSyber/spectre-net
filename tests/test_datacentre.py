@@ -282,11 +282,11 @@ def test_balancer_settings_file():
     assert write_config(*read_config(text)) == text
     t = lb.terminal()
     assert t.execute("cat /etc/haproxy/haproxy.cfg") == text.rstrip("\n")
-    t.execute('echo "    server second 10.0.0.12:80 check" >> /etc/haproxy/haproxy.cfg')
+    t.execute('echo "    server second 10.0.0.12:80 check" | sudo tee -a /etc/haproxy/haproxy.cfg')
     assert len(lb.balancer.backends["shop"].servers) == 1
     t.execute("systemctl reload haproxy")
     assert len({net["pc"].http_get("http://10.0.0.1/")[1] for _ in range(4)}) == 2
-    t.execute("echo nonsense >> /etc/haproxy/haproxy.cfg")
+    t.execute("echo nonsense | sudo tee -a /etc/haproxy/haproxy.cfg")
     assert "failed: haproxy.cfg" in t.execute("systemctl reload haproxy")
     assert net["pc"].http_get("http://10.0.0.1/")[0] == 200  # still runs with the old settings
     assert "shop,second,UP" in t.execute('echo "show stat" | socat stdio /run/haproxy.sock')
@@ -346,10 +346,10 @@ def test_proxy_tunnels_and_settings():
     net.run(1)
     assert bytes(conn.received) == b"cba"
     t = proxy.terminal()
-    t.execute('echo "acl late url_regex /late" >> /etc/squid/squid.conf')
+    t.execute('echo "acl late url_regex /late" | sudo tee -a /etc/squid/squid.conf')
     t.execute("systemctl reload squid")
     assert "late" in proxy.web.settings.acls
-    t.execute('echo "http_access allow nobody" >> /etc/squid/squid.conf')
+    t.execute('echo "http_access allow nobody" | sudo tee -a /etc/squid/squid.conf')
     assert "squid.conf:" in t.execute("systemctl reload squid")
     t.execute("systemctl stop squid")
     out = net["pc"].terminal().execute("curl -x 10.0.0.1:3128 http://10.0.0.11/")
@@ -511,16 +511,17 @@ def test_files_and_pipes_at_the_command_line():
     assert t.prompt == "user@pc:~/docs$ " and t.execute("ls") == "a.txt  b.txt  old"
     assert t.execute("cat a.txt | grep two | wc -w") == "2" and t.execute("tail -n 1 b.txt") == "two words"
     assert "Is a directory" in t.execute("cat old") and "No such file" in t.execute("cat zzz")
-    assert "not empty" in t.execute("rm /home/user/docs") and "Not a directory" in t.execute("cd a.txt")
+    assert "Is a directory" in t.execute("rm /home/user/docs") and "not empty" in t.execute("rmdir /home/user/docs") and "Not a directory" in t.execute("cd a.txt")
     t.execute("echo '10.0.0.9 | printer' > note")
     assert t.execute("cat note") == "10.0.0.9 | printer"
-    t.execute("echo 10.0.0.3 win.lab >> /etc/hosts")
+    assert "Permission denied" in t.execute("echo 10.0.0.3 win.lab >> /etc/hosts")
+    t.execute("echo 10.0.0.3 win.lab | sudo tee -a /etc/hosts")
     assert str(net["pc"].resolve("win.lab")) == "10.0.0.3"
     assert "Permission denied" in t.execute("echo x > /etc/resolv.conf")
     w = net["win"].terminal()
     w.execute(r"echo hello > C:\Users\user\x.txt")
-    assert w.execute("type x.txt") == "hello" and "x.txt" in w.execute("dir")
-    assert w.execute("cd \\etc") == "" and w.prompt == "C:\\etc>"
+    assert w.execute("type x.txt").rstrip() == "hello" and "x.txt" in w.execute("dir")
+    assert w.execute("cd \\Windows") == "" and w.prompt == "C:\\Windows>"
     assert "IPv4" in w.execute("ipconfig | findstr IPv4")
 
 
@@ -540,7 +541,7 @@ def test_clock_and_service_commands():
     assert "Couldn't connect" in t.execute("curl http://10.0.0.1/") and "inactive" in s.execute("systemctl status nginx")
     s.execute("systemctl start nginx")
     assert "srv" in t.execute("curl http://10.0.0.1/")
-    assert "could not be found" in s.execute("systemctl start warp")
+    assert "warp.service not found" in s.execute("systemctl start warp")
 
 
 # --- all together -------------------------------------------------------------------------------------

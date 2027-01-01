@@ -1,5 +1,6 @@
 """SFTP and SCP against OpenSSH, in both directions."""
 import os
+import re
 
 import pytest
 from test_signing_in import QUIET, ada, cli, desk  # noqa: F401
@@ -24,7 +25,7 @@ def test_openssh_scp_with_our_pc(real, way):
     live, _, pc, host = real
     out = host.talk(f"{ASK} scp {way} {QUIET} big.bin ada@10.0.0.3:; {ASK} scp {way} -r {QUIET} box ada@10.0.0.3:/tmp/new; echo $?")
     assert out.rstrip().endswith("0"), out
-    assert pc.read_bytes("/home/user/big.bin") == BIG
+    assert pc.read_bytes("/home/ada/big.bin") == BIG
     assert pc.read_file("/tmp/new/a") == "one\n" and pc.read_file("/tmp/new/deep/b") == "two\n"
     out = host.talk(f"{ASK} scp {way} {QUIET} ada@10.0.0.3:big.bin back.bin; {ASK} scp {way} -r {QUIET} ada@10.0.0.3:/tmp/new again; "
                     f"{ASK} scp {way} {QUIET} ada@10.0.0.3:nothing x")
@@ -40,10 +41,10 @@ def test_openssh_sftp_with_our_pc(real):
         "pwd", "put big.bin", "mkdir things", "put -r box things", "ls -l", "cd things/box", "ls", "rename a z", "get z got",
         "rm z", "-rm nothing", "-mkdir deep", "cd /tmp", "pwd", "df", "bye"]).replace("df\n", ""))
     out = host.talk(f"{ASK} sftp {QUIET} -o BatchMode=no -b todo ada@10.0.0.3")
-    assert "Remote working directory: /home/user" in out and "Remote working directory: /tmp" in out, out
-    assert pc.read_bytes("/home/user/big.bin") == BIG, out
+    assert "Remote working directory: /home/ada" in out and "Remote working directory: /tmp" in out, out
+    assert pc.read_bytes("/home/ada/big.bin") == BIG, out
     assert (host.dir / "got").read_text() == "one\n"
-    assert [e.name for e in pc.list_files("/home/user/things/box")] == ["deep"], out
+    assert [e.name for e in pc.list_files("/home/ada/things/box")] == ["deep"], out
     assert str(len(BIG)) in out, out
 
 
@@ -56,7 +57,7 @@ def test_openssh_scp_with_our_router(real):
     host.file("more", "interface g0/0\n description copied\n")
     out = host.talk(f"{ASK} scp -O {QUIET} more ada@10.0.0.1:running-config; {ASK} scp -O {QUIET} big.bin ada@10.0.0.1:flash:image; echo $?")
     assert "description copied" in r.running_config and out.rstrip().endswith("0"), out
-    assert "179200  image" in cli(r, "dir")
+    assert re.search(r" 179200 .* image\n", cli(r, "dir"))
     out = host.talk(f"{ASK} scp {QUIET} more ada@10.0.0.1:x")  # the newer way is not for routers
     assert "subsystem request failed" in out or "Connection closed" in out, out
 

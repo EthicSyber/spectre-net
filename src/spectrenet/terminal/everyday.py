@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING, Callable
 
 from ..errors import SpectreError, TerminalError
 from .base import table
-from .copying import copy, delete, folder, more
+from .copying import copy, more
+from .keeping import keep
 from .parser import Command
 
 if TYPE_CHECKING:
@@ -72,15 +73,13 @@ def commands(t: "CiscoTerminal") -> "dict[str, list[Command]]":
         Command("reload", lambda: reload(t)), Command("reload cancel", lambda: cancel(d)),
         Command("reload in <minutes>", lambda n: plan(t, n)), Command("show reload", lambda: planned(d)),
         Command("erase startup-config", lambda: erase(t)), Command("write erase", lambda: erase(t)),
-        Command("erase nvram:", lambda: erase(t)), Command("delete vlan.dat", lambda: vlans(t), "switch,layer3switch"),
-        Command("copy startup-config running-config", lambda: merge(d, d.startup_config or "")),
+        Command("erase nvram:", lambda: erase(t)),
+        Command("copy startup-config running-config", lambda: merge(d, d.saved_text)),
         *(Command(f"copy {a} {b}", lambda *names, a=a, b=b: copy(t, *(names[0] if x == "<word>" else x for x in (a, b))))
           for a, b in (("running-config", "<word>"), ("startup-config", "<word>"), ("<word>", "running-config"),
                        ("<word>", "startup-config"))),
         Command("copy <word> <word>", lambda a, b: copy(t, a, b)), Command("more <word>", lambda name: more(d, name)),
-        Command("delete <word>", lambda name: delete(t, name)),
         Command("clear counters", lambda: clear(d)), Command("clear counters <iface>", lambda name: clear(d, name)),
-        Command("dir", lambda: folder(d)), Command("dir <word>", lambda _: folder(d)),
         Command("show processes cpu", lambda: processor(d)),
         Command("debug ip icmp", lambda: t.debug("icmp", True)), Command("no debug ip icmp", lambda: t.debug("icmp", False)),
         Command("undebug ip icmp", lambda: t.debug("icmp", False)),
@@ -118,7 +117,7 @@ def _save_first(t: "CiscoTerminal", confirm: "Callable[[str], str | None]", note
             return "% Please answer 'yes' or 'no'."
         t._ask(last, confirm)
         if word.startswith("y"):
-            d.startup_config = d.running_config
+            keep(d)
             return "Building configuration...\n[OK]"
         return None
 
@@ -164,17 +163,13 @@ def erase(t: "CiscoTerminal") -> None:
     t._ask("Erasing the nvram filesystem will remove all configuration files! Continue? [confirm]", confirm)
 
 
-def vlans(t: "CiscoTerminal") -> None:
-    t._ask("Delete filename [vlan.dat]? ", lambda _: t._ask("Delete flash:/vlan.dat? [confirm]", lambda _: None))
-
-
 def merge(d: "CiscoDevice", text: str) -> str:
     """Type a configuration line by line, on top of what is there."""
     if not text:
         return "%% Non-volatile configuration memory is not present"
-    from .cisco import CiscoTerminal
-    other, out = CiscoTerminal(d), []
-    other.mode = "config"
+    other: "CiscoTerminal" = d.terminal()  # type: ignore[assignment]
+    out: "list[str]" = []
+    other.mode, other.privilege, other._question = "config", 15, None
     try:
         for line in text.splitlines():
             if not other._question and (not line.strip() or line.strip().startswith(("!", "version ")) or line.strip() == "end"):

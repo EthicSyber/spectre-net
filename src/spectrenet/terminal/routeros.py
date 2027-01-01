@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from ..errors import ConfigurationError, SpectreError, TerminalError
 from ..routeros import KINDS, Entry, RouterOsFront
 from ..routeros_menus import MENUS, VIEWS, Menu, ValueProblem, checked, seconds
+from . import routeros_files as files
 from . import routeros_show as show
 from . import unix
 from .base import Terminal
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
 
 EVERYWHERE = ("ping", "quit", "export")
 TOOLS = {"/tool": ("traceroute", "ping"), "": ("ping", "quit", "export", "import"),
-         "/system": ("reboot", "ssh", "telnet")}
+         "/system": ("reboot", "reset-configuration", "ssh", "telnet"), "/system/backup": ("save", "load"), "/file": ("print", "remove")}
 
 
 @dataclass
@@ -124,6 +125,9 @@ class RouterOsTerminal(Terminal):
     def _command(self, text: str) -> str:
         if text.strip() == "exit":  # RouterOS only knows "quit", but every other terminal here closes with this
             text = "/quit"
+        shown = re.fullmatch(r"\s*:put\s+\[\s*/file[ /]get\s+\"?([^\s\"]+)\"?\s+contents\s*\]\s*", text)
+        if shown:
+            return files.contents(self, shown[1])
         tokens = _tokens(text)
         path, verb, rest = self._place(tokens)
         if verb is None:
@@ -224,14 +228,14 @@ class RouterOsTerminal(Terminal):
             return self._ping(rest)
         if word == "traceroute":
             return self._traceroute(rest)
-        if path == "/system" and word in TOOLS[path]:
+        if path == "/system" and word in ("reboot", "ssh", "telnet"):
             return self._system(word, rest)
         if word not in ("print", "export", "find") and self.rank < 15:
             raise TerminalError("not enough permissions (9)")
         if word == "export":
-            return self.front.export(path, any(t.text == "show-sensitive" for t in rest))
-        if word == "import":
-            raise TerminalError("there are no files in this simulation. Paste the lines instead")
+            return files.export(self, path, rest)
+        if word == "import" or path in ("/file", "/system/backup", "/system"):
+            return files.do(self, path, word, rest)
         if word == "print":
             return self._print(path, rest)
         if path == "/log":

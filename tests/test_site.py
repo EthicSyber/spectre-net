@@ -59,6 +59,12 @@ SOLUTIONS = {
                           ("edge", "commit"), ("www", "curl http://203.0.113.90/")],
     "Second thoughts": [("edge", "configure"), ("edge", "delete interfaces ge-0/0/0"), ("edge", "commit"),
                         ("edge", "rollback 1"), ("edge", "commit"), ("", "wait 60"), ("pc1", "ping www.example.com")],
+    "Nobody can open the intranet": [("linux", "ssh ada@server.workshop.lab"), ("linux", "yes"), ("linux", "workshop"),
+                                     ("linux", "sudo systemctl enable --now nginx"), ("linux", "workshop"), ("linux", "exit"),
+                                     ("linux", "curl http://intranet.workshop.lab/")],
+    "Three languages": [(name, "echo hello > notes.txt") for name in ("linux", "windows", "mac")],
+    "Saved is saved": [("r1", "enable"), ("r1", "configure terminal"), ("r1", "hostname gateway"), ("r1", "end"), ("r1", "write memory"), ("r1", "reload"),
+                       ("r1", "y")],
     "Walk through walls": [("", "walk laptop 26 8"), ("", "walk laptop 44 12")],
 }
 WRONG = ("Invalid input", "Incomplete command", "not found", "needs different words", "Something went wrong", "Lab commands:",

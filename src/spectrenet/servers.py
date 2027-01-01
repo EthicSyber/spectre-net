@@ -24,9 +24,7 @@ class _Service(PC):
     path = ""
 
     def _save(self) -> None:
-        folder = self.path.rpartition("/")[0]
-        self.files.own.folders_to(folder)
-        self.files.own.put(self.path, self.settings_text().encode())
+        self.files.keep(self.path, self.settings_text())
 
     def settings_text(self) -> str:
         raise NotImplementedError

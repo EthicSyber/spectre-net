@@ -137,7 +137,7 @@ class WindowsCommands:
             except (TransportError, NetworkError):
                 opened = False
                 warnings.append(f"WARNING: TCP connect to ({ip} : {port}) failed")
-        rows += [("InterfaceAlias", card), ("SourceAddress", own)]
+        rows += [("InterfaceAlias", self.d.shown_name(card) if card else ""), ("SourceAddress", own)]
         if not opened:
             try:
                 reply = self.d.ping(ip, 1)

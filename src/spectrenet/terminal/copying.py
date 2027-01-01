@@ -13,7 +13,8 @@ from ..files import Entry
 from ..remote import RemoteTerminal, why
 from ..services.tftp import Fetch, Put
 from ..sftp import Step, listed
-from .server import _reason, _size
+from .disk import reason as _reason
+from .server import _size
 
 if TYPE_CHECKING:
     from ..devices import CiscoDevice
@@ -40,12 +41,7 @@ class Local:
         return self.t._more.path(name)
 
     def look(self, name: str) -> Entry:
-        path = self.path(name)
-        found = {e.name: e for e in self.d.list_files(posixpath.dirname(path))} if path != "/" else {"": Entry("/", True)}
-        try:
-            return found[posixpath.basename(path)]
-        except KeyError:
-            raise NoFileError(f"{name}: No such file or directory") from None
+        return self.t.disk.entry(name)
 
     def is_folder(self, name: str) -> bool:
         try:
@@ -59,7 +55,7 @@ class Local:
         if not WILD.search(pattern):
             return [name]
         try:
-            entries = self.d.list_files(self.path(folder or "."))
+            entries = self.t.disk.list(folder or ".")
         except SpectreError:
             return [name]
         prefix = folder + "/" if "/" in name else ""
@@ -69,9 +65,9 @@ class Local:
         """A file, or a folder with all that is in it."""
         entry, path = self.look(name), self.path(name)
         if not entry.folder:
-            return [Step(entry.name, self.d.read_bytes(path))]
+            return [Step(entry.name, self.t.disk.read_bytes(path))]
         out = [Step(entry.name)]
-        for inner in self.d.list_files(path):
+        for inner in self.t.disk.list(path):
             out += self.steps(posixpath.join(path, inner.name))
         return [*out, Step()]
 
@@ -124,9 +120,9 @@ def keep(local: Local, found: "list[tuple[tuple[str, ...], bytes | None]]", targ
     for names, data in found:
         place = posixpath.join(local.path(target), *(names if folder else names[1:]))
         if data is not None:
-            local.d.write_file(place, data)
+            local.t.disk.write_bytes(place, data)
         elif not local.is_folder(place):
-            local.d.make_folder(place)
+            local.t.disk.make_folder(place)
 
 
 def matching(files: FileSession, name: str) -> "list[str]":
@@ -312,9 +308,9 @@ class SftpShell:
             "rmdir": (self.rm, "PATH: delete an empty folder there"),
             "rm": (self.rm, "PATH: delete a file there"),
             "rename": (lambda a, _: files.rename(*two(a)), "OLD NEW: give a file there another name"),
-            "lls": (lambda a, _: home.t._more.ls(a), "[PATH]: what is in a folder here"),
-            "lcd": (lambda a, _: home.t._more.cd(a) and None, "PATH: go to another folder here"),
-            "lpwd": (lambda a, _: f"Local working directory: {home.t.cwd}", ": which folder that is"),
+            "lls": (lambda a, _: home.t.inner(["dir" if home.t.windows else "ls", *a]).rstrip("\n"), "[PATH]: what is in a folder here"),
+            "lcd": (lambda a, _: home.t.inner(["cd", *a]).rstrip("\n"), "PATH: go to another folder here"),
+            "lpwd": (lambda a, _: f"Local working directory: {home.t.shown(home.t.cwd)}", ": which folder that is"),
             "help": (self.help, ": this list"),
             "bye": (lambda a, _: files.close(), ": stop"),
         }
@@ -486,6 +482,18 @@ def _own(d: "CiscoDevice", text: str) -> "bytes | None":
         return None
 
 
+def send_copy(d: "CiscoDevice", place: str, data: bytes) -> None:
+    """Write something to flash: or to a server, without anybody to ask."""
+    found = re.fullmatch(r"(tftp|scp|sftp)://(?:([^/@:]+)(?::([^/@]*))?@)?(\[[^\]/]+\]|[^/]+)/(.+)", place, re.I)
+    if not found:
+        d.shelf.put(d.shelf.at(place), data)
+        return
+    way = object.__new__(Place)
+    way.kind, way.user, way.password, way.host, way.name = found[1].lower(), found[2] or d.hostname, found[3] or "", found[4].strip("[]"), found[5]
+    way.ip = to_any(way.host) if is_any(way.host) else d.resolve(way.host)
+    _send(d, way, data)
+
+
 def _store(d: "CiscoDevice", text: str, data: bytes) -> str:
     """Keep something here. Returns what the configuration complains about."""
     from .everyday import merge
@@ -561,31 +569,6 @@ def _fetch(d: "CiscoDevice", far: Place) -> bytes:
         session.close()
 
 
-def folder(d: "CiscoDevice") -> str:
-    """ "dir": the flash memory."""
-    rows = [(e.size, e.name) for e in d.shelf.flash.entries("/flash")]
-    if d.startup_config:
-        rows.insert(0, (len(d.startup_config), "startup-config"))
-    free = 255_000_000 - d.shelf.flash.used
-    return "\n".join(["Directory of flash:/", "", *([f"{n:>5}  -rw-    {size:>9}  {name}" for n, (size, name) in
-                                                     enumerate(rows, 1)] or ["No files in directory"]),
-                      "", f"256000000 bytes total ({free} bytes free)"])
-
-
 def more(d: "CiscoDevice", name: str) -> str:
     data = _own(d, name)
     return f"%Error opening {name} (No such file or directory)" if data is None else data.decode("utf-8", "replace").rstrip("\n")
-
-
-def delete(t: "CiscoTerminal", name: str) -> None:
-    short = posixpath.basename(name.rpartition(":")[2])
-
-    def confirm(answer: str) -> str:
-        if answer.strip().lower() not in ("", "y", "yes"):
-            return ""
-        try:
-            t.device.shelf.flash.delete(f"/flash/{short}")
-        except SpectreError:
-            return f"%Error deleting flash:/{short} (No such file or directory)"
-        return ""
-    t._ask(f"Delete filename [{short}]? ", lambda _: t._ask(f"Delete flash:/{short}? [confirm]", confirm))

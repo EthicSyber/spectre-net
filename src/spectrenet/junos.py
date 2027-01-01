@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 Key = tuple[str, ...]
 Tree = dict[Key, Any]  # a statement holds a dict (more statements), a str, a list of them, or None
+KEPT = 10  # older configurations in a lab file
 SOURCES = {"direct": "connected", "static": "static", "ospf": "ospf", "bgp": "bgp", "aggregate": "aggregate"}
 
 
@@ -741,6 +742,8 @@ class JunosFront(Front):
         self.candidate: Tree | None = None  # what somebody is working on, shared by all who configure
         self.rules = Rules(device, {})
         self.deadline: Any = None  # of a "commit confirmed"
+        self.tree_since = 0.0  # when it was committed
+        self.rescue: "tuple[float, Tree] | None" = None
         self.fresh = True
 
     # --- what is configured ------------------------------------------------------
@@ -923,7 +926,9 @@ class JunosFront(Front):
             except SpectreError:
                 pass
             raise
-        self.history.insert(0, (self.device.clock.now if self.device.network else 0.0, copy(self.tree)))
+        now = self.device.clock.now if self.device.network else 0.0
+        self.history.insert(0, (self.tree_since, copy(self.tree)))
+        self.tree_since = now
         del self.history[49:]
         self.tree = copy(tree)
         self.fresh = False
@@ -948,12 +953,19 @@ class JunosFront(Front):
         return "\n".join(as_text(self.current()))
 
     def saved(self) -> "dict[str, Any]":
-        return {"config": as_sets(self.current())}
+        now = self.device.clock.now if self.device.network else 0.0
+        return {"config": as_sets(self.current()), "since": self.tree_since - now, "older": [[when - now, as_sets(tree)] for when, tree in self.history[:KEPT]],
+                **({"rescue": [self.rescue[0] - now, as_sets(self.rescue[1])]} if self.rescue else {})}
 
     def load(self, data: "dict[str, Any]") -> None:
-        self.tree, self.fresh = {}, False
-        for line in data["config"]:
-            put(self.tree, split(line)[1:])
+        def read(lines: "list[str]") -> Tree:
+            tree: Tree = {}
+            for line in lines:
+                put(tree, split(line)[1:])
+            return tree
+        self.tree, self.fresh, self.tree_since = read(data["config"]), False, data.get("since", 0.0)
+        self.history = [(when, read(lines)) for when, lines in data.get("older", [])]
+        self.rescue = (data["rescue"][0], read(data["rescue"][1])) if "rescue" in data else None
         self.set_rules()
 
     # --- the gate asks --------------------------------------------------------------------

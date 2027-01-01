@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from textwrap import dedent
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..aaa import decide, note, opens, ways
@@ -32,6 +33,7 @@ class Terminal:
         self.source, self.how, self.user = "", "console", ""
         self.away: "RemoteTerminal | None" = None  # another device that this one is signed in to
         self._question: "tuple[str, bool, Callable[[str], str | None]] | None" = None
+        self._exactly = False  # whether spaces at the start of the next line matter
         self._goodbye = ""  # what to say when the session over there is over
         self._boots = device.boots
         self._failed = 0
@@ -82,12 +84,13 @@ class Terminal:
         raise NotImplementedError
 
     # --- questions --------------------------------------------------------
-    def _ask(self, prompt: str, then: "Callable[[str], str | None]", hidden: bool = False) -> None:
-        """What is typed next is an answer to this, and not a command."""
+    def _ask(self, prompt: str, then: "Callable[[str], str | None]", hidden: bool = False, *, raw: bool = False) -> None:
+        """What is typed next is an answer to this, and not a command. ``raw`` when spaces in front of it matter."""
+        self._exactly = raw
         self._question = prompt, hidden, then
 
     def _reply(self, line: str) -> str:
-        then, self._question = self._question[2], None  # type: ignore[index]
+        then, self._question, self._exactly = self._question[2], None, False  # type: ignore[index]
         if not self.device.powered:
             self._leave()
             return ""
@@ -255,9 +258,10 @@ class Terminal:
     def run(self, script: str) -> str:
         """Run several lines and return a transcript with prompts."""
         out = []
-        for line in script.strip().splitlines():
-            prompt, typed = self.prompt, "" if self.hidden else line.strip()  # passwords are not shown
-            result = self.execute(line.strip())
+        for line in dedent(script).strip("\n").splitlines():
+            line = line.rstrip() if self._exactly and not self.away else line.strip()
+            prompt, typed = self.prompt, "" if self.hidden else line  # passwords are not shown
+            result = self.execute(line)
             out.append(f"{prompt}{typed}" + (f"\n{result}" if result else ""))
         return "\n".join(out)
 

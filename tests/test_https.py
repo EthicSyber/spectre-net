@@ -130,7 +130,7 @@ def test_the_terminal(net):
     assert run("curl -sS https://www.lab/").endswith("hello")
     assert "'a.txt' saved [4/4]" in run("wget https://www.lab/a.txt") and run("cat a.txt").endswith("text")
     assert "'a.txt.1' saved" in run("wget https://www.lab/a.txt")
-    run("rm /usr/local/share/ca-certificates/office.crt")
+    run("sudo rm /usr/local/share/ca-certificates/office.crt")
     assert "0 added, 1 removed" in run("sudo update-ca-certificates")
     assert "curl: (60)" in run("curl https://www.lab/")
 

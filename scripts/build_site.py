@@ -71,6 +71,8 @@ PAGES = [
     ("Guides", [
         ("python", "README.md#Use it from Python", "Use it from Python"),
         ("ipv6", "docs/ipv6.md", "IPv6"),
+        ("systems", "docs/systems.md", "Linux, Windows and Mac"),
+        ("saving", "docs/saving.md", "Save a configuration"),
         ("signing-in", "docs/signing-in.md", "Signing in"),
         ("port-logins", "docs/port-logins.md", "Logins on switch ports"),
         ("https", "docs/https.md", "HTTPS and certificates"),

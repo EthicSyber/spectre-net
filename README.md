@@ -16,7 +16,7 @@ network planning, or any project that needs a network that behaves like a real o
 Every packet is built and read byte by byte on a simulated clock, so nothing is scripted. It has no dependencies and
 needs Python 3.10 or newer.
 
-**Devices so far:** Linux and Windows PCs, switches, layer 3 switches, routers, firewalls, home routers, hubs, unmanaged
+**Devices so far:** Linux PCs, Windows PCs and Macs with files and programs of their own, switches, layer 3 switches, routers, firewalls, home routers, hubs, unmanaged
 switches, media converters, printers, cameras, IP phones, power injectors, Wi-Fi access points and their controllers,
 laptops and smartphones, load balancers, proxies, storage boxes, monitoring servers, modems and the provider's end of
 their lines, mobile towers, VPN gateways, and an internet with real distances. Switches and routers speak the command
@@ -35,6 +35,7 @@ spectre-net wireless                 # an office floor with three access points,
 spectre-net datacentre               # a web shop on three servers, with load balancers, a proxy, storage and monitoring
 spectre-net world                    # five cities on one internet, with modems, a leased line, mobile internet and VPNs
 spectre-net vendors                  # Cisco, Juniper, Arista and MikroTik in one network, each with its own command line
+spectre-net systems                  # a Linux PC, a Windows PC, a Mac and two servers, with files, programs and services of their own
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
 python examples/made_up_world.py     # a world where everything has another name
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
@@ -140,6 +141,17 @@ In the `world` lab (`spectre-net world`), where one company works from five citi
 | `lab>` | `capture world.pcap internet`, `use pc2`, `ping files.corp.lab`, `exit`, `capture stop` | what the internet sees of it: only encrypted packets |
 
 `congest "New York" London 0.1` fills a cable up, `mend London "New York"` repairs it, and `fix` undoes everything.
+
+In the `systems` lab (`spectre-net systems`), where three people sit at three kinds of computer:
+
+| At | Type | What happens |
+|---|---|---|
+| `use linux` | `ls -l`, `./backup.sh`, `awk -F, 'NR>1 {s+=$3} END {print s}' parts.csv` | files, a script and some arithmetic |
+| `use linux` | `ssh ada@server.workshop.lab`, `yes`, `workshop`, `systemctl status nginx`, `sudo systemctl enable --now nginx` | the company's page was switched off, and now `curl http://intranet.workshop.lab/` finds it |
+| `use linux` | `sudo apt update`, `sudo apt install -y cowsay`, `cowsay boo` | a program from `repo`, over the network |
+| `use windows` | `dir`, `hello Ann`, `powershell`, `Import-Csv parts.csv` | the command prompt, a batch file and PowerShell |
+| `use mac` | `cat todo.txt`, `brew install tree`, `networksetup -getinfo Ethernet` | the same on a Mac. [Linux, Windows and Mac](docs/systems.md) has more |
+| `use r1` | `enable`, `dir nvram:`, `dir flash:`, `show archive` | where a router keeps its configuration. [Save a configuration](docs/saving.md) |
 
 In the `vendors` lab (`spectre-net vendors`), where every router and switch comes from another company:
 
@@ -406,6 +418,8 @@ same on all of them, and `net.save` keeps everything.
   `power_off` and `clear`.
 * **Sign in:** `pc.ssh("10.0.0.1", "ada", "engine").execute("show version")`, with accounts, SSH, Telnet, RADIUS and
   TACACS+: [signing in](docs/signing-in.md).
+* **Use its disk:** `pc.write_file("/home/user/a.txt", "hello")`, `pc.read_file(...)`, `pc.list_files(...)`, `pc.add_user(...)` and
+  `pc.system` for services and programs: [Linux, Windows and Mac](docs/systems.md).
 * **Lock it:** `web.serve_https(pages, names=["www.lab"])` and `CertificateAuthority`: [HTTPS](docs/https.md).
   `switch.port_login("g0/2")` and `pc.sign_in("anna", "secret")`: [logins on switch ports](docs/port-logins.md).
 * **Measure it:** `pc.measure_speed("10.0.0.2")` and `pc.scan_ports("10.0.0.2")`: [look at the network](docs/looking.md).
@@ -540,11 +554,19 @@ Of 802.1X: certificates (EAP-TLS), PEAP, trunk ports, MACsec, access lists and r
 switch but Cisco's. Of HTTPS: TLS 1.2 and older, visitors' certificates, revoked ones, and HTTPS on the load balancer. Of the
 tools: `nmap` scripts, versions and operating systems, and `tcpdump` on a WireGuard tunnel.
 
-Of signing in and copying: SFTP on routers and switches, SCP on any but Cisco's, times and permissions of files, SSH tunnels and agents, SSH version 1, any key exchange but curve25519 and any cipher but
-aes128-ctr, accounting, command-by-command authorization, custom privilege levels for commands, login blocking, and a
-home folder for each user (they share `/home/user`). Output is not paged, and Tab does not complete over SSH. Wireless
+Of signing in and copying: SFTP on routers and switches, SCP on any but Cisco's, SSH tunnels and agents, SSH version 1, any key exchange but curve25519 and any cipher but
+aes128-ctr, accounting, command-by-command authorization, custom privilege levels for commands and login blocking. Output is not paged, and Tab does not complete over SSH. Wireless
 controllers, access points and the appliances (load balancer, proxy, storage) have no sign-in of their own. Junos and
 RouterOS devices ask no login servers. `reload` on Junos and RouterOS keeps everything, as theirs is saved at once.
+
+Of the operating systems: windows, mice and desktops, and editors that fill the screen (ours go line by line). Programs are written
+for the simulation, so nothing you download or compile runs, and Python does not either. Only the network part of the Windows registry,
+no Windows firewall, no `iptables` or `nft` on computers, no Docker yet. Linux has no kernel modules, no LVM and no partitions to make. Hard links are
+copies. Administrators need no `sudo` for network commands and `systemctl`, which the real ones do. Loops stop after 1000 rounds and
+`awk` after a million steps. DNS servers keep no zone files and no log of questions yet.
+
+Of saved configurations: `copy running-config startup-config` does not ask for the file name, the flash holds no real operating system,
+and there are no boot variables to set. Junos has no `inactive:` statements.
 
 Of Wi-Fi: 6 GHz, radar on 5 GHz channels, power saving, fast roaming (802.11r), mesh, several streams to several clients
 at once, WPA3 for company logins, and any login method but EAP-pwd. Radio is signal strength by distance and walls, on
@@ -554,16 +576,16 @@ bridged without `bridge-group` lines, and WPA3 is set from Python. `netsh wlan c
 the real one does not. Sign-in and encryption are there to learn from, not to protect real data.
 
 Of the data centre: HTTP/2, load balancing below HTTP except plain TCP, SNMP version 3, syslog
-over TCP, NTP passwords, Windows file sharing (SMB), Fibre Channel, NVMe, NFS version 4, file permissions and locks,
+over TCP, NTP passwords, Windows file sharing (SMB), Fibre Channel, NVMe, NFS version 4, file locks,
 several paths to one disk, snapshots, virtual machines and containers. The settings files of the load balancer and the
 proxy take common HAProxy and Squid lines, not all.
 
 Of the other vendors: IPv6, IPsec, PPPoE servers, serial lines, phones, PoE and wireless in their command lines. More than
 one address per interface, routing instances (VRF) and a second OSPF or BGP process. Junos statements that are not on the
 [command list](https://ethicsyber.github.io/spectre-net/commands.html) are refused rather than kept, and so are
-RouterOS's. No Junos routers with aggregated interfaces, `load`, `groups` or `apply-groups`. No bridges with ports or bonding
+RouterOS's. No Junos routers with aggregated interfaces, `groups` or `apply-groups`. No bridges with ports or bonding
 on RouterOS routers (use `Switch` or `Layer3Switch`), no output, prerouting and postrouting chains, `mangle`, `queue`,
-scripts or files, and `redirect` is missing. Removing something on RouterOS also removes what belonged to it. No software of
+scripts, and `redirect` is missing. Removing something on RouterOS also removes what belonged to it. No software of
 Juniper, Arista or MikroTik is inside.
 
 Of the wide area: the way modems package data on the line itself (DOCSIS, ATM, GEM), mobile sign-in and roaming between
@@ -591,12 +613,14 @@ ports,
 `access_lists`, `nat`, `connections`, `firewall` and `home` build on it. `plain` holds hubs, unmanaged switches and
 converters, and `appliances` holds printers and cameras, and `phones` the phone. `air` is the shared radio, `wlan` the
 client's side of Wi-Fi and `wifi` the access point's, `ciphers` and `dragonfly` their mathematics, and `access_point`,
-`controller` and `gadgets` the devices. `clocks`, `files` and `duties` give every device a clock, files and server jobs.
+`controller` and `gadgets` the devices. `clocks`, `files` and `duties` give every device a clock, files and server jobs. `computer` is the operating system of a PC, with `layout` (what is on
+a new disk), `people` (accounts), `daemons` (services), `packages`, `cron` and `net_settings` (netplan and the like). `archive` keeps older
+configurations of a router.
 `balancer`, `servers`, `storage` and `monitor` are the data centre. `modems`, `mobile`, `ppp`, `pppoe` and `serial_line`
 are the ways to the internet, which is `internet`. `ipsec`, `wireguard` and `vpn` are the VPNs, and `vpn_ciphers` their
 mathematics. `logins` holds accounts and lines, `aaa` decides
 who gets in, `ssh`, `telnet` and `keys` are the protocols, and `remote` is both ends of a session. `names` lets a world call things something else. `styles` knows how each vendor names things, `junos` and `routeros` turn their configurations into ours,
-helped by `junos_schema`, `routeros_menus`, `junos_rules`, `routeros_rules`, `translate` and `stateful`. `devices` assembles them, and `terminal/` puts command lines on top. Run the
+helped by `junos_schema`, `routeros_menus`, `junos_rules`, `routeros_rules`, `translate` and `stateful`. `devices` assembles them, and `terminal/` puts command lines on top: `shell`, `awk`, `cmd` and `powershell` are languages of their own there. Run the
 tests with `pytest`.
 
 ## Versions

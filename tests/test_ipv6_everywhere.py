@@ -272,7 +272,10 @@ def test_dhcpv6_on_computers():
     assert given and any("dhcp6" in str(f) for f in cap.frames)
     t.execute("dhclient -6 -r eth0")
     assert not [ip for ip in a.ip6() if not ip.is_link_local]
-    w.terminal().run("dhclient -6\nipconfig /renew6")
+    w.ask_dhcp6("eth0")
+    w.terminal().run("ipconfig /release6")
+    w.ask_dhcp6("eth0")
+    w.terminal().run("ipconfig /renew6")
     net.run(2)
     assert [ip for ip in w.ip6() if not ip.is_link_local]
 

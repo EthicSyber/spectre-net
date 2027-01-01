@@ -91,6 +91,7 @@ PLACES: dict[str, dict[str, tuple[float, float]]] = {
               "server": (94, 78), "web": (94, 22)},
     "vendors": {"www": (7, 14), "isp": (30, 14), "edge": (54, 14), "core": (76, 40), "files": (94, 14), "access": (54, 66),
                 "pc1": (30, 52), "pc2": (30, 88), "branch": (7, 52), "pc3": (7, 88)},
+    "systems": {"linux": (8, 16), "windows": (8, 50), "mac": (8, 84), "sw1": (32, 50), "r1": (54, 50), "sw2": (74, 50), "server": (94, 24), "repo": (94, 76)},
     "wireless": {"core": (50, 88), "desk1": (8, 88), "wlc1": (68, 95), "server": (30, 95), "www": (90, 95)},
 }
 KINDS = {"layer3switch": "switch3", "unmanaged": "switch", "homerouter": "home", "wlc": "controller"}
@@ -342,6 +343,16 @@ def _second_thoughts(line: str, out: str) -> bool:
     return broken and _by("pc1") and "ping" in line and "192.0.2.10" in out and " 100% packet loss" not in out
 
 
+def _running_again(line: str, out: str) -> bool:
+    server = NET["net"]["server"].system
+    return server.is_enabled("nginx") and "curl" in line and "Workshop intranet" in out
+
+
+def _three_languages(line: str, out: str) -> bool:
+    return all(any(e.name.lower() == "notes.txt" for e in NET["net"][name].list_files(home)) for name, home in (
+        ("linux", "/home/user"), ("windows", "C:\\Users\\user"), ("mac", "/Users/user")))
+
+
 CHALLENGES = [
     ("office", "First contact", "From pc1, ping www.office.lab and watch the names, addresses and echoes cross the wire.",
      "use pc1, then ping www.office.lab",
@@ -391,6 +402,15 @@ CHALLENGES = [
      "use edge, configure, delete interfaces ge-0/0/0, commit, rollback 1, commit, wait 60 at the lab prompt, then use pc1, "
      "ping www.example.com",
      _second_thoughts),
+    ("systems", "Nobody can open the intranet", "Sign in to server as ada, password workshop, find out why http://intranet.workshop.lab/ does "
+     "not answer, and repair it so that it lasts through a restart. Then open the page from any desk.",
+     "use linux, ssh ada@server.workshop.lab, yes, workshop, systemctl status nginx, sudo systemctl enable --now nginx, workshop, exit, "
+     "curl http://intranet.workshop.lab/", _running_again),
+    ("systems", "Three languages", "Leave a file called notes.txt in the home folder of linux, windows and mac.",
+     "use linux, echo hello > notes.txt, exit, and the same on windows and mac", _three_languages),
+    ("systems", "Saved is saved", "Give r1 the name gateway, and make it survive a restart.",
+     "use r1, enable, configure terminal, hostname gateway, end, write memory, reload, y",
+     lambda line, out: NET["net"]["r1"].boots > 0 and NET["net"]["r1"].hostname == "gateway"),
     ("wireless", "Walk through walls", "Carry the laptop across the floor until it moves on to another access point.",
      "walk laptop 26 8, then walk laptop 44 12", _heard("wifi.roamed", device="laptop")),
     ("wireless", "Show your badge", "desk1 hangs on a cable, and its port asks for a login too. Sign in there as grace, and open the staff "
@@ -461,6 +481,13 @@ TOURS: dict[str, list[tuple[str, list[tuple[str, str]]]]] = {
                                     ("core", "show lldp neighbors")]),
                 ("Across four vendors", [("pc3", "traceroute files.corp.lab"), ("pc1", "curl http://www.example.com/")]),
                 ("From the outside", [("www", "curl http://203.0.113.80/"), ("edge", "show security flow session")])],
+    "systems": [("Look around on Linux", [("linux", "ls -l"), ("linux", "cat backup.sh"), ("linux", "./backup.sh"), ("linux", "ls -l backups")]),
+                ("The same on Windows", [("windows", "dir"), ("windows", "type hello.bat"), ("windows", "hello Ann")]),
+                ("PowerShell sorts a table", [("windows", 'powershell "Import-Csv parts.csv | Sort-Object { [int]$_.pieces } -Descending"')]),
+                ("The same on a Mac", [("mac", "sw_vers"), ("mac", "cat todo.txt"), ("mac", "networksetup -getinfo Ethernet")]),
+                ("Install something", [("linux", "sudo apt update"), ("linux", "sudo apt install -y cowsay"), ("linux", "cowsay boo")]),
+                ("Where does a router keep its configuration?", [("r1", "enable"), ("r1", "dir nvram:"), ("r1", "dir flash:"),
+                                                                 ("r1", "show archive")])],
     "wireless": [("Where everything is", [("", "map")]),
                  ("Take the laptop for a walk", [("", "walk laptop 26 8"), ("", "walk laptop 44 12")]),
                  ("Sign in at a wall socket", [("desk1", "wpa_supplicant -D wired -i eth0 -c wired.conf"), ("core", "enable"),

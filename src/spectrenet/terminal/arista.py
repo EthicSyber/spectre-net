@@ -10,7 +10,7 @@ from ..nat import Dynamic, Static
 from ..services.dhcp import DhcpPool
 from ..styles import shown_name
 from . import arista_show as show
-from . import access, everyday, ipv6, monitoring, ports, routing, show_routing, unix
+from . import access, everyday, ipv6, keeping, monitoring, ports, routing, show_routing, unix
 from .cisco import ROUTED, SWITCHES, CiscoTerminal, parse_vlans
 from .parser import Command
 from .running_config import vlan_ranges
@@ -26,13 +26,13 @@ _MISSING = re.compile(r"(no )?(cdp|show cdp|clear cdp|show standby|standby|show 
                       r"vrrp|show vrrp|show hosts|show startup-config|show version|show ip interface|"
                       r"show interfaces status|show vlan|show mac address-table|show arp|show ip arp|show ip route$|"
                       r"show ip bgp summary|show ip ospf neighbor$|show lldp neighbors$|show clock|show access-lists|"
-                      r"ip default-gateway|encapsulation|spanning-tree mode|copy|write|"
+                      r"ip default-gateway|encapsulation|spanning-tree mode|copy running-config startup-config|write|"
                       r"ip host|ip ospf <process>|neighbor <ip> client|show running-config|show interfaces trunk|"
                       r"no switchport$|ping|traceroute|show switchport port-security|show mls|mls|priority-queue|"
                       r"line|service password|no service password|enable (secret|password)|no enable|banner|no banner|crypto|"
                       r"show crypto|ip ssh|no ip ssh|show ip ssh|show ssh|show line|clear line|aaa new-model|no aaa new-model|"
                       r"radius server|no radius server|tacacs server|no tacacs server|login|no login|username|"
-                      r"show environment|show protocols|show processes|erase|dir|delete|"
+                      r"show environment|show protocols|show processes|"
                       r"power|show power|switchport voice|network)( |$|-)")
 
 
@@ -42,7 +42,7 @@ class AristaTerminal(CiscoTerminal):
     def _every_command(self) -> dict[str, list[Command]]:
         tables = self._commands()
         for more in (ports.commands(self, parse_vlans), ipv6.commands(self), routing.commands(self),
-                     monitoring.commands(self), access.commands(self), everyday.commands(self)):
+                     monitoring.commands(self), access.commands(self), everyday.commands(self), keeping.commands(self)):
             for mode, table in more.items():
                 tables[mode] = [*tables.get(mode, []), *table]
         kept = {mode: [c for c in table if not _MISSING.match(c.pattern)] for mode, table in tables.items()}
@@ -236,7 +236,7 @@ class AristaTerminal(CiscoTerminal):
         privileged = [
             *both, Command("show running-config", shown(show.running_config)),
             Command("show running-config interfaces <iface>", lambda n: show.running_config(d, d.interface(n).name)),
-            Command("show startup-config", lambda: getattr(d, "startup_text", "") or "! No startup-config"),
+            Command("show startup-config", lambda: d.saved_text or "! No startup-config"),
             *(Command(words, self._keep) for words in ("copy running-config startup-config", "write", "write memory")),
         ]
         config = [
@@ -293,8 +293,7 @@ class AristaTerminal(CiscoTerminal):
         return ip
 
     def _keep(self) -> str:
-        self.device.startup_config = self.device.running_config
-        self.device.startup_text = show.running_config(self.device).replace("show running-config", "show startup-config", 1)
+        keeping.keep(self.device)
         return "Copy completed successfully."
 
     # --- routes ----------------------------------------------------------------------

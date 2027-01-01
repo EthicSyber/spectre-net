@@ -51,21 +51,21 @@ def test_sftp_from_python(net):
     net.on("copy.*", lambda e: heard.append((e.name, e.file, e.bytes, e.user)))
     with pc.sftp("10.0.0.3", "ada", "engine") as files:
         files.write("big.bin", BIG)
-        assert files.read("big.bin") == BIG == srv.read_bytes("/home/user/big.bin")
+        assert files.read("big.bin") == BIG == srv.read_bytes("/home/ada/big.bin")
         files.make_folder("d")
         files.write("d/a", "hello")
         files.rename("d/a", "d/b")
         files.go("d")
-        assert files.folder == "/home/user/d" and [e.name for e in files.list()] == ["b"]
-        assert files.look("../big.bin").size == len(BIG) and files.look("/home/user/d").folder
-        for wrong, kind in ((lambda: files.read("nope"), NoFileError), (lambda: files.remove("/home/user/d"), FileError),
-                            (lambda: files.write("/x/y", "z"), NoFileError), (lambda: files.make_folder("/home/user/d"), FileError)):
+        assert files.folder == "/home/ada/d" and [e.name for e in files.list()] == ["b"]
+        assert files.look("../big.bin").size == len(BIG) and files.look("/home/ada/d").folder
+        for wrong, kind in ((lambda: files.read("nope"), NoFileError), (lambda: files.remove("/home/ada/d"), FileError),
+                            (lambda: files.write("/x/y", "z"), NoFileError), (lambda: files.make_folder("/home/ada/d"), FileError)):
             with pytest.raises(kind):
                 wrong()
         files.remove("b")
-        files.remove("/home/user/d")
-    assert files.closed and not srv.files.own.folders & {"/home/user/d"}
-    assert ("copy.stored", "/home/user/big.bin", len(BIG), "ada") in heard and ("copy.read", "/home/user/big.bin", len(BIG), "ada") in heard
+        files.remove("/home/ada/d")
+    assert files.closed and not srv.files.own.folders & {"/home/ada/d"}
+    assert ("copy.stored", "/home/ada/big.bin", len(BIG), "ada") in heard and ("copy.read", "/home/ada/big.bin", len(BIG), "ada") in heard
     with pytest.raises(SignInError):
         pc.sftp("10.0.0.3", "ada", "wrong")
     with pytest.raises(SignInError):
@@ -93,10 +93,10 @@ def test_scp_at_the_prompt(net, screen, way):
     out = screen.execute(f"scp {way}a.txt b.txt ada@10.0.0.3:/tmp")
     assert out.count("100%") == 2 and srv.read_file("/tmp/b.txt") == "bbb" * 9000
     screen.execute(f"scp {way}*.txt ada@10.0.0.3:")
-    assert srv.read_file("/home/user/a.txt") == "aaa"
-    assert "100%" in screen.execute(f"scp {way}-r box ada@10.0.0.3:new") and srv.read_file("/home/user/new/deep") == "x"
+    assert srv.read_file("/home/ada/a.txt") == "aaa"
+    assert "100%" in screen.execute(f"scp {way}-r box ada@10.0.0.3:new") and srv.read_file("/home/ada/new/deep") == "x"
     screen.execute(f"scp {way}-r box ada@10.0.0.3:new")  # the folder is there now, so this goes inside
-    assert srv.read_file("/home/user/new/box/deep") == "x"
+    assert srv.read_file("/home/ada/new/box/deep") == "x"
     screen.execute(f"scp {way}-r ada@10.0.0.3:new /tmp/back")
     assert pc.read_file("/tmp/back/box/deep") == "x"
     screen.execute(f"scp {way}ada@10.0.0.3:/tmp/b.txt /tmp/c.txt")
@@ -108,7 +108,7 @@ def test_scp_at_the_prompt(net, screen, way):
 
 def test_scp_over_ipv6(net, screen):
     assert "can't be established" in screen.execute("scp a.txt ada@[fd00::3]:six")
-    assert "100%" in screen.execute("yes") and net["srv"].read_file("/home/user/six") == "aaa"
+    assert "100%" in screen.execute("yes") and net["srv"].read_file("/home/ada/six") == "aaa"
 
 
 def test_scp_needs_the_password_and_the_key(net):
@@ -122,11 +122,11 @@ def test_scp_needs_the_password_and_the_key(net):
 
 def test_sftp_at_the_prompt(net, screen):
     srv = net["srv"]
-    srv.write_file("/home/user/notes.txt", "hi")
+    srv.write_file("/home/ada/notes.txt", "hi")
     assert screen.execute("sftp ada@10.0.0.3") == "Connected to 10.0.0.3." and screen.prompt == "sftp> "
     assert screen.execute("ls") == "notes.txt" and screen.execute("ls -l").startswith("-rw-r--r--")
-    assert "100%" in cli(screen, "mkdir x", "cd x", "put a.txt", "put -r box") and srv.read_file("/home/user/x/box/deep") == "x"
-    assert screen.execute("pwd") == "Remote working directory: /home/user/x"
+    assert "100%" in cli(screen, "mkdir x", "cd x", "put a.txt", "put -r box") and srv.read_file("/home/ada/x/box/deep") == "x"
+    assert screen.execute("pwd") == "Remote working directory: /home/ada/x"
     cli(screen, "rename a.txt b", "get b /tmp/b", "rm b")
     assert net["pc"].read_file("/tmp/b") == "aaa" and screen.execute("ls") == "box"
     assert "No such file" in screen.execute("get nope") and screen.execute("blah") == "Invalid command."
@@ -164,7 +164,7 @@ def test_copy_on_a_router(net, way):
     k.execute("ada")
     k.execute("")
     assert k.prompt == "Password: " and k.hidden
-    assert "bytes copied" in k.execute("engine") and "hostname r1" in srv.read_file("/home/user/r1-confg")
+    assert "bytes copied" in k.execute("engine") and "hostname r1" in srv.read_file("/home/ada/r1-confg")
     url = f"{way}://ada:engine@10.0.0.3"
     assert "[OK - " in k.execute(f"copy {url}/r1-confg flash:old") and "old" in k.execute("dir")
     assert "bytes copied" in k.execute("copy flash:old startup-config") and "hostname r1" in net["r1"].startup_config

@@ -9,6 +9,7 @@ from ..errors import (AmbiguousCommandError, ConfigurationError, IncompleteComma
                       TerminalError)
 from ..junos import JunosFront, Tree, as_sets, as_text, compare, copy, drop, find, locate, put, split
 from ..junos_schema import StatementError, completions, walk
+from . import junos_files
 from . import junos_show as show
 from . import unix
 from .base import Terminal
@@ -166,6 +167,10 @@ class JunosTerminal(Terminal):
                 out = f"Count: {len(lines)} lines"
             elif word and "last".startswith(word):
                 out = "\n".join(lines[-int(rest or 20):])
+            elif word and "save".startswith(word):
+                if not rest:
+                    raise TerminalError("syntax error, expecting a file name")
+                out = junos_files.save(self, rest, out)
             elif not (word in ("no-more", "display") or word and "compare".startswith(word)):
                 raise TerminalError(f"syntax error in what follows |: {pipe}")
         return out
@@ -253,7 +258,7 @@ class JunosTerminal(Terminal):
             Command("clear ethernet-switching table", lambda: d.bridge.flush(), switches),
             Command("clear security flow session all", lambda: d.stack.gate.connections.clear(), routers),
             Command("clear firewall all", lambda: self.front.rules.counters.clear()),
-            Command("clear log messages", lambda: d.journal.clear()),
+            Command("clear log messages", lambda: d.journal.clear()), *junos_files.commands(self),
         ]
         return out
 
@@ -314,7 +319,7 @@ class JunosTerminal(Terminal):
 
     def _commits(self) -> str:
         out = []
-        for n, (at, _) in enumerate(self.front.history):
+        for n, at in enumerate([self.front.tree_since, *(when for when, _ in self.front.history)]):
             out.append(f"{n:<4}{self.device.wall.date(at):%Y-%m-%d %H:%M:%S} UTC by root via cli")
         return "\n".join(out)
 
@@ -326,7 +331,7 @@ class JunosTerminal(Terminal):
             "set <line>", "delete <line>", "edit <line>", "show", "show <line>", "up", "up <count>", "top", "exit", "quit",
             "exit configuration-mode", "commit", "commit check", "commit and-quit", "commit confirmed",
             "commit confirmed <count>", "commit comment <line>", "rollback", "rollback <byte>", "run <line>", "status",
-            "insert <line>", "rename <line>")]
+            "insert <line>", "rename <line>", "load <line>", "save <word>", "rollback rescue")]
 
     def _configure_line(self, words: "list[str]", text: str, pipes: "list[str]") -> str:
         front = self.front
@@ -388,6 +393,11 @@ class JunosTerminal(Terminal):
             return command.handler(*args) or ""
         elif verb == "status":
             return "Users currently editing the configuration:\n  root terminal (this one)"
+        elif verb == "load":
+            return junos_files.load(self, rest)
+        elif verb == "save":
+            self._need(rest)
+            return junos_files.save(self, rest[0], self._shown(candidate, list(self.path), []), "configuration")
         elif verb == "insert":
             self._insert(candidate, rest)
         elif verb == "rename":
@@ -441,6 +451,11 @@ class JunosTerminal(Terminal):
         return self.front.history[number - 1][1]
 
     def _rollback(self, rest: "list[str]") -> str:
+        if rest and len(rest[0]) > 1 and "rescue".startswith(rest[0]):
+            if self.front.rescue is None:
+                raise TerminalError("error: rescue configuration is not set")
+            self.front.candidate, self.path = copy(self.front.rescue[1]), []
+            return "load complete"
         number = int(rest[0]) if rest and rest[0].isdigit() else 0
         self.front.candidate = copy(self._older(number))
         self.path = []

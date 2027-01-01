@@ -14,6 +14,7 @@ THINGS_TO_DO = {
     "wireless": [("laptop", "ping -c 3 server")],
     "datacentre": [("pc1", "curl http://shop.lab/"), ("web1", "ls /var/www"),
                    ("mon", "snmpwalk -v2c -c public 10.0.10.1")],
+    "systems": [("linux", "sudo apt update"), ("linux", "sudo apt install -y cowsay"), ("windows", "winget install JernejSimoncic.Wget")],
     "world": [("pc2", "ping files.corp.lab"), ("anna", "curl http://files.corp.lab/")],
 }
 CHECKS = [f"-o{kind}.check_checksum:TRUE" for kind in ("ip", "tcp", "udp")]

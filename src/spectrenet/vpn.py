@@ -35,7 +35,6 @@ class VpnGateway(PC):
             text = f"[Interface]\nAddress = {inner}\nListenPort = {port}\nPrivateKey = {new_key(self)}\n"
             if share_internet:
                 text += f"PostUp = iptables -t nat -A POSTROUTING -s {inner.network} -j MASQUERADE\n"
-            self.files.own.folders_to(FOLDER)
             up(self, NAME, text)
             self._keep()
 
@@ -48,7 +47,7 @@ class VpnGateway(PC):
 
     def _keep(self) -> None:
         """Write the settings down, so that they are still there after "wg-quick down" and "up"."""
-        self.files.own.data[f"{FOLDER}/{NAME}.conf"] = text_of(self.wg).encode()
+        self.files.keep(f"{FOLDER}/{NAME}.conf", text_of(self.wg))
 
     def client(self, computer: PC, *, routes: "list[str] | None" = None, endpoint: str | None = None,
                dns: "str | list[str] | None" = None, keepalive: int = 25) -> "IP":
@@ -81,8 +80,7 @@ class VpnGateway(PC):
                     f"Endpoint = {endpoint}" + f"\nPersistentKeepalive = {keepalive}" * bool(keepalive) + "\n")
         made = "\n".join(text)
         up(computer, NAME, made)
-        computer.files.own.folders_to(FOLDER)
-        computer.files.own.data[f"{FOLDER}/{NAME}.conf"] = made.encode()
+        computer.files.keep(f"{FOLDER}/{NAME}.conf", made)
         peer = wg.with_key(public_key(private))
         wg.allow(peer, [f"{free}/32"])
         self._keep()

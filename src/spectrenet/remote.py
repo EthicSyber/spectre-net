@@ -216,9 +216,18 @@ class Desk:
         if name not in self.device.copies:
             return False
         self._command = name
-        self._feed(SftpServer(self.wire.data, self.device.files, self._copied))  # type: ignore[union-attr]
+        self._feed(SftpServer(self.wire.data, self._files(), self._copied))  # type: ignore[union-attr]
         self.wire.on_eof = lambda: self._done_copying(0)
         return True
+
+    def _files(self) -> Any:
+        """The files of this device, as the one who signed in may use them."""
+        if not self.device.kind_of_computer:
+            return self.device.shelf.seen_by(self.wire.user if self.wire else "")
+        system = self.device.system  # type: ignore[attr-defined]
+        account = system.account(self.wire.user)  # type: ignore[union-attr]
+        system.make_home(account)
+        return self.device.files.as_user(account)
 
     def _feed(self, end: "SftpServer | ScpSource | ScpSink") -> None:
         """What comes in belongs to a copy, and is not typed."""
@@ -238,7 +247,7 @@ class Desk:
 
     def _scp(self, wish: "re.Match[str]") -> None:
         """The older way: the other side starts "scp -t" or "scp -f" here."""
-        flags, path, files, wire = wish[1], wish[2].strip().strip("'\""), self.device.shelf, self.wire
+        flags, path, files, wire = wish[1], wish[2].strip().strip("'\""), self._files(), self.wire
         path = files.at(path)
         if "sftp" not in self.device.copies and self._answer.privilege < 15:
             wire.data(b"\1Privilege denied.\n")

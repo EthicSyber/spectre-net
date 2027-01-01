@@ -11,7 +11,7 @@ from ..errors import (CertificateError, ConfigurationError, DnsError, NetworkErr
                       TcpTimeoutError, TcpUnreachableError, TerminalError, TlsError, TransportError)
 from ..packets.http import HTTP_PORT, HTTPS_PORT, HttpMessage, is_secure, split_url
 from ..tls import SUITE_NAME
-from .server import CERTIFICATES as LOCAL
+from ..layout import CERTIFICATES as LOCAL
 
 if TYPE_CHECKING:
     from .host import HostTerminal

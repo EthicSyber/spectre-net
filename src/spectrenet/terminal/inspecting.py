@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..addresses import is_any, to_any
 from ..capture import Capture
+from ..computer import terminal_name
 from ..errors import (ConfigurationError, MalformedPacketError, NetworkError, PortInUseError, SpectreError, TcpRefusedError,
                       TcpTimeoutError, TerminalError)
 from ..interfaces import Port
@@ -15,6 +16,8 @@ from ..iperf import IperfServer, IperfTest, Report
 from ..port_names import NMAP_TCP, NMAP_UDP, TCP_NAMES, UDP_NAMES
 from ..scan import ScanResult, scan, usual_ports
 from ..sniff import Frame, Style, read_filter, read_pcap, write_pcap
+
+from .shell import Exact
 
 if TYPE_CHECKING:
     from ..devices import PC
@@ -31,6 +34,8 @@ class Job:
     def __init__(self, command: str) -> None:
         self.command, self.number, self.done, self.killed = command, 0, False, False
         self.out: "list[str]" = []
+        self.program, self.user, self.terminal = command, "user", "tty1"
+        self.pid, self.parent = 0, 1
 
     def news(self) -> "list[str]":
         out, self.out = self.out, []
@@ -162,7 +167,10 @@ class InspectCommands:
             job.command = line
             self.d._programs = [p for p in self.d._programs if not p.done] + [job]
             self.jobs[job.number] = job
-            return "\n".join([f"[{job.number}] {1000 + self.d.clock.random.randrange(9000)}", *first, *job.news()])
+            job.pid, job.user, job.parent = 1000 + self.d.clock.random.randrange(9000), self.t.account.name, self.t.pid or 1
+            job.terminal = terminal_name(self.d.os, self.t.line.name)
+            self.t.last_job = job.pid
+            return "\n".join([f"[{job.number}] {job.pid}", *first, *job.news()])
         self._wait(job)
         return "\n".join([*first, *job.news()])
 
@@ -188,11 +196,11 @@ class InspectCommands:
     def timeout(self, args: "list[str]") -> str:
         if len(args) < 2 or not re.fullmatch(r"\d+(\.\d+)?[sm]?", args[0]):
             raise TerminalError("use: timeout SECONDS COMMAND")
-        if args[1] not in self.t.commands:
+        if not self.t.windows and not self.t.knows(args[1]):
             raise TerminalError(f"failed to run command '{args[1]}': No such file or directory")
         self.patience = min(float(args[0].rstrip("sm")) * (60 if args[0].endswith("m") else 1), 86400.0)
         try:
-            return self.t.commands[args[1]][0](args[2:]).replace("^C", "")
+            return Exact(self.t.inner(args[1:]).replace("^C", ""))
         finally:
             self.patience = PATIENCE
 
@@ -208,8 +216,7 @@ class InspectCommands:
         return "\n".join([job.command, *job.news()])
 
     def kill(self, args: "list[str]") -> str:
-        job = self._job([a for a in args if not re.fullmatch(r"-(\d+|[A-Z]+)", a)])
-        job.stop()
+        self._job(args).stop()
         return ""
 
     # --- tcpdump ------------------------------------------------------------------------------

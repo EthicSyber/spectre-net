@@ -158,11 +158,16 @@ LINUX = ["ip addr", "ip link", "ip route", "ip neigh", "ip route get 10.0.99.10"
          "hostname", "hostname -I", "uname -a", "history", "help", "ipconfig /displaydns", "ipconfig /flushdns"]
 
 
+WINDOWS = ["ipconfig", "ipconfig /all", "arp -a", "netstat -an", "route print", "nslookup www", "hostname", "ver", "help", "set",
+           "netsh interface ip show config", "type C:\\Windows\\System32\\drivers\\etc\\hosts", "ipconfig /displaydns",
+           "ipconfig /flushdns", "tasklist", "systeminfo", "net start", "dir"]
+
+
 @pytest.mark.parametrize("name", ["pc1", "pc2"])
 def test_pc_commands_all_work_on_both_systems(lab, name):
     t = lab[name].terminal()
     lab[name].ping("10.0.99.10")
-    for line in LINUX:
+    for line in LINUX if name == "pc1" else WINDOWS:
         out = t.execute(line)
         assert out and "not found" not in out and "recognized" not in out, line
 
@@ -181,7 +186,8 @@ def test_linux_and_windows_ping_differ(lab):
 def test_both_traceroute_names(lab):
     for name in ("pc1", "pc2"):
         t = lab[name].terminal()
-        assert "30 hops max, 60 byte packets" in t.execute("traceroute 10.0.99.10")
+        said = t.execute("traceroute 10.0.99.10")
+        assert ("30 hops max, 60 byte packets" if name == "pc1" else "not recognized") in said
         out = t.execute("tracert -d 10.0.99.10")
         assert "over a maximum of 30 hops" in out and "10.0.0.2" in out and "Trace complete." in out
 

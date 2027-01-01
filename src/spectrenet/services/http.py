@@ -35,6 +35,7 @@ class HttpServer:
             raise ConfigurationError("A web server needs the private key of its certificate too")
         self.device, self.port, self.certificate = device, port, certificate
         self.pages = pages if pages is not None else {} if root else {"/": f"<h1>{device.name}</h1>\n"}
+        self.hidden: "dict[str, Any]" = {}  # pages that a part of the simulator adds, such as packages to install
         self.delay, self.workers, self.root, self.max_age = delay, workers, root, max_age
         self.requests = self.busy = 0
         self._waiting: deque[tuple[TcpConnection, HttpMessage]] = deque()
@@ -102,8 +103,8 @@ class HttpServer:
         path = message.target.split("?")[0]
         if message.method not in ("GET", "HEAD", "POST"):
             self._done(conn, message, 405, "Not allowed\n")
-        elif path in self.pages:
-            page = self.pages[path]
+        elif path in self.pages or path in self.hidden:
+            page = self.pages[path] if path in self.pages else self.hidden[path]
             if callable(page):
                 page = page(message) if inspect.signature(page).parameters else page()
             status, body = page if isinstance(page, (tuple, list)) else (200, page)

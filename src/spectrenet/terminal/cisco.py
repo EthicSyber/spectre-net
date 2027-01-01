@@ -19,7 +19,7 @@ from ..port_security import VIOLATIONS, PortSecurity
 from ..services.dhcp import DhcpPool
 from ..snooping import ArpList
 from ..tools import Ping, Traceroute
-from . import access, dhcp6, dot1x, everyday, ipv6, messages, monitoring, ports, routing, show, show_routing, voice, vpn, wan
+from . import access, dhcp6, dot1x, everyday, ipv6, keeping, messages, monitoring, ports, routing, show, show_routing, voice, vpn, wan
 from . import wireless
 from .base import Terminal
 from .parser import Command, complete, match
@@ -109,7 +109,7 @@ class CiscoTerminal(Terminal):
                   "vpool": "(config-register-pool)#", "ospf": "(config-router)#",
                   "bgp": "(config-router)#", "ospf6": "(config-rtr)#",
                   "bgp4": "(config-router-af)#", "bgp6": "(config-router-af)#", "routemap": "(config-route-map)#", "track": "(config-track)#",
-                  **wireless.PROMPTS, **wan.PROMPTS, **vpn.PROMPTS, **access.PROMPTS}[self.mode]
+                  **wireless.PROMPTS, **wan.PROMPTS, **vpn.PROMPTS, **access.PROMPTS, **keeping.PROMPTS}[self.mode]
         return self.device.hostname + suffix
 
     def _logged(self, event: "Event") -> None:
@@ -241,7 +241,7 @@ class CiscoTerminal(Terminal):
             wan.commands(self),
             vpn.commands(self),
             access.commands(self),
-            everyday.commands(self),
+            everyday.commands(self), keeping.commands(self),
         ):
             for mode, table in more.items():
                 tables[mode] = [*tables.get(mode, []), *table]
@@ -305,7 +305,7 @@ class CiscoTerminal(Terminal):
             *both, Command("disable", self._disable),
             Command("configure terminal", self._configure), Command("configure", self._configure),
             Command("show running-config", lambda: "Building configuration...\n\n" + d.running_config),
-            Command("show startup-config", lambda: d.startup_config or "startup-config is not present"),
+            Command("show startup-config", lambda: keeping.startup(d)),
             Command("copy running-config startup-config", self._save), Command("write", self._save),
             Command("write memory", self._save),
             Command("clear arp-cache", lambda: d.stack.arp_table.clear()),
@@ -683,7 +683,7 @@ class CiscoTerminal(Terminal):
         return "Enter configuration commands, one per line.  End with CNTL/Z."
 
     def _save(self) -> str:
-        self.device.startup_config = self.device.running_config
+        keeping.keep(self.device)
         return "Building configuration...\n[OK]"
 
     def _own_address(self, name: str) -> IPv4Address:

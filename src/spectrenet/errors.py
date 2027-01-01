@@ -337,6 +337,11 @@ class NoFileError(FileError):
     code = "service.file.missing"
 
 
+class DeniedError(FileError):
+    """Permission denied: the file belongs to somebody else."""
+    code = "service.file.denied"
+
+
 class StorageError(FileError):
     """Input/output error."""
     code = "service.file.io"

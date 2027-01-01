@@ -1,15 +1,16 @@
-"""The PC command line: Linux commands, with the Windows names for the same things.
+"""The command line of a PC: bash on Linux, zsh on a Mac, and cmd with PowerShell on Windows.
 
-Both names always work. Commands with a Windows name of their own (ipconfig,
-tracert) print Windows-style output; shared ones (ping, arp) follow the PC's ``os``.
+On Linux the Windows names of commands work too. Those with a Windows name of their own (ipconfig, tracert) print
+Windows-style output; shared ones (ping, arp) follow the PC's ``os``. Windows and a Mac only know what they really have.
 """
 from __future__ import annotations
 
+import posixpath
 import re
-import shlex
+from contextlib import contextmanager
 from datetime import datetime
 from ipaddress import ip_interface
-from typing import TYPE_CHECKING, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 
 from ..addresses import Mac, endpoint, is_any, to_any, to_any_network, to_ip, to_ip6, to_network
 from ..errors import (AddressError, SpectreError, DhcpError, DhcpTimeoutError, DnsError, DnsNotConfiguredError,
@@ -17,6 +18,7 @@ from ..errors import (AddressError, SpectreError, DhcpError, DhcpTimeoutError, D
                       NoSourceAddressError, RouteError, TcpRefusedError, TerminalError, TransportError,
                       UnknownCommandError, UnknownInterfaceError)
 from ..interfaces import Interface, Port
+from ..layout import KERNEL
 from ..packets.dns import TYPES, DnsRecord
 from ..services.dns import reverse_name
 from ..stack import ArpEntry
@@ -24,15 +26,23 @@ from ..tools import PingReply
 from ..names import Names
 from . import wifi, wireguard
 from .base import Terminal, table
+from .cmd import Cmd
+from .disk import Disk
 from .inspecting import InspectCommands
+from .mac import MacCommands
 from .remote_access import RemoteCommands
 from .server import ServerCommands
+from .shell import Exact, Io, Jump, Parser, Shell, SyntaxTrouble, Unfinished
+from .unix_files import FileCommands
+from .unix_system import SystemCommands
+from .unix_text import TextCommands
 from .web import WebCommands
 from .windows import WindowsCommands
 from .wired import WiredCommands
 
 if TYPE_CHECKING:
     from ..devices import PC
+    from ..people import Account
 
 
 class UsageError(TerminalError):
@@ -89,30 +99,16 @@ def _options(args: list[str], values: str, flags: str) -> tuple[dict[str, str], 
     return found, rest
 
 
-def _plumbing(line: str) -> tuple[list[str], str, bool]:
-    """Split at | and > outside quotes: the commands, the file to write, and whether to add to it."""
-    parts, quote, more = [""], "", False
-    marks = ""
-    at = 0
-    while at < len(line):
-        c = line[at]
-        if quote:
-            quote = "" if c == quote else quote
-        elif c in "\"'":
-            quote = c
-        elif c == "|" or c == ">" and line[at - 1:at] == " ":
-            if line[at:at + 2] == ">>":
-                more, at = True, at + 1
-            marks += c
-            parts.append("")
-            at += 1
-            continue
-        parts[-1] += c
-        at += 1
-    target = parts.pop().strip().strip("\"'") if marks.endswith(">") else ""
-    if marks.endswith(">") and not target:
-        return [""], "", False
-    return parts, target, more
+# text that a program prints when it did not work, for those that do not stop with an error here
+FAILED = re.compile(r"^curl: \((\d+)\)|^ping: |, 100% packet loss|\(100% loss\)|^nc: connect to .* failed|^;; (?:no servers|communications error)|"
+                    r"^\*\* server can't find|^Host \S+ not found|^wget: |Permission denied \(|^ssh: |^connect: Network", re.M)
+TRUST = 900.0  # seconds that sudo remembers a password
+# what belongs to the shell itself
+BUILT_IN = {
+    "export": "set a variable that programs see too (export http_proxy=http://HOST:3128 uses a proxy)", "unset": "forget a variable",
+    "alias": "a short name for a long command (alias ll='ls -l')", "source": "run a file as if it was typed here",
+    "test": "is something true? Also written [ ... ] (test -f FILE, [ $N -gt 5 ])", "read": "ask for a value (read -p 'Name? ' NAME)",
+    "set": "show all variables (set -e stops at the first error)", "type": "what a command is"}
 
 
 class HostTerminal(Terminal):
@@ -120,13 +116,23 @@ class HostTerminal(Terminal):
 
     def __init__(self, device: "PC") -> None:
         super().__init__(device)
-        self.cwd = "/home/user"
-        self.stdin: str | None = None  # what came through a pipe
+        self._others: "list[tuple[Account, str, Shell]]" = []  # before "su" and "sudo -i"
+        self._as: "Account | None" = None
+        self.io: "Io | None" = None  # of the command that runs now
+        self.status, self.running, self.to_screen = 0, "", True
+        self.pid, self.last_job, self.began = 0, 0, device.clock.now if device.network else 0.0
+        self.trusted_until, self.planned = -1.0, None  # type: ignore[var-annotated]
+        self._open: "str | None" = None  # lines so far, when there have to come more
+        self.before = ""  # the folder that "cd -" goes back to
+        self.disk = Disk(self)
+        self.cwd = self._home()
+        self.shell = Shell(self)
+        self._files, self._texts = FileCommands(self), TextCommands(self)
         more = self._more = ServerCommands(self)
         remote, self._inspect = RemoteCommands(self), InspectCommands(self, more)
         self._brief = False  # after "ip -br"
         self._family: int | None = None  # 4 or 6 after "ip -4" or "ip -6"
-        self.commands: dict[str, tuple[Callable[[list[str]], str], str]] = {
+        known: dict[str, tuple[Callable[[list[str]], str], str]] = {
             "ping": (self._ping, "send echo requests to a host"),
             "ping6": (lambda args: self._ping(["-6", *args]), "the same over IPv6"),
             "traceroute": (self._traceroute, "show the path to a host"),
@@ -137,7 +143,7 @@ class HostTerminal(Terminal):
             "ipconfig": (self._ipconfig, "show interfaces, Windows style (/all /renew /release /flushdns)"),
             "dhclient": (self._dhclient, "get an address by DHCP (-6 for IPv6, -r to release)"),
             "arp": (self._arp, "show the IP to MAC table (-a), or delete an entry (-d)"),
-            "netsh": (self._netsh, "netsh interface ipv6 show neighbors, or netsh wlan for Wi-Fi"),
+            "netsh": (self._netsh, "network settings, Windows style (netsh interface ip show config, netsh wlan for Wi-Fi)"),
             "nmcli": (lambda args: wifi.nmcli(self.device, args), "Wi-Fi: nmcli dev wifi [connect NAME ...]"),
             "iw": (lambda args: wifi.iw(self.device, args), "the wireless card in detail (iw dev wlan0 link)"),
             "iwconfig": (lambda args: wifi.iwconfig(self.device, args), "the same, briefly"),
@@ -156,115 +162,412 @@ class HostTerminal(Terminal):
             "hostname": (self._hostname, "show or set this computer's name"),
             "uname": (self._uname, "show the system name"),
             "ver": (self._uname, "the same, Windows style"),
-            "history": (self._history, "show earlier commands"),
-            "clear": (lambda _: "\x1b[H\x1b[2J", "clear the screen"),
-            "cls": (lambda _: "\x1b[H\x1b[2J", "the same, Windows style"),
-            "help": (self._help, "show this list"),
-            "exit": (self._exit, "close the terminal"),
         }
-        last = {name: self.commands.pop(name) for name in ("history", "clear", "cls", "help", "exit")}
-        self.commands |= {**more.commands(), **WebCommands(self, more).commands(), **self._inspect.commands(),
-                          **WindowsCommands(self).commands(), **WiredCommands(self, more).commands(),
-                          **remote.commands(), **last}
+        known |= {**more.commands(), **WebCommands(self, more).commands(), **self._inspect.commands(),
+                  **WindowsCommands(self).commands(), **WiredCommands(self, more).commands(), **remote.commands()}
+        last: dict[str, tuple[Callable[[list[str]], str], str]] = {
+            "history": (self._history, "show earlier commands"), "clear": (lambda _: "\x1b[H\x1b[2J", "clear the screen"),
+            "cls": (lambda _: "\x1b[H\x1b[2J", "the same, Windows style"), "help": (self._help, "show this list"),
+            "exit": (self._exit, "close the terminal, or go back to who you were")}
+        self.front: "Cmd | None" = None
+        if self.windows:
+            self.front = Cmd(self)
+            known["grep"] = (self._texts.grep, "lines with a pattern")
+            self.commands = {**{name: known[name] for name in Cmd.SHARED}, **self.front.commands(), **last}
+            del self.commands["history"], self.commands["clear"]
+            return
+        files, built_in = self._files.commands(), {name: (lambda _: "", text) for name, text in BUILT_IN.items()}
+        if self.mac:
+            mac = MacCommands(self)
+            self.commands = {**{name: known[name] for name in MacCommands.SHARED}, **files, **self._texts.commands(), **mac.commands(), **built_in,
+                             **last}
+            del self.commands["cls"]
+            for name in MacCommands.ABSENT:
+                self.commands.pop(name, None)
+            return
+        aliases: dict[str, tuple[Callable[[list[str]], str], str]] = {
+            "dir": (self._files.ls, "list files, Windows style"), "copy": (self._files.cp, "copy files, Windows style"),
+            "del": (self._files.rm, "delete files, Windows style"), "findstr": (self._texts.grep, "grep, Windows style")}
+        self.commands = {**known, **files, **self._texts.commands(), **SystemCommands(self).commands(), **aliases, **built_in, **last}
 
+    # --- who and where --------------------------------------------------------------------
     @property
     def windows(self) -> bool:
         return self.device.os == "windows"
 
     @property
+    def mac(self) -> bool:
+        return self.device.os == "macos"
+
+    @property
+    def shell_name(self) -> str:
+        return "zsh" if self.mac else "bash"
+
+    @property
+    def account(self) -> "Account":
+        """Who types here, after "su" and "sudo"."""
+        from ..people import Account
+        if self._as:
+            return self._as
+        name = self.user or "user"
+        return self.device.system.people.find(name) or Account(name, 65534, ["nogroup"], "/", windows=self.windows)
+
+    @property
+    def boss(self) -> bool:
+        """Whether they may change the computer."""
+        return self.account.almighty or self.device.system.people.boss(self.account)
+
+    def _home(self) -> str:
+        files = self.device.files
+        home = files.place(self.account.home or "/")
+        return home if files.is_folder(home) else "/C:" if self.windows else "/"
+
+    def become(self, name: str, home: bool = True) -> None:
+        """Go on as somebody else, until "exit"."""
+        who = self.device.system.account(name)
+        self._others.append((self.account, self.cwd, self.shell))
+        self._as, self.shell = who, Shell(self)
+        if home:
+            self.cwd = self._home()
+
+    @contextmanager
+    def acting(self, who: "Account | None") -> "Iterator[None]":
+        """Do something as somebody else."""
+        before = self._as
+        self._as = who or before
+        try:
+            yield
+        finally:
+            self._as = before
+
+    def must_trust(self) -> None:
+        """sudo wants to know that it is still the same person. The question comes before the line runs."""
+        if self._needs_word():
+            raise TerminalError("a terminal is required to read the password; either use the -S option to read from standard input or "
+                                "configure an askpass helper\nsudo: a password is required")
+
+    def _needs_word(self) -> bool:
+        who = self.account
+        return not who.almighty and who.name in self.device.logins.names and self.device.clock.now > self.trusted_until
+
+    @property
+    def search_path(self) -> str:
+        return ("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" if self.mac else
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+
+    def shown(self, path: str) -> str:
+        return self.disk.shown(path)
+
+    @property
+    def patience(self) -> float:
+        return self._inspect.patience
+
+    def need(self, text: str) -> None:
+        """Only those who look after this computer may do it."""
+        if not self.boss:
+            raise PlainError(text)
+
+    @staticmethod
+    def plain(text: str, status: int = 1) -> PlainError:
+        return PlainError(text, status=status)
+
+    @property
     def _usual_prompt(self) -> str:
-        where = self.cwd
-        if self.windows:
-            return "C:" + ("/Users/user" + where[10:] if (where + "/").startswith("/home/user/") else where).replace(
-                "/", "\\") + ">"
-        short = "~" + where[10:] if (where + "/").startswith("/home/user/") else where
-        return f"{self.user or 'user'}@{self.device.hostname}:{short}$ "
+        if self._open is not None:
+            return "> "
+        if self.front:
+            return self.front.prompt
+        who, home = self.account, self._home()
+        where = "~" + self.cwd[len(home):] if home != "/" and (self.cwd + "/").startswith(home + "/") else self.cwd
+        mark = "#" if who.almighty else "%" if self.mac else "$"
+        if self.mac:
+            return f"{who.name}@{self.device.hostname} {posixpath.basename(where) or '/'} {mark} "
+        return f"{who.name}@{self.device.hostname}:{where}{mark} "
 
     # --- when somebody comes in over the network ----------------------------
     @property
     def user_prompt(self) -> str:  # type: ignore[override]
-        return f"{self.device.hostname} login: "
+        return f"{self.device.hostname} login: " if not self.windows else "login: "
 
     def _enter(self, privilege: int) -> str:
-        self.device.files.own.folders_to("/home/user/.ssh")
+        self._as, self._others, self.began = None, [], self.device.clock.now
+        account = self.account
+        if account.locked:
+            self._leave()
+            return "This account is currently not available."
+        self.device.system.make_home(account)
+        self.cwd = self._home()
+        self.device.system.note("login" if self.how != "ssh" else "sshd",
+                                f"pam_unix({'sshd' if self.how == 'ssh' else 'login'}:session): session opened for user {account.name}({account.number})") \
+            if self.device.os == "linux" else None
         return ""
 
     wrong = "\nLogin incorrect"
-    keys = {"\x04": "exit"}
+    keys = {"\x04": "exit", "\x03": "^C"}
 
+    # --- a line ------------------------------------------------------------------
     def _execute(self, line: str) -> str:
-        if not line.strip():
+        if self._open is not None:
+            if line.strip() == "^C":
+                self._open, self._exactly = None, False
+                return ""
+            line = self._open + "\n" + line
+        elif not line.strip():
             return self._inspect.news()
-        self.history.append(self._typed)
+        elif line.strip() == "^C":
+            return ""
+        else:
+            self.history.append(self._typed)
         if not self.device.powered:
             return "The computer is switched off."
-        self._inspect.behind = line.rstrip().endswith("&") and not line.rstrip().endswith("&&")
-        out = self._pipeline(line.rstrip()[:-1] if self._inspect.behind else line)
-        self._inspect.behind = False
-        return "\n".join(filter(None, (out, self._inspect.news())))
+        self._cron()
+        out = self._line(line)
+        return "\n".join(filter(None, (out.rstrip("\n"), self._inspect.news())))
+
+    def _cron(self) -> None:
+        """Do what was due while an earlier command let time go by."""
+        from ..cron import CronJob
+        net = self.device.network
+        while net and net.jobs and isinstance(net.jobs[0], CronJob):
+            net.jobs.popleft().work()
+
+    def _line(self, line: str) -> str:
+        if self.front:
+            return self.front.start(line)
+        self._open, self._exactly = None, False
+        try:
+            Parser(line)
+            if re.search(r"(?:^|[;&|({\n]|\b(?:then|do|else)\b)\s*sudo\b", line) and self._needs_word():
+                Parser(line).whole()
+                return self._word_first(line)
+            return self.shell.start(line)
+        except Unfinished:
+            self._open, self._exactly = line, True
+            return ""
+        except SyntaxTrouble as exc:
+            self.shell.status = 2
+            return f"{self.shell_name}: {exc.message}"
+
+    def _word_first(self, line: str) -> str:
+        """sudo asks for the password of whoever types, and then remembers it for a while."""
+        who, tries = self.account, [3]
+        prompt = "Password:" if self.mac else f"[sudo] password for {who.name}: "
+
+        def answer(word: str) -> str:
+            if self.device.logins.knows(who.name, word):
+                self.trusted_until = self.device.clock.now + TRUST
+                return self.shell.start(line).rstrip("\n")
+            tries[0] -= 1
+            if not tries[0]:
+                self.device.system.note("sudo", f"{who.name} : 3 incorrect password attempts", 1)
+                self.shell.status = 1
+                return "sudo: 3 incorrect password attempts"
+            self._ask(prompt, answer, True)
+            return "Sorry, try again."
+        self._ask(prompt, answer, True)
+        return ""
+
+    def _reply(self, line: str) -> str:
+        out = super()._reply(line)
+        if self.device.powered and not self.asking and not self.away and self.shell.later:
+            more = self.shell.go_on()
+            out = "\n".join(filter(None, (out.rstrip("\n"), more.rstrip("\n"))))
+        return out
 
     def _started_again(self) -> None:
         self._inspect.reset()
         super()._started_again()
 
-    def _pipeline(self, line: str) -> str:
-        steps, target, more = _plumbing(line)
-        self.stdin = None
-        for step in steps:
-            out, good = self._command(step)
-            if not good:
-                return out
-            self.stdin = out
-        if target:
-            try:
-                self._more.write(target, out + "\n" * bool(out), more)
-            except SpectreError as exc:
-                return f"bash: {exc.message}" if not self.windows else exc.message
-            return ""
-        return out
-
     def _read(self, names: Names, line: str) -> "tuple[str, tuple[str, str, int] | None]":
-        """Every program in a pipe may have another name here."""
+        """Every program in a line may have another name here."""
         parts, first = [""], None
-        for piece in re.findall(r"""\\.|"[^"]*"|'[^']*'|[|]|.""", line):
-            if piece == "|":
-                parts.append("")
+        for piece in re.findall(r"""\\.|"[^"]*"|'[^']*'|[|;&]+|.""", line, re.S):
+            if piece[0] in "|;&" and not (piece == "&" and parts[-1].endswith(">")):
+                parts += [piece, ""]
             else:
                 parts[-1] += piece
-        for n, part in enumerate(parts):
-            parts[n], used = names._read(part)
+        for n in range(0, len(parts), 2):
+            parts[n], used = names._read(parts[n])
             first = first or used
-        return "|".join(parts), first
+        return "".join(parts), first
 
-    def _command(self, line: str) -> tuple[str, bool]:
-        """Run one command. Also says whether that went well."""
-        if not line.strip():
-            return ("The syntax of the command is incorrect." if self.windows else
-                    "bash: syntax error near unexpected token"), False
+    # --- one command ----------------------------------------------------------------
+    def knows(self, name: str) -> bool:
+        """Whether a program is there. Those of a package can be missing."""
+        return name in self.commands and not self.device.system.packages.missing(name)
+
+    def which(self, name: str) -> str:
+        """Where a program is, or nothing."""
+        if "/" in name:
+            return name if self.disk.exists(name) else ""
+        own = self.device.files.own
+        for folder in self.search_path.split(":"):
+            path = f"{folder}/{name}"
+            real = self.device.files.real(path)
+            if real in own.made or real in own.data and own.facts_of(real).mode & 0o111:
+                return posixpath.join("/usr" + folder if folder in ("/bin", "/sbin") and not self.mac else folder, name)
+        return ""
+
+    def call(self, name: str, args: "list[str]", io: "Io") -> int:
+        """Run one program. Returns how it went: 0 for well."""
+        kept = self.io, self.running, self.to_screen
+        self.io, self.status, self.running, self.to_screen = io, 0, name, io.screen
         try:
-            quoted = line.split()[0].lower().startswith(("netsh", "echo", "findstr", "certutil"))
-            words = (wifi.words(line) if quoted else line.split()) if self.windows \
-                else shlex.split(line)
-        except ValueError as exc:
-            return f"bash: syntax error: {exc}", False
-        name = words[0].lower() if self.windows else words[0]
-        name = name.removesuffix(".exe")
-        if name == "sudo" and len(words) > 1:
-            words = words[1:]
-            name = words[0]
-        try:
-            if name not in self.commands:
-                raise UnknownCommandError(name)
-            return self.commands[name][0](words[1:]).rstrip("\n"), True
+            if "/" in name:
+                return self._run_file(name, args, io)
+            if not self.knows(name):
+                path = self.which(name)
+                if path:
+                    return self._run_file(path, args, io)
+                io.err.append(self._unknown(name) + "\n")
+                return 127
+            out = self.commands[name][0](args)
+            failed = FAILED.search(out) if not self.status else None
+            if failed:
+                self.status = int(failed[1]) if failed[1] else 1
+            if out:
+                sink = io.err if out.startswith("curl: (") else io.out
+                sink.append(out if isinstance(out, Exact) else out.rstrip("\n") + "\n")
         except UnknownCommandError:
-            if self.windows:
-                return (f"'{name}' is not recognized as an internal or external command,\n"
-                        "operable program or batch file."), False
-            return f"{name}: command not found", False
+            io.err.append(self._unknown(name) + "\n")
+            return 127
         except PlainError as exc:
-            return exc.message, False
+            io.err.append(exc.message + "\n")
+            self.status = exc.details.get("status", 1)
         except SpectreError as exc:
-            return f"{name}: {exc.message}", False
+            io.err.append(f"{self.shell.me if name in ('cd', 'pushd', 'popd') and not self.mac else ''}{name}: {exc.message}\n")
+            self.status = self.status or (2 if name in ("ls", "grep", "sort") else 1)
+        finally:
+            self.io, self.running, self.to_screen = kept
+        return self.status
+
+    def _unknown(self, name: str) -> str:
+        if self.mac:
+            return f"{self.shell.me}command not found: {name}"
+        package = self.device.system.packages.missing(name)
+        if package:
+            return f"Command '{name}' not found, but can be installed with:\nsudo apt install {package.name}"
+        return f"{self.shell.me if self.shell._script else ''}{name}: command not found"
+
+    def _run_file(self, name: str, args: "list[str]", io: "Io") -> int:
+        sh = self.shell.me
+
+        def trouble(why: str, status: int) -> int:
+            io.err.append(f"{sh}{why.lower()}: {name}\n" if self.mac else f"{sh}{name}: {why}\n")
+            return status
+        try:
+            entry = self.disk.entry(name)
+        except SpectreError as exc:
+            return trouble(exc.message.rpartition(": ")[2], 127 if "No such" in exc.message else 126)
+        if entry.folder:
+            return trouble("Is a directory", 126)
+        if not self.disk.files.may(self.disk.path(name), "x"):
+            return trouble("Permission denied", 126)
+        base = posixpath.basename(name)
+        if self.device.files.real(self.disk.path(name)) in self.device.files.own.made and base in self.commands:
+            return self.call(base, args, io) if self.knows(base) else 127
+        text = self.disk.read(name) if self.disk.files.may(self.disk.path(name), "r") or self.account.almighty else None
+        if text is None:
+            return trouble("Permission denied", 126)
+        first = re.match(r"#!\s*(\S+)(?:\s+(\S+))?", text)
+        program = posixpath.basename(first[2] if first and first[1].endswith("/env") and first[2] else first[1]) if first else "bash"
+        if program not in ("bash", "sh", "zsh", "dash"):
+            if not self.knows(program):
+                io.err.append(f"{sh}{name}: {first[1] if first else program}: bad interpreter: No such file or directory\n")
+                return 126
+            return self.call(program, ["-f", name, *args] if program in ("awk", "sed") else [name, *args], io)
+        self.shell.script(text, [name, *args], io)
+        return self.shell.status
+
+    # --- for the commands -----------------------------------------------------------------
+    @property
+    def stdin(self) -> "str | None":
+        """What came through a pipe."""
+        return self.io.stdin if self.io else None
+
+    def take_input(self) -> str:
+        """All of what came through a pipe or from a file."""
+        if not self.io or self.io.stdin is None:
+            raise TerminalError("name a file, or send something through a pipe")
+        text, self.io.stdin = self.io.stdin, ""
+        return text
+
+    def complain(self, text: str) -> None:
+        """Something went wrong, and the command goes on with the rest."""
+        self.status = self.status or 1
+        if self.io:
+            self.io.err.append(text.rstrip("\n") + "\n")
+
+    def inner(self, words: "list[str]", who: "Account | None" = None, io: "Io | None" = None) -> str:
+        """Run a command for another one. Returns what it prints."""
+        io, out = io or self.io, []
+        mine: "list[str]" = out
+        inside = Io(io.stdin if io else None, mine, io.err if io and not (io.out is io.err) else mine, bool(io) and io.screen)
+        with self.acting(who):
+            if self.front:
+                out.append(self.front.inner(words))
+            else:
+                self.shell._call(words, inside)
+                self.status = self.shell.status
+        return "".join(out)
+
+    def rest(self, seconds: float, what: str) -> str:
+        """Let time go by."""
+        from .inspecting import Job
+        if self._inspect.behind:
+            job = Job(what)
+            job.program = "sleep"
+            self.device.clock.after(seconds, job.stop, background=True)
+            return self._inspect.start(job, [], what)
+        self.wait(seconds)
+        return ""
+
+    def wait(self, seconds: float) -> None:
+        """Let time go by, with what others want done meanwhile."""
+        self.device.network.run(min(seconds, 7 * 86400))  # type: ignore[union-attr]
+
+    @contextmanager
+    def behind(self, text: str) -> "Iterator[None]":
+        """What runs now goes on in the background."""
+        before, self._inspect.behind = self._inspect.behind, True
+        try:
+            yield
+        finally:
+            self._inspect.behind = before
+
+    def ports(self) -> "list[tuple[str, int, str]]":
+        """Protocol, port and service of everything that listens."""
+        names = {"linux": {22: "ssh", 53: "named", 67: "isc-dhcp-server", 123: "chrony", 514: "rsyslog", 80: "nginx", 443: "nginx"},
+                 "macos": {22: "com.openssh.sshd", 53: "homebrew.mxcl.bind", 80: "org.apache.httpd", 443: "org.apache.httpd"},
+                 "windows": {22: "sshd", 53: "DNS", 67: "DHCPServer", 80: "W3SVC", 443: "W3SVC", 123: "W32Time"}}[self.device.os]
+        services, own = self.device.system.services, getattr(self.device, "service", "")
+        stack = self.device.stack
+        found = [("tcp", n) for n in sorted(stack.tcp.listeners)] + [("udp", n) for n in sorted(stack.udp_sockets)]
+        web = next((s for s in ("nginx", "apache2") if s in services), "")
+        return [(kind, n, own if own and n not in (22,) else web if n in self.device.http_servers and web else names.get(n, "")) for kind, n in found]
+
+    def proxy_text(self) -> "str | None":
+        proxy = self.device.proxy
+        return f"http://{proxy[0]}:{proxy[1]}" if proxy else None
+
+    def set_proxy(self, name: str, value: str) -> None:
+        if name != "no_proxy":
+            self.device.set_proxy(value or None, self.device.no_proxy)
+        else:
+            self.device.no_proxy = [v.strip().lower() for v in value.split(",") if v.strip()]
+
+    def power(self, again: bool) -> str:
+        """Switch off, and on again. Whoever sits in front of it waits; whoever came over the network is cut off."""
+        d = self.device
+        if not again:
+            d.power_off()
+            return ""
+        d.restart()
+        if self.line.remote:
+            return ""
+        d.clock.run(until=lambda: d.powered)
+        self._started_again()
+        return {"linux": f"\nSpectre Linux 1 {d.hostname} tty1\n", "macos": "", "windows": ""}[d.os] + f"{d.hostname} started again."
 
     # --- reachability ------------------------------------------------------
     @staticmethod
@@ -489,7 +792,8 @@ class HostTerminal(Terminal):
         rest = args[1:]
         if rest and rest[0] in ("show", "list", "sh", "ls"):
             rest = rest[1:]
-        return kinds[words[0]](rest)
+        with self.device.system.passing():  # gone after a restart. /etc/netplan is for good
+            return kinds[words[0]](rest)
 
     def _card(self, name: str) -> Interface:
         try:
@@ -518,6 +822,7 @@ class HostTerminal(Terminal):
 
     def _ip_addr(self, args: list[str], link_only: bool = False) -> str:
         if args and args[0] in ("add", "del", "flush"):
+            self.need("RTNETLINK answers: Operation not permitted")
             name = self._after(args, "dev")
             if name is None or (args[0] != "flush" and len(args) < 4):
                 raise PlainError('Not enough information: "dev" argument is required.')
@@ -625,6 +930,7 @@ class HostTerminal(Terminal):
 
     def _ip_link(self, args: list[str]) -> str:
         if args and args[0] == "set":
+            self.need("RTNETLINK answers: Operation not permitted")
             rest = [a for a in args[1:] if a != "dev"]
             if len(rest) == 2 and rest[1] in ("up", "down"):
                 self._card(rest[0]).set_admin(rest[1] == "up")
@@ -642,6 +948,7 @@ class HostTerminal(Terminal):
         if self._family == 6 or any(":" in a for a in args):
             return self._ip6_route(args)
         if args and args[0] in ("add", "del", "delete", "replace"):
+            self.need("RTNETLINK answers: Operation not permitted")
             if len(args) < 2:
                 raise UsageError("use: ip route add NETWORK via GATEWAY")
             network = "0.0.0.0/0" if args[1] == "default" else args[1] if "/" in args[1] else args[1] + "/32"
@@ -694,6 +1001,7 @@ class HostTerminal(Terminal):
     def _ip6_route(self, args: list[str]) -> str:
         v6 = self.device.stack.v6
         if args and args[0] in ("add", "del", "delete", "replace"):
+            self.need("RTNETLINK answers: Operation not permitted")
             if len(args) < 2:
                 raise UsageError("use: ip -6 route add NETWORK via GATEWAY [dev DEVICE]")
             network = "::/0" if args[1] == "default" else args[1] if "/" in args[1] else args[1] + "/128"
@@ -797,6 +1105,7 @@ class HostTerminal(Terminal):
         if args and args[0] != "lo" and args[0] not in self.device.interfaces:
             raise PlainError(f"{args[0]}: error fetching interface information: Device not found")
         if len(args) > 1:
+            self.need("SIOCSIFFLAGS: Operation not permitted")
             iface = self.device.interface(args[0])
             if args[1] in ("up", "down"):
                 iface.set_admin(args[1] == "up")
@@ -804,8 +1113,9 @@ class HostTerminal(Terminal):
             address = args[1]
             if "/" not in address:
                 address += "/" + (self._after(args, "netmask") or "255.255.255.0")
-            self.device.set_ip(args[0], address)
-            iface.set_admin(True)
+            with self.device.system.passing():
+                self.device.set_ip(args[0], address)
+                iface.set_admin(True)
             return ""
         out = []
         for i in self.device.interfaces.values():
@@ -963,7 +1273,8 @@ class HostTerminal(Terminal):
                 self.device.dhcp_clients[name].stop()
             return ""
         try:
-            self._lease(name)
+            with self.device.system.passing():
+                self._lease(name)
         except DhcpError:
             return "No DHCPOFFERS received.\nNo working leases in persistent database - sleeping."
         client = self.device.dhcp_clients[name]
@@ -1361,13 +1672,16 @@ class HostTerminal(Terminal):
                                       *(ip for ip in self.device.ip6() if not ip.is_link_local)]))
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,62}", args[0]):
             raise TerminalError("the specified hostname is invalid")
+        self.need("hostname: you must be root to change the host name")
+        system = self.device.system
+        system.next_hostname = system.next_hostname or self.device.hostname  # the old name is back after a restart
         self.device.hostname = args[0]
         return ""
 
     def _uname(self, args: list[str]) -> str:
         if self.windows:
-            return "\nMicrosoft Windows (simulated by spectre-net)"
-        parts = {"s": "Linux", "n": self.device.hostname, "r": "spectre-net", "v": "#1 SMP", "m": "x86_64",
+            return f"\nMicrosoft Windows [Version {KERNEL['windows']}.1]"
+        parts = {"s": "Linux", "n": self.device.hostname, "r": KERNEL["linux"], "v": "#1 SMP", "m": "x86_64",
                  "o": "GNU/Linux"}
         wants = "".join(a[1:] for a in args if a.startswith("-") and a[1:2] != "-") or "s"
         bad = next((c for c in wants if c not in {*parts, "a"}), None)
@@ -1386,6 +1700,13 @@ class HostTerminal(Terminal):
         return table(rows, (max(12, *(len(name) + 2 for name, _ in rows)), 60))
 
     def _exit(self, _: list[str]) -> str:
+        if self.front and self.front.back():
+            return ""
+        if self._others:
+            self._as, self.cwd, self.shell = self._others.pop()
+            if not self._others:
+                self._as = None
+            return ""
         self._leave()
         return ""
 

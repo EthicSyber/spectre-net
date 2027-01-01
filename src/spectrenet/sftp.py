@@ -5,9 +5,10 @@ Like ``ssh.py`` this knows nothing of networks: bytes come in through ``receive`
 from __future__ import annotations
 
 import posixpath
+from datetime import datetime, timezone
 from typing import Any, Callable, NamedTuple
 
-from .errors import FileError, MalformedPacketError, NoFileError, SpectreError
+from .errors import DeniedError, FileError, MalformedPacketError, NoFileError, SpectreError
 from .files import Done, Entry, tidy
 from .keys import Reader, text
 
@@ -20,7 +21,6 @@ WORDS = {OK: "Success", END: "End of file", MISSING: "No such file", DENIED: "Pe
 FOR_READING, FOR_WRITING, APPEND, CREATE, EMPTY, NEW = 1, 2, 4, 8, 16, 32
 PIECE, AHEAD = 32000, 16  # bytes asked for at a time, and how many such questions may be open
 MOST = 1 << 30  # bytes in one file
-FOLDER, FILE = 0o040755, 0o100644
 
 
 def look(files: Any, path: str, done: Done) -> None:
@@ -64,15 +64,17 @@ class _Messages:
         raise NotImplementedError
 
 
-def attributes(entry: Entry) -> bytes:
-    mode = FOLDER if entry.folder else FILE
-    return ((1 | 2 | 4).to_bytes(4, "big") + (4096 if entry.folder else entry.size).to_bytes(8, "big")
-            + (1000).to_bytes(4, "big") * 2 + mode.to_bytes(4, "big"))
+def attributes(entry: Entry, owners: "tuple[int, int]" = (1000, 1000)) -> bytes:
+    """Size, owners, mode, and when it was changed."""
+    mode = (0o040000 if entry.folder else 0o120000 if entry.link else 0o100000) | entry.mode & 0o7777
+    return ((1 | 2 | 4 | 8).to_bytes(4, "big") + (4096 if entry.folder else entry.size).to_bytes(8, "big")
+            + b"".join((n & 0xFFFFFFFF).to_bytes(4, "big") for n in owners) + mode.to_bytes(4, "big")
+            + max(int(entry.changed), 0).to_bytes(4, "big") * 2)
 
 
-def _entry(name: str, read: Reader) -> Entry:
-    """The other way round."""
-    flags, size, mode = read.number(), 0, 0
+def _entry(name: str, read: Reader, long: str = "") -> Entry:
+    """The other way round. Names of owners are only in the line that is meant for people."""
+    flags, size, mode, changed = read.number(), 0, 0, 0
     if flags & 1:
         size = read.number() << 32 | read.number()
     if flags & 2:
@@ -80,19 +82,26 @@ def _entry(name: str, read: Reader) -> Entry:
     if flags & 4:
         mode = read.number()
     if flags & 8:
-        read.number(), read.number()
+        read.number()
+        changed = read.number()
     if flags & 1 << 31:
         for _ in range(read.number()):
             read.text(), read.text()
-    return Entry(name, mode & 0o170000 == 0o040000, size)
+    words = long.split()
+    owners = (words[2], words[3]) if len(words) > 4 else ("root", "root")
+    return Entry(name, mode & 0o170000 == 0o040000, size, mode & 0o7777 if flags & 4 else -1, *owners, changed,
+                 "?" if mode & 0o170000 == 0o120000 else "")
 
 
 def listed(entry: Entry) -> str:
     """One line of "ls -l"."""
-    kind, size = ("drwxr-xr-x", 4096) if entry.folder else ("-rw-r--r--", entry.size)
-    return f"{kind}    1 user     user     {size:>8} {entry.name}"
+    letters = "".join(c if entry.mode >> (8 - n) & 1 else "-" for n, c in enumerate("rwxrwxrwx"))
+    when = datetime.fromtimestamp(max(entry.changed, 0), timezone.utc)
+    return (f"{'d' if entry.folder else 'l' if entry.link else '-'}{letters}    1 {entry.owner:<8} {entry.group:<8} "
+            f"{4096 if entry.folder else entry.size:>8} {when:%b} {when.day:>2} {when:%H:%M} {entry.name}")
 
 
+# --- the server ------------------------------------------------------------------------------------------
 class _Opened:
     def __init__(self, path: str, data: bytes = b"", writing: bool = False, more: bool = False) -> None:
         self.path, self.data, self.writing, self.more = path, bytearray(data), writing, more
@@ -116,8 +125,14 @@ class SftpServer(_Messages):
             self._say(number, OK)
         elif isinstance(error, NoFileError):
             self._say(number, MISSING)
+        elif isinstance(error, DeniedError):
+            self._say(number, DENIED)
         else:
             self._say(number, FAILED, error.message.rpartition(": ")[2])
+
+    def _owners(self, entry: Entry) -> "tuple[int, int]":
+        find = getattr(self.files, "numbers", None)
+        return find(entry) if find else (1000, 1000)
 
     def _keep(self, number: bytes, opened: _Opened) -> None:
         self._count += 1
@@ -174,7 +189,7 @@ class SftpServer(_Messages):
             elif kind == READDIR:
                 some, opened.entries = (opened.entries or [])[:100], (opened.entries or [])[100:]
                 if some:
-                    name(*((e.name, listed(e), attributes(e)) for e in some))
+                    name(*((e.name, listed(e), attributes(e, self._owners(e))) for e in some))
                 else:
                     self._say(number, END)
             elif kind == FSTAT:
@@ -207,7 +222,7 @@ class SftpServer(_Messages):
             look(files, place, there)
         elif kind in (STAT, LSTAT):
             look(files, path(), lambda entry, error: self._told(number, error) if error
-                 else self.write(ATTRS, number + attributes(entry)))
+                 else self.write(ATTRS, number + attributes(entry, self._owners(entry))))  # type: ignore[arg-type]
         elif kind == REALPATH:
             place = path()
             name((place, place, bytes(4)))
@@ -225,7 +240,7 @@ class SftpServer(_Messages):
                     files.remove(place, told)
             look(files, place, right)
         elif kind == SETSTAT:
-            look(files, path(), told)  # nothing here has an owner or a mode
+            look(files, path(), told)  # accepted, and then left as it is
         elif kind == RENAME:
             self._renaming(path(), path(), told)
         else:
@@ -295,7 +310,7 @@ class SftpClient(_Messages):
                     done(None, None)
                 else:
                     what = {MISSING: "No such file or directory", DENIED: "Permission denied"}.get(code, said or "Failure")
-                    done(None, (NoFileError if code == MISSING else FileError)(f"{path}: {what}" if path else what))
+                    done(None, (NoFileError if code == MISSING else DeniedError if code == DENIED else FileError)(f"{path}: {what}" if path else what))
             elif got == want:
                 done(make(read), None)
             else:
@@ -332,8 +347,8 @@ class SftpClient(_Messages):
             out = []
             for _ in range(read.number()):
                 name = read.text().decode("utf-8", "replace")
-                read.text()
-                out.append(_entry(name, read))
+                long = read.text().decode("utf-8", "replace")
+                out.append(_entry(name, read, long))
             return out
 
         def opened(handle: bytes, error: "SpectreError | None") -> None:

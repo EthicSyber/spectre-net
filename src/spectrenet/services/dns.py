@@ -40,8 +40,8 @@ class DnsServer:
         for name, addresses in (records or {}).items():
             for address in [addresses] if isinstance(addresses, str) else addresses:
                 self.add(name, address)
-        self.socket = device.stack.udp_open(PORT, self._query)
-        device.stack.tcp.listen(PORT, self._accept)
+        self.running = False
+        self.start()
 
     def add(self, name: str, value: str, type: str = "A", ttl: int = 300, *, ptr: bool = True) -> None:
         """Add a record. An address also gets its reverse (PTR) record unless ``ptr=False``.
@@ -73,9 +73,17 @@ class DnsServer:
             r.type == "PTR" and r.value == name and any(reverse_name(g.value) == r.name
                                                        for g in gone if g.type in ("A", "AAAA")))]
 
+    def start(self) -> None:
+        if not self.running:
+            self.socket = self.device.stack.udp_open(PORT, self._query)
+            self.device.stack.tcp.listen(PORT, self._accept)
+            self.running = True
+
     def close(self) -> None:
-        self.socket.close()
-        self.device.stack.tcp.unlisten(PORT)
+        if self.running:
+            self.socket.close()
+            self.device.stack.tcp.unlisten(PORT)
+            self.running = False
 
     def _find(self, name: str, type: str) -> list[DnsRecord]:
         return [r for r in self.records if r.name == name and r.type == type]
@@ -197,6 +205,7 @@ class Resolver:
         self.device = device
         self.servers: list[IP] = []
         self.from_dhcp = False
+        self.stopped = False  # by "systemctl stop systemd-resolved": nothing is looked up any more
         self.inside: list[IP] = []  # those of a VPN, which take over while it is on
         self.domain = ""
         self.hosts: dict[str, IP] = {}
@@ -208,7 +217,7 @@ class Resolver:
 
     @property
     def in_use(self) -> list[IP]:
-        return self.inside or self.servers + self.device.stack.v6.dns
+        return [] if self.stopped else self.inside or self.servers + self.device.stack.v6.dns
 
     def query(self, name: str, type: str, callback: Callback, server: IP | None = None,
               avoid: Any = None) -> None:

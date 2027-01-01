@@ -14,7 +14,7 @@ from ..flows import PROTOCOLS, SYN
 from ..interfaces import Interface, Port, SubInterface
 from ..packets import ICMP, ICMP6, TCP, UDP, Icmp, Icmp6, IPv4, IPv6, TcpSegment, UdpDatagram
 from ..services.dhcp6 import Dhcp6Pool, Dhcp6Server
-from . import access, dhcp6, ipv6, monitoring, show, show_routing
+from . import access, dhcp6, ipv6, keeping, monitoring, show, show_routing
 from .base import table
 from .cisco import CiscoTerminal, error_text
 from .parser import Command
@@ -170,7 +170,7 @@ class FirewallTerminal(CiscoTerminal):
             *both, Command("disable", self._disable), *access_exec,
             Command("configure terminal", self._configure),
             Command("show running-config", lambda: ": Saved\n:\n" + d.running_config),
-            Command("show startup-config", lambda: d.startup_config or "No Configuration"),
+            Command("show startup-config", lambda: keeping.startup(d)),
             Command("copy running-config startup-config", self._save), Command("write memory", self._save),
             Command("show arp", shown(arp)), Command("show nameif", shown(nameif)),
             Command("show interface", shown(interface)), Command("show interface <iface>", shown(interface)),

@@ -207,12 +207,13 @@ class Duties:
         if not later:
             self._wait(lambda done: self.files.mount(source, spot, done))
         if keep or later:
-            self.files.wanted["/" + spot.strip("/")] = source
+            self.files.wanted[self.files.place(spot)] = source
 
     def umount(self, spot: str) -> None:
         """Stop using what is mounted in this folder."""
-        wanted = self.files.wanted.pop("/" + spot.strip("/"), None)
-        if "/" + spot.strip("/") in self.files.mounts or not wanted:
+        place = self.files.place(spot)
+        wanted = self.files.wanted.pop(place, None)
+        if place in self.files.mounts or not wanted:
             self.files.detach(spot)
 
     def find_shares(self, server: "str | IP") -> dict[str, list[str]]:
@@ -282,15 +283,15 @@ class Duties:
     def serve_tftp(self, folder: str = "/srv/tftp") -> TftpServer:
         """Keep files for others, such as copies of router configurations. Anybody may read and write there."""
         def find(name: str) -> "bytes | None":
-            return self.files.own.data.get(tidy(f"{folder}/{name}"))
+            return self.files.kept(f"{folder}/{tidy(name)}")
 
         def store(name: str, data: bytes) -> bool:
-            self.files.own.put(tidy(f"{folder}/{name}"), data)
+            self.files.own.put(self.files.real(f"{folder}/{tidy(name)}"), data)
             return True
 
         if self.tftp_server:
             self.tftp_server.close()
-        self.files.own.folders_to(tidy(folder))
+        self.files.own.folders_to(self.files.real(folder))
         self.tftp_server = TftpServer(self, find, store)  # type: ignore[arg-type]
         self.tftp_folder = folder
         return self.tftp_server

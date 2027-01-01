@@ -49,8 +49,9 @@ The comparison ran on Ubuntu 24.04 on 31 December 2026 and 1 January 2027, with 
 | WireGuard | wireguard-go | a tunnel with traffic both ways |
 | Load balancer and proxy | curl | pages through both |
 | Cameras (RTSP) and calls (SIP) | FFmpeg, SIPp | a film, a registration and a whole call |
-| Recordings of all nine sample labs | Wireshark 4.2 | no broken message and no wrong checksum |
+| Recordings of all eleven sample labs | Wireshark 4.2 | no broken message and no wrong checksum |
 | 80 Linux commands with their mistakes | the same commands on Ubuntu 24.04 | the text on the screen, word for word, without times and hardware addresses |
+| The shell on Linux, and `sed`, `awk`, `find`, `sort` and some 50 other tools | bash 5.2 and Ubuntu 24.04 | 210 small scripts, whose output and exit codes have to be the same |
 | Windows: `ping`, `tracert`, `ipconfig`, `route print`, `arp`, `netstat` | the same commands on a live Windows computer at GitHub | the messages word for word, the labels, headings and columns |
 
 `ipconfig`, `route print` and `netstat` were also compared with published output of real Windows 10 and 11 computers.
@@ -75,8 +76,13 @@ These differences were found this way and are fixed. A test keeps each of them f
 * Our SSH server hung up before the visitor could, so OpenSSH complained about it.
 * On Windows, the dots of `ipconfig` stood in the wrong columns, and `route print` and `tracert` were laid out differently.
 
+* The first version of the shell for 0.16 differed from bash in every third script: how words are split, what goes on inside a pipe, how `sed` and
+  `awk` count, and how dozens of complaints are worded.
+
 ## Known differences that stay
 
+* A loop in a script ends after 1000 rounds or a simulated hour. The real one goes on for ever.
+* `nano` and `vi` work line by line instead of filling the screen.
 * `ping` on Linux stops after four requests here. The real one goes on until you stop it.
 * `tcpdump` says less than the real one about CDP and NFS, and with `-v` about most protocols.
 * `tcpdump` without `&` stops after 10 seconds, and `iperf3` really sends 8 MB and works the rest out.
@@ -106,7 +112,10 @@ Nobody has compared these with the real thing. They follow standards, public man
 * PPP, PPPoE, serial lines, GRE, modems, mobile networks, and the times and distances on the simulated internet.
 * RAID rebuild times, printers, phones beyond the calls above, and the monitoring pages.
 * Asking a real server for a whole IPv6 network: no free one in Ubuntu's list was at hand, so only ours lent us one.
-* There is no simulated Mac, so there is nothing to compare with macOS.
+* The command prompt beyond the commands above, batch files and PowerShell, and everything on a Mac. They follow the public manuals, and no Windows or Mac
+  was asked. The shell on a Mac is the one that was compared on Linux, with the differences of zsh and the BSD tools that we know of.
+* `apt`, `systemctl`, `journalctl`, `netplan`, `useradd` and the other commands that change a whole Linux system.
+* Where routers and switches keep their files, and what `archive`, `configure replace`, `load`, `/export` and `/system backup` print.
 
 ## Run it yourself
 

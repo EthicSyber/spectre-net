@@ -55,8 +55,15 @@ class DhcpServer:
 
     trust_agents: bool = True  # answer requests that a switch marked with option 82 but no relay sent on
 
+    running: bool = False
+
     def __post_init__(self) -> None:
-        self.socket = self.device.stack.udp_open(SERVER_PORT, self._receive)
+        self.start()
+
+    def start(self) -> None:
+        if not self.running:
+            self.socket = self.device.stack.udp_open(SERVER_PORT, self._receive)
+            self.running = True
 
     def add_pool(self, pool: DhcpPool) -> DhcpPool:
         self.pools[pool.name] = pool
@@ -89,7 +96,9 @@ class DhcpServer:
         self.excluded.append((low, high))
 
     def close(self) -> None:
-        self.socket.close()
+        if self.running:
+            self.socket.close()
+            self.running = False
 
     def active(self) -> list[Binding]:
         now = self.device.clock.now

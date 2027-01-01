@@ -1361,6 +1361,75 @@ def vendors(seed: int = 0) -> Network:
     return net
 
 
+def systems(seed: int = 0) -> Network:
+    """A workshop with a Linux PC, a Windows PC and a Mac, two Linux servers, and a router that keeps copies of its configuration.
+
+    ::
+
+        linux ----\\
+        windows --- sw1 --- r1 --- sw2 --- server   (intranet with nginx, DNS, SSH, backups of r1)
+        mac ------/                  \\---- repo     (what apt, brew and winget install from)
+
+    Everybody has a disk, files and programs of their own, and what was not saved is gone after a restart. Somebody left
+    the intranet switched off. Sign in to server with "ssh ada@server.workshop.lab" and the password "workshop", and start it.
+    """
+    net = Network(seed)
+    linux, windows, mac = (net.add(PC(name, ip="dhcp", os=os)) for name, os in (("linux", "linux"), ("windows", "windows"), ("mac", "macos")))
+    server = net.add(PC("server", "10.0.2.10/24", gateway="10.0.2.1", dns="10.0.2.10"))
+    repo = net.add(PC("repo", "10.0.2.20/24", gateway="10.0.2.1", dns="10.0.2.10"))
+    sw1, sw2 = net.add(Switch("sw1")), net.add(Switch("sw2"))
+    r1 = net.add(Router("r1", {"g0/0": "10.0.1.1/24", "g0/1": "10.0.2.1/24"}))
+    for switch in (sw1, sw2):
+        switch.configure("interface range g0/1 - 8\n spanning-tree portfast")
+    for pc, port in ((linux, "g0/1"), (windows, "g0/2"), (mac, "g0/3"), (r1["g0/0"], "g0/8")):
+        net.connect(pc, sw1[port])
+    for pc, port in ((server, "g0/1"), (repo, "g0/2"), (r1["g0/1"], "g0/8")):
+        net.connect(pc, sw2[port])
+
+    repo.serve_packages()
+    server.serve_dns({"server.workshop.lab": "10.0.2.10", "intranet.workshop.lab": "10.0.2.10", "r1.workshop.lab": "10.0.1.1",
+                      "packages.spectre.test": "10.0.2.20"})
+    server.serve_ssh({"ada": "workshop"})
+    server.serve_tftp()
+    server.system.packages.add("nginx")
+    server.system.start("nginx")
+    server.write_file("/var/www/html/index.html", "<h1>Workshop intranet</h1>\n<p>You got it running again.</p>\n")
+    server.system.stop("nginx")
+    server.system.enable("nginx", False)
+    linux.write_file("/home/user/backup.sh", BACKUP)
+    linux.files.own.own("/home/user/backup.sh", mode=0o755)
+    linux.write_file("/home/user/parts.csv", "part,shelf,pieces\nbolt,A1,120\nnut,A1,95\nwasher,B2,400\nspring,C3,12\n")
+    windows.write_file("C:\\Users\\user\\hello.bat", "@echo off\r\nif \"%1\"==\"\" (echo Hello, %USERNAME%) else (echo Hello, %1)\r\n")
+    windows.write_file("C:\\Users\\user\\parts.csv", "part,shelf,pieces\r\nbolt,A1,120\r\nnut,A1,95\r\nwasher,B2,400\r\nspring,C3,12\r\n")
+    mac.write_file("/Users/user/todo.txt", "find out why nobody can open http://intranet.workshop.lab/\n")
+
+    r1.configure("""
+        ip name-server 10.0.2.10
+        ip dhcp excluded-address 10.0.1.1 10.0.1.99
+        ip dhcp pool DESKS
+         network 10.0.1.0 255.255.255.0
+         default-router 10.0.1.1
+         dns-server 10.0.2.10
+         domain-name workshop.lab
+        archive
+         path flash:r1-backup
+         write-memory
+        """ + REMOTE.format("workshop.lab", "workshop"))
+    for device in (r1, sw1, sw2):
+        device.save_configuration()
+    return net
+
+
+BACKUP = """#!/bin/bash
+# keep a copy of every .csv file, with the date in its name
+mkdir -p ~/backups
+for file in ~/*.csv; do
+  name=$(basename "$file" .csv)
+  cp "$file" ~/backups/"$name-$(date +%F).csv" && echo "kept $name"
+done
+"""
+
+
 LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones, "branches": branches,
         "wireless": wireless, "datacentre": datacentre, "world": world,
-        "vendors": vendors}
+        "vendors": vendors, "systems": systems}

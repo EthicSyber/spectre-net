@@ -36,6 +36,8 @@ class Journal:
         self.level = 6
         self.facility = FACILITIES["daemon"]
         self.sent = self.count = 0
+        self.paused = False  # by "systemctl stop rsyslog"
+        self.gaps: "list[list[Any]]" = []  # from when to when nothing was written in the file
         self._socket: Any = None
 
     def stamp(self) -> str:
@@ -53,7 +55,7 @@ class Journal:
         note = Note(self.device.clock.now, self.stamp(), severity, text, tag)
         self.notes.append(note)
         self.count += 1
-        if severity <= self.level and self.hosts:
+        if severity <= self.level and self.hosts and not self.paused:
             self._send(SyslogMessage(self.facility if facility is None else facility, severity, self.wire(note)))
 
     def _send(self, message: SyslogMessage) -> None:

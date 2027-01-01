@@ -202,6 +202,8 @@ class Logins:
 
     def knows(self, name: str, password: str) -> bool:
         """Whether an account on this device itself has this password."""
+        if self.device.kind_of_computer and self._locked(name):
+            return False
         if self._first(name):
             return not password
         if getattr(self.device, "os", "") == "routeros" and name in self.privileges and name not in self.device.users \
@@ -212,6 +214,11 @@ class Logins:
         return hmac.compare_digest(self.device.users.get(name, "").encode(), password.encode()) and bool(password) \
             and name in self.device.users
 
+    def _locked(self, name: str) -> bool:
+        system = self.device._system  # type: ignore[attr-defined]
+        found = system.people.find(name) if system else None
+        return bool(found and found.locked)
+
     def allows(self, name: str, blob: bytes) -> bool:
         """Whether this public key may come in without a password."""
         if blob in self.keys.get(name, ()):
@@ -219,7 +226,8 @@ class Logins:
         files = self.device._files
         if not files or name not in self.names:
             return False
-        rows = files.own.data.get("/home/user/.ssh/authorized_keys", b"").decode("utf-8", "replace").splitlines()
+        home = self.device.system.account(name).home if self.device.kind_of_computer else "/home/user"
+        rows = (files.kept(f"{home}/.ssh/authorized_keys") or b"").decode("utf-8", "replace").splitlines()
         return any(row.split()[1:2] == [b64encode(blob).decode()] for row in rows)
 
     # --- the password for "enable" -------------------------------------------

@@ -216,7 +216,7 @@ def test_printing_from_both_command_lines():
     net = office_with(Printer("prn", "10.0.0.5/24"))
     assert net["pc"].terminal().execute("lp -h 10.0.0.5 hello there") == "sent to 10.0.0.5 (1 file)"
     net["pc"].os = "windows"
-    assert net["pc"].terminal().execute("lpr -S 10.0.0.5 <b>hi</b>") == ""
+    assert net["pc"].terminal().execute("lpr -S 10.0.0.5 \"<b>hi</b>\"") == ""
     assert [j.text for j in net["prn"].jobs] == ["hello there", "<b>hi</b>"]
     assert "&lt;b&gt;" in net["pc"].http_get("http://10.0.0.5/")[1]
     assert "lpr: " in net["pc"].terminal().execute("lpr -S 10.0.0.77 hi")

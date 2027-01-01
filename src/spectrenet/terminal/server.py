@@ -1,49 +1,20 @@
 """Commands of Linux and Windows machines for files, clocks, logs, SNMP, network disks and services."""
 from __future__ import annotations
 
-import posixpath
 import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable
 
-from ..addresses import is_any
-from ..errors import ConfigurationError, FileError, NoFileError, SnmpError, SpectreError, TerminalError
-from ..files import BLOCK, tidy
+from ..errors import SnmpError, TerminalError
+from ..files import BLOCK
 from ..packets.syslog import SHORT
 from .base import table
+from .unix_files import moment
 
 if TYPE_CHECKING:
-    from ..devices import PC
     from .host import HostTerminal
 
 GB = 10 ** 9
-CERTIFICATES = "/usr/local/share/ca-certificates"
-
-
-def virtual_files(d: "PC") -> "dict[str, Callable[[], str]]":
-    """Files that are not kept anywhere, because what is in them is known already."""
-    r = d.resolver
-    out: "dict[str, Callable[[], str]]" = {
-        "/etc/hosts": lambda: "\n".join(["127.0.0.1\tlocalhost", *(
-            f"{ip}\t{name}" for name, ip in [*r.hosts.items(), *r.hosts6.items()])]),
-        "/etc/resolv.conf": lambda: "\n".join([*([f"search {r.domain}"] if r.domain else []),
-                                               *(f"nameserver {s}" for s in r.in_use)]),
-        "/etc/fstab": lambda: "\n".join(f"{source} {spot} {'ext4' if source.startswith('/dev/') else 'nfs'} "
-                                        "_netdev,x-systemd.automount 0 0" for spot, source in d.files.wanted.items()),
-        "/var/log/syslog": lambda: "\n".join(log_lines(d)),
-    }
-    web = getattr(d, "web", None)
-    if web:
-        out["/var/log/squid/access.log"] = lambda: "\n".join(web.log)
-    return out
-
-
-def log_lines(d: "PC") -> "list[str]":
-    """Its own log, with the lines that others sent here."""
-    lines = [(n.time, d.journal.line(n)) for n in d.journal.notes]
-    if d.log_server:
-        lines += [(e.time, str(e)) for e in d.log_server.entries]
-    return [text for _, text in sorted(lines, key=lambda pair: pair[0])]
 
 
 class ServerCommands:
@@ -54,23 +25,6 @@ class ServerCommands:
 
     def commands(self) -> "dict[str, tuple[Callable[[list[str]], str], str]]":
         return {
-            "cat": (self.cat, "show files, such as /etc/hosts or /var/log/syslog"),
-            "type": (self.cat, "the same, Windows style"),
-            "ls": (self.ls, "list files (-l for sizes)"),
-            "dir": (self.ls, "the same, Windows style"),
-            "cd": (self.cd, "go to another folder"),
-            "pwd": (lambda _: self.t.cwd, "show which folder this is"),
-            "echo": (lambda args: " ".join(a for a in args if a != "-e"), "repeat some text (echo TEXT > FILE)"),
-            "cp": (self.cp, "copy a file"),
-            "copy": (self.cp, "the same, Windows style"),
-            "rm": (self.rm, "delete files"),
-            "del": (self.rm, "the same, Windows style"),
-            "mkdir": (self.mkdir, "make a folder"),
-            "grep": (self.grep, "only show lines with a text (-i, -v, -c)"),
-            "findstr": (self.grep, "the same, Windows style"),
-            "head": (lambda args: self.part(args, False), "the first lines (-n 10)"),
-            "tail": (lambda args: self.part(args, True), "the last lines (-n 10)"),
-            "wc": (self.wc, "count lines, words and letters"),
             "df": (self.df, "how full the disks are"),
             "mount": (self.mount, "use a shared folder or network disk (mount HOST:/SHARE FOLDER)"),
             "umount": (self.umount, "stop using it"),
@@ -83,187 +37,21 @@ class ServerCommands:
             "chronyc": (self.chronyc, "time servers (chronyc sources, tracking, add server HOST)"),
             "w32tm": (self.w32tm, "the same, Windows style (w32tm /query /status)"),
             "logger": (self.logger, "write a line in the log (-p warning, -n HOST)"),
-            "journalctl": (self.journalctl, "show the log (-n 20, -t haproxy, -p err)"),
             "snmpwalk": (self.snmpwalk, "ask a device about itself (snmpwalk -v2c -c public HOST ifTable)"),
             "snmpget": (self.snmpget, "ask for one value (snmpget -v2c -c public HOST sysName.0)"),
             "snmpset": (self.snmpset, "change a value (snmpset -v2c -c private HOST ifAdminStatus.1 i 2)"),
-            "systemctl": (self.systemctl, "start, stop, reload or look at a service (ssh, nginx, haproxy, squid)"),
             "socat": (self.socat, 'ask the load balancer (echo "show stat" | socat stdio /run/haproxy.sock)'),
-            "export": (self.export, "export http_proxy=http://HOST:3128 uses a proxy"),
-            "unset": (self.unset, "unset http_proxy goes back to no proxy"),
         }
 
     # --- files -------------------------------------------------------------------------
     def path(self, text: str) -> str:
-        text = re.sub(r"^[A-Za-z]:", "", text).replace("\\", "/") if self.t.windows else text
-        if self.t.windows and text.lower().startswith("/users/user"):
-            text = "/home/user" + text[11:]
-        if text == "~" or text.startswith("~/"):
-            text = "/home/user" + text[1:]
-        full = tidy(posixpath.join(self.t.cwd, text))
-        if full.startswith(CERTIFICATES):
-            self.d.files.own.folders_to(CERTIFICATES)  # it is there on a real computer
-        return full
+        return self.t.disk.path(text)
 
     def read(self, name: str) -> str:
-        path = self.path(name)
-        if self.t.windows and path.lower().endswith("/drivers/etc/hosts"):
-            path = "/etc/hosts"
-        found = virtual_files(self.d).get(path)
-        if found:
-            return found()
-        try:
-            return self.d.read_file(path)
-        except SpectreError as exc:
-            raise _named(exc, name) from None
+        return self.t.disk.read(name)
 
     def write(self, name: str, text: str, more: bool = False) -> None:
-        """What > and >> do."""
-        path = self.path(name)
-        if path == "/etc/hosts" and more:
-            for line in text.splitlines():
-                ip, *names = line.partition("#")[0].split() or [""]
-                if names and is_any(ip):
-                    for host in names:
-                        self.d.resolver.add_host(host, ip)
-            return
-        if path in virtual_files(self.d):
-            raise TerminalError(f"{name}: Permission denied")
-        try:
-            old = ""
-            if more:
-                try:
-                    old = self.d.read_file(path)
-                except NoFileError:
-                    pass
-            self.d.write_file(path, old + text)
-        except SpectreError as exc:
-            raise _named(exc, name) from None
-
-    def _input(self, names: "list[str]") -> str:
-        """The files that were named, or what came through the pipe."""
-        if names:
-            return "\n".join(self.read(n).rstrip("\n") for n in names)
-        if self.t.stdin is None:
-            raise TerminalError("name a file, or send something through a pipe")
-        return self.t.stdin
-
-    def cat(self, args: "list[str]") -> str:
-        return self._input([a for a in args if not a.startswith("-")])
-
-    def ls(self, args: "list[str]") -> str:
-        flags = "".join(a[1:] for a in args if a.startswith("-"))
-        names = [a for a in args if not a.startswith("-") and not (self.t.windows and a.startswith("/") and len(a) == 2)]
-        out = []
-        for name in names or ["."]:
-            path = self.path(name)
-            try:
-                entries = [(e.name, e.folder, e.size) for e in self.d.list_files(path)]
-            except SpectreError as exc:
-                raise TerminalError(f"cannot access '{name}': {_reason(exc)}") from None
-            for full, text in virtual_files(self.d).items():
-                if posixpath.dirname(full) == path or full == path:
-                    entries.append((posixpath.basename(full), False, len(text())))
-            entries += [(posixpath.basename(m), True, 0) for m in [*self.d.files.mounts, *self.d.files.wanted]
-                        if m != "/" and posixpath.dirname(m) == path]
-            entries = sorted(dict.fromkeys(entries))
-            if len(names) > 1:
-                out.append(f"{name}:")
-            if self.t.windows:
-                out += [f"{'<DIR>' if folder else size:>14} {n}" for n, folder, size in entries]
-            elif "l" in flags:
-                out += [f"{'drwxr-xr-x' if folder else '-rw-------' if n == 'id_ed25519' else '-rw-r--r--'} root root "
-                        f"{4096 if folder else size:>10} {n}" for n, folder, size in entries]
-            else:
-                out.append("  ".join(n for n, _, _ in entries))
-        return "\n".join(out)
-
-    def cd(self, args: "list[str]") -> str:
-        path = self.path(args[0]) if args else "/home/user"
-        try:
-            found = self.d.list_files(path)
-        except SpectreError as exc:
-            raise TerminalError(f"{args[0]}: {_reason(exc)}") from None
-        if len(found) == 1 and not found[0].folder and found[0].name == posixpath.basename(path):
-            try:
-                self.d.read_bytes(path)
-                raise TerminalError(f"{args[0]}: Not a directory")
-            except (FileError, NoFileError):
-                pass  # a folder with one file of the same name
-        self.t.cwd = path
-        return ""
-
-    def cp(self, args: "list[str]") -> str:
-        names = [a for a in args if not a.startswith("-")]
-        if len(names) != 2:
-            raise TerminalError("use: cp FILE NEW")
-        text = self.read(names[0])
-        target = names[1]
-        path = self.path(target)
-        if path in self.d.files.mounts or path in self.d.files.wanted or path in self.d.files.own.folders:
-            target = path + "/" + posixpath.basename(self.path(names[0]))
-        self.write(target, text)
-        return ""
-
-    def rm(self, args: "list[str]") -> str:
-        names = [a for a in args if not a.startswith("-")]
-        if not names:
-            raise TerminalError("missing operand")
-        for name in names:
-            path = self.path(name)
-            if path in virtual_files(self.d):
-                raise TerminalError(f"cannot remove '{name}': Permission denied")
-            try:
-                self.d.remove_file(path)
-            except SpectreError as exc:
-                raise TerminalError(f"cannot remove '{name}': {_reason(exc)}") from None
-        return ""
-
-    def mkdir(self, args: "list[str]") -> str:
-        for name in (a for a in args if not a.startswith("-")):
-            path, parents = self.path(name), "-p" in args
-            todo = [path]
-            while parents and posixpath.dirname(todo[0]) != "/":
-                todo.insert(0, posixpath.dirname(todo[0]))
-            for step in todo:
-                try:
-                    self.d.make_folder(step)
-                except SpectreError as exc:
-                    if not (parents and exc.message.endswith("File exists")):
-                        raise TerminalError(f"cannot create directory '{name}': {_reason(exc)}") from None
-        return ""
-
-    def grep(self, args: "list[str]") -> str:
-        flags = "".join(a[1:].lower() for a in args if a[:1] in "-/" and len(a) > 1 and "/" not in a[1:]
-                        and len(a) < 5)
-        rest = [a for a in args if not (a[:1] in "-/" and len(a) > 1 and "/" not in a[1:] and len(a) < 5)]
-        if not rest:
-            raise TerminalError("use: grep TEXT FILE")
-        try:
-            wanted = re.compile(rest[0], re.I if "i" in flags else 0)
-        except re.error:
-            wanted = re.compile(re.escape(rest[0]), re.I if "i" in flags else 0)
-        lines = [x for x in self._input(rest[1:]).splitlines() if bool(wanted.search(x)) != ("v" in flags)]
-        return str(len(lines)) if "c" in flags else "\n".join(lines)
-
-    def part(self, args: "list[str]", last: bool) -> str:
-        count, names, queue = 10, [], list(args)
-        while queue:
-            arg = queue.pop(0)
-            if arg == "-n" and queue:
-                arg = "-" + queue.pop(0).lstrip("-+")
-            if re.fullmatch(r"-n?\d+", arg):
-                count = int(arg.lstrip("-n"))
-            elif not arg.startswith("-"):
-                names.append(arg)
-        lines = self._input(names).splitlines()
-        return "\n".join((lines[-count:] if count else []) if last else lines[:count])
-
-    def wc(self, args: "list[str]") -> str:
-        text = self._input([a for a in args if not a.startswith("-")])
-        counts = {"l": len(text.splitlines()), "w": len(text.split()), "c": len(text.encode())}
-        flags = "".join(a[1:] for a in args if a.startswith("-")) or "lwc"
-        return " ".join(str(counts[f]) for f in "lwc" if f in flags)
+        self.t.disk.write(name, text, more, create=True)
 
     # --- disks and shares ----------------------------------------------------------------
     def df(self, _: "list[str]") -> str:
@@ -359,23 +147,38 @@ class ServerCommands:
         if self.t.windows:
             now = self.d.wall.date()
             return f"The current date is: {now:%a %m/%d/%Y} {now:%H:%M:%S}"
-        if args[:1] in (["-s"], ["--set"]):
-            text = " ".join(args[1:])
-            for form in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%H:%M:%S"):
-                try:
-                    when = datetime.strptime(text, form)
-                except ValueError:
+        queue, when, form, name = list(args), self.d.wall.time, "", ""
+        while queue:
+            arg = queue.pop(0)
+            if arg.startswith("+"):
+                form = arg[1:]
+            elif arg in ("-d", "--date", "-s", "--set", "-r") and queue or arg.startswith(("--date=", "--set=")):
+                flag, _, text = arg.partition("=")
+                text = text or queue.pop(0)
+                if arg == "-r":  # seconds on a Mac, a file on Linux
+                    when = float(text) if text.isdigit() else self.t.disk.entry(text).changed
                     continue
-                if form == "%H:%M:%S":
-                    now = self.d.wall.date()
-                    when = when.replace(year=now.year, month=now.month, day=now.day)
-                if not 1993 <= when.year <= 2035:
-                    break
-                self.d.wall.set(when.replace(tzinfo=timezone.utc).timestamp())
-                return self.date([])
-            raise TerminalError(f"invalid date '{text}'")
-        now = self.d.wall.date()
-        return f"{now:%a %b} {now.day:>2} {now:%H:%M:%S} UTC {now.year}"
+                try:
+                    when = moment(text, when)
+                except ValueError:
+                    raise TerminalError(f"invalid date '{text}'") from None
+                name = flag if flag in ("-s", "--set") else name
+            elif arg in ("-u", "--utc", "-R", "-I", "-Iseconds"):
+                form = {"-R": "%a, %d %b %Y %H:%M:%S +0000", "-I": "%F", "-Iseconds": "%FT%T+00:00"}.get(arg, form)
+            else:
+                raise TerminalError(f"invalid date '{arg}'" if arg[0] != "-" else f"invalid option -- '{arg[1:2]}'")
+        if name:
+            if not 1993 <= datetime.fromtimestamp(when, timezone.utc).year <= 2035:
+                raise TerminalError("cannot set date: Invalid argument")
+            self.t.need("date: cannot set date: Operation not permitted")
+            self.d.wall.set(when)
+        now = datetime.fromtimestamp(when, timezone.utc)
+        known = {"s": str(int(when)), "N": f"{int(when % 1 * 1e9):09d}", "F": f"{now:%Y-%m-%d}", "T": f"{now:%H:%M:%S}", "e": f"{now.day:>2}", "Z": "UTC",
+                 "z": "+0000", "R": f"{now:%H:%M}", "D": f"{now:%m/%d/%y}", "n": "\n", "t": "\t", "k": f"{now.hour:>2}", "P": f"{now:%p}".lower(),
+                 "l": f"{now.hour % 12 or 12:>2}", "%": "%", "c": f"{now:%a %b} {now.day:>2} {now:%H:%M:%S %Y}", "x": f"{now:%m/%d/%y}", "X": f"{now:%H:%M:%S}",
+                 "h": f"{now:%b}", "C": str(now.year // 100), "r": f"{now:%I:%M:%S %p}", "q": str((now.month + 2) // 3)}
+        return re.sub(r"%(-?)([a-zA-Z%])", lambda m: (lambda v: re.sub("^[0 ]+(?=.)", "", v) if m[1] else v)(
+            known[m[2]] if m[2] in known else now.strftime("%" + m[2])), form or "%a %b %e %H:%M:%S %Z %Y")
 
     def timedatectl(self, _: "list[str]") -> str:
         now, s = self.d.wall.date(), self.d.time_service
@@ -458,21 +261,6 @@ class ServerCommands:
             journal.hosts = hosts
         return ""
 
-    def journalctl(self, args: "list[str]") -> str:
-        def after(flag: str) -> str:
-            return next((args[n + 1] for n, a in enumerate(args[:-1]) if a == flag), "")
-        notes, tag, level, count = list(self.d.journal.notes), after("-t") or after("-u"), after("-p"), after("-n")
-        if tag:
-            notes = [n for n in notes if n.tag.startswith(tag)]
-        if level:
-            if level not in SHORT and level not in "01234567":
-                raise TerminalError(f"Unknown log level {level}")
-            limit = int(level) if level.isdigit() else SHORT.index(level)
-            notes = [n for n in notes if n.severity <= limit]
-        if count.isdigit():
-            notes = notes[-int(count):] if int(count) else []
-        return "\n".join(map(self.d.journal.line, notes)) or "-- No entries --"
-
     # --- SNMP -----------------------------------------------------------------------------------
     @staticmethod
     def _snmp(args: "list[str]") -> "tuple[str, list[str]]":
@@ -523,55 +311,6 @@ class ServerCommands:
         return f"{rest[0]} = {'INTEGER' if rest[1] == 'i' else 'STRING'}: {rest[2]}"
 
     # --- services --------------------------------------------------------------------------------
-    def systemctl(self, args: "list[str]") -> str:
-        words = [a.removesuffix(".service") for a in args if not a.startswith("-")]
-        if len(words) != 2 or words[0] not in ("start", "stop", "restart", "reload", "status", "is-active"):
-            raise TerminalError("use: systemctl start|stop|restart|reload|status SERVICE")
-        what, name = words
-        d, own = self.d, getattr(self.d, "service", "")
-        if name == own:
-            part = getattr(d, "balancer", None) or d.web  # type: ignore[attr-defined]
-            running, start, stop = part.running, part.start, part.stop
-        elif name in ("ssh", "sshd"):
-            def change(on: bool) -> None:
-                for line in d.logins.lines.values():
-                    if line.remote:
-                        line.transport = line.transport | {"ssh"} if on else line.transport - {"ssh"}
-                d.doors.sync()
-            running, start, stop = 22 in d.stack.tcp.listeners, lambda: change(True), lambda: change(False)
-        elif name in ("nginx", "apache2", "httpd") and d.http_servers:
-            servers = list(d.http_servers.values())
-            running = any(s.running for s in servers)
-
-            def start() -> None:
-                for s in servers:
-                    s.start()
-
-            def stop() -> None:
-                for s in servers:
-                    s.close()
-        else:
-            raise TerminalError(f"Unit {name}.service could not be found.")
-        if what in ("status", "is-active"):
-            state = "active" if running else "inactive"
-            if what == "is-active":
-                return state
-            return f"● {name}.service\n     Active: {state} ({'running' if running else 'dead'})"
-        if what == "stop":
-            stop()
-        elif what == "reload" and not running:
-            raise TerminalError(f"{name}.service is not active, cannot reload.")
-        else:
-            if name == own:
-                try:
-                    d.reload()  # type: ignore[attr-defined]
-                except ConfigurationError as exc:
-                    raise TerminalError(f"Job for {name}.service failed: {exc.message}") from None
-            if what == "restart":
-                stop()
-            start()
-        return ""
-
     def socat(self, _: "list[str]") -> str:
         balancer = getattr(self.d, "balancer", None)
         if not balancer:
@@ -586,35 +325,6 @@ class ServerCommands:
             return "\n".join(rows + [",".join(map(str, (a, b, c, d_, e, f, g)))
                                      for a, b, c, d_, e, f, g in balancer.stats()])
         return 'Unknown command. Use "show stat", or "set server POOL/SERVER state ready|drain|maint".'
-
-    # --- the web ------------------------------------------------------------------------------------
-    def export(self, args: "list[str]") -> str:
-        name, equals, value = " ".join(args).partition("=")
-        value = value.strip("\"'")
-        if not equals:
-            raise TerminalError("use: export http_proxy=http://HOST:3128")
-        if name.lower() in ("http_proxy", "https_proxy"):
-            self.d.set_proxy(value or None, self.d.no_proxy)
-        elif name.lower() == "no_proxy":
-            self.d.no_proxy = [v.strip().lower() for v in value.split(",") if v.strip()]
-        return ""
-
-    def unset(self, args: "list[str]") -> str:
-        for name in args:
-            if name.lower() in ("http_proxy", "https_proxy"):
-                self.d.proxy = None
-            elif name.lower() == "no_proxy":
-                self.d.no_proxy = []
-        return ""
-
-
-def _reason(error: SpectreError) -> str:
-    return error.message.rpartition(": ")[2] if isinstance(error, (FileError, NoFileError)) or ": " in error.message \
-        else error.message
-
-
-def _named(error: SpectreError, name: str) -> TerminalError:
-    return TerminalError(f"{name}: {_reason(error)}")
 
 
 def _size(size: float) -> str:

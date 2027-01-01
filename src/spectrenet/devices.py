@@ -5,13 +5,15 @@ import re
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-from . import renamed
+from . import layout, packages, renamed
 from .access_lists import AccessList, AccessList6
+from .archive import Archive
 from .addresses import (IP, UNSPECIFIED6, Mac, endpoint, to_any, to_any_network, to_interface6, to_ip, to_ip6,
                         to_network6)
 from .bridge import Bridge
 from .channels import MAX_CHANNELS
 from .clock import Clock
+from .computer import STARTUP, System
 from .discovery import Discovery
 from .duties import Duties
 from .files import FileSystem
@@ -50,6 +52,7 @@ from .services.radius import LoginServer, RadiusServer
 from .services.tacacs import TacacsServer
 from .services.printing import print_document
 from .services.rtsp import StreamResult, watch
+from .services.http import HttpServer
 from .services.syslog import CiscoJournal, Journal, StyledJournal
 from .services.voice import CallServer
 from .routing import RoutingTable
@@ -66,6 +69,7 @@ from . import iperf
 from .tools import Ping, PingResult, Traceroute, TraceResult
 
 if TYPE_CHECKING:
+    from .daemons import Daemon
     from .network import Network
     from .packets.discovery import Introduction
     from .terminal.base import Terminal
@@ -79,6 +83,7 @@ class Device(Duties):
 
     kind = "device"
     command_line = False  # whether people can sign in to it
+    kind_of_computer = False  # whether it has an operating system for people to use
     copies: tuple[str, ...] = ()  # how files can be copied over SSH: "sftp", "scp"
     adapter = True  # has its own plug
     power_class = 0  # 1 to 4 for devices that can run on power from their cable (see power.py)
@@ -628,6 +633,8 @@ class Device(Duties):
         if not password:
             raise ConfigurationError("A login needs a name and a password")
         self.logins.add(name, secret=self.logins.salted(password), privilege=privilege)
+        if self.kind_of_computer and self.network:
+            self.system.make_home(self.system.account(name))
 
     def serve_ssh(self, users: "dict[str, str] | None" = None, *, telnet: bool = False) -> None:
         """Let people sign in over the network with SSH. ``users`` maps names to passwords, and they may do everything.
@@ -636,7 +643,7 @@ class Device(Duties):
         """
         self.terminal().close()  # complains when there is no command line
         if self.kind == "pc":
-            self.files.own.folders_to("/home/user/.ssh")
+            self.files.own.folders_to(self.files.place(self.files.home + "/.ssh"))
         for name, password in (users or {}).items():
             self.add_user(name, password)
         logins = self.logins
@@ -750,6 +757,11 @@ class Device(Duties):
         return self._wait(lambda done: iperf.IperfTest(self, ip, done, port=port, seconds=seconds, parallel=parallel, udp=udp,
                                                        reverse=reverse, rate=rate))
 
+    def serve_packages(self, port: int = 80) -> HttpServer:
+        """Be the place that programs are installed from, for ``apt``, ``brew`` and ``winget``. Computers look for it by
+        the name packages.spectre.test."""
+        return packages.serve(self, port)
+
     def serve_speed_tests(self, port: int = iperf.PORT) -> iperf.IperfServer:
         """Answer the speed tests of ``measure_speed`` and iperf3."""
         return iperf.IperfServer(self, port)
@@ -831,12 +843,14 @@ class Device(Duties):
 
 
 class PC(Device):
-    """A computer. ``os`` ("linux" or "windows") sets the prompt, output style and defaults.
+    """A computer. ``os`` ("linux", "windows" or "macos") decides its files, programs, services and command line.
 
-    It gives itself IPv6 addresses and follows IPv6 routers, unless ``ipv6`` is False.
+    It gives itself IPv6 addresses and follows IPv6 routers, unless ``ipv6`` is False. ``system`` is its operating system,
+    with the accounts, services and programs.
     """
 
     kind = "pc"
+    kind_of_computer = True
     ipv6 = True
     copies = ("sftp", "scp")
 
@@ -845,8 +859,8 @@ class PC(Device):
                  dns: "str | list[str] | None" = None, *, os: str = "linux", ports: int = 1,
                  ip6: str | None = None, gateway6: str | None = None, ipv6: bool | None = None,
                  wifi: bool = False) -> None:
-        if os not in ("linux", "windows"):
-            raise ConfigurationError(f"os must be 'linux' or 'windows', not {os!r}")
+        self._system: "System | None" = None
+        self._files = None
         self.os = os
         self.default_ttl = 128 if os == "windows" else 64
         if ipv6 is not None:
@@ -867,6 +881,131 @@ class PC(Device):
             self.set_gateway(gateway6)
         if dns:
             self.set_dns(*([dns] if isinstance(dns, str) else dns))
+
+    # --- the operating system ------------------------------------------------
+    @property
+    def os(self) -> str:
+        return self._os
+
+    @os.setter
+    def os(self, name: str) -> None:
+        name = {"mac": "macos", "darwin": "macos"}.get(name, name)
+        if name not in ("linux", "windows", "macos"):
+            raise ConfigurationError(f"os must be 'linux', 'windows' or 'macos', not {name!r}")
+        if getattr(self, "_os", name) != name:  # a different system starts with a fresh disk
+            self._system, self._files = None, None
+        self._os = name
+
+    @property
+    def system(self) -> "System":
+        """The operating system: accounts, services, programs, packages and hardware."""
+        if self._system is None:
+            self._system = System(self)
+        return self._system
+
+    @property
+    def files(self) -> FileSystem:
+        if self._files is None:
+            self._files = FileSystem(self)
+            layout.furnish(self.system, self._files)
+            self.system.packages.show()
+        return self._files
+
+    def restart(self) -> None:
+        """Switch off and on again. It is back after some seconds of simulated time, with the settings that were saved."""
+        if not self.powered:
+            raise ConfigurationError(f"{self.name} is switched off")
+        self.system.note("systemd" if self.os == "linux" else "System", "The system will reboot now!")
+        self.power_off()
+        self.switched_on = True
+        self.boots += 1
+        self.clock.after(STARTUP[self.os], self._come_back)
+
+    def attached(self) -> None:
+        super().attached()
+        if self._system:
+            self._system.wind_cron()
+
+    def _come_back(self) -> None:
+        if self.switched_on:  # and nobody pulled the plug meanwhile
+            self.power_on()
+
+    def _duties_end(self) -> None:
+        super()._duties_end()
+        self.system.halt()
+
+    def power_on(self) -> None:
+        was_on = self.powered
+        super().power_on()
+        if self.powered and not was_on:
+            self.system.boot()
+
+    def shown_name(self, interface: str) -> str:
+        """What people see: "Ethernet" or "Wi-Fi" on Windows and a Mac, and "eth0" on Linux."""
+        port = self.interfaces.get(interface)
+        if self.os == "linux" or port is None or port.point_to_point:
+            return interface
+        if port.wireless:
+            return "Wi-Fi"
+        number = [i.name for i in self.interfaces.values() if not i.wireless and not i.point_to_point].index(interface) + 1
+        return "Ethernet" if number == 1 else f"Ethernet {number}"
+
+    def device_name(self, interface: str) -> str:
+        """What the system itself says: en0 on a Mac, where Wi-Fi comes first."""
+        if self.os != "macos" or interface not in self.interfaces or self.interfaces[interface].point_to_point:
+            return interface
+        cards = sorted((i for i in self.interfaces.values() if not i.point_to_point), key=lambda i: not i.wireless)
+        return f"en{[i.name for i in cards].index(interface)}"
+
+    def engine_name(self, name: str) -> str:
+        if name in self.interfaces or self.os == "linux":
+            return name
+        return next((i for i in self.interfaces if name.lower() in (self.shown_name(i).lower(), self.device_name(i))), name)
+
+    def add_service(self, name: str, title: str = "", **options: Any) -> "Daemon":
+        """A service of your own on this computer, for a game or a lesson. See ``System.add_service``."""
+        return self.system.add_service(name, title, **options)
+
+    # settings changed from Python last, and so do those of most commands. "ip addr add" says otherwise
+    def set_ip(self, interface: str, address: str | None) -> None:
+        super().set_ip(interface, address)
+        self._lasting()
+
+    def add_ip(self, interface: str, address: str) -> None:
+        super().add_ip(interface, address)
+        self._lasting()
+
+    def remove_ip(self, interface: str, address: str) -> None:
+        super().remove_ip(interface, address)
+        self._lasting()
+
+    def add_ip6(self, interface: str, address: str = "auto") -> None:
+        super().add_ip6(interface, address)
+        self._lasting()
+
+    def remove_ip6(self, interface: str, address: str | None = None) -> None:
+        super().remove_ip6(interface, address)
+        self._lasting()
+
+    def add_route(self, network: str, via: str, distance: int = 1) -> None:
+        super().add_route(network, via, distance)
+        self._lasting()
+
+    def remove_route(self, network: str, via: str | None = None) -> None:
+        super().remove_route(network, via)
+        self._lasting()
+
+    def set_gateway(self, gateway: str | None) -> None:
+        super().set_gateway(gateway)
+        self._lasting()
+
+    def set_dns(self, *servers: str) -> None:
+        super().set_dns(*servers)
+        self._lasting()
+
+    def _lasting(self) -> None:
+        if self._system:
+            self._system.changed_for_good()
 
     # --- wireless ------------------------------------------------------------
     @property
@@ -996,8 +1135,11 @@ class CiscoDevice(Device):
         self.discovery = Discovery(self, platform.replace("SIM", style.platform), capabilities, cdp=style.cdp,
                                    lldp=style.lldp)
         self.excluded_dhcp: list[tuple[IPv4Address, IPv4Address]] = []
-        self.startup_config: str | None = None
-        self.shelf = RouterFiles(self)  # both configurations and the flash memory
+        self.startup_config: str | None = None  # in IOS words, whatever the vendor
+        self.startup_text = ""  # the same in Arista's words
+        self.saved_at = 0.0  # when that was, by the clock on the wall
+        self.archive = Archive(self)  # copies of the configuration in flash memory
+        self.shelf: Any = RouterFiles(self)  # both configurations and the flash memory
         self.access_lists: dict[str, AccessList] = {}
         self.access_lists6: dict[str, AccessList6] = {}
         self.ospf: Ospf | None = None
@@ -1077,6 +1219,10 @@ class CiscoDevice(Device):
             if isinstance(iface, Tunnel):
                 iface.check()
 
+    def attached(self) -> None:
+        super().attached()
+        self.archive.started()
+
     def power_off(self) -> None:
         for process in (self.ospf, self.ospf6, self.bgp):
             if process:
@@ -1089,27 +1235,47 @@ class CiscoDevice(Device):
     def reload(self) -> None:
         """Start again, which takes half a minute. Whatever was not saved with "write memory" is lost.
 
-        Only routers and switches with Cisco's or Arista's command line forget. Other devices keep what they have.
+        Only devices with Cisco's or Arista's command line forget. Other devices keep what they have.
         """
         if not self.powered:
             raise ConfigurationError(f"{self.name} is switched off")
         self.power_off()
         self.switched_on = True
-        if self.os in ("ios", "eos") and self.kind in ("router", "switch", "layer3switch"):
+        if self.os in ("ios", "eos") and self.kind in ("router", "switch", "layer3switch", "firewall"):
             self._forget()
         self.boots += 1
         self.clock.after(BOOT, self.power_on)
 
-    def _forget(self) -> None:
+    def start_over(self, commands: str = "", keep: bool = True) -> None:
+        """Start again with nothing configured, and run these commands then. Files stay, unless ``keep`` is False."""
+        self.power_off()
+        self.switched_on, self.startup_config = True, None
+        self._forget(keep)
+        self.boots += 1
+
+        def up() -> None:
+            self.power_on()
+            try:
+                self.configure(commands)
+            except SpectreError as exc:
+                self.journal.add(f"The configuration could not be read: {exc.message}", 3, "SYS-3-CONFIG")
+        self.clock.after(BOOT, up)
+
+    def _forget(self, keep: bool = True) -> None:
         """Become a new device, with the same ports, cables and place, and read the saved configuration."""
         from .lab import reborn
         net, mac, boots, key = self.network, self.base_mac, self.boots, self.logins.key
+        flash, hidden, text, at = self.shelf.flash, self.shelf.hidden, self.startup_text, self.saved_at
+        names, last = self.archive.names, self.archive.last
         cables = {port.name: port.link for port in self.ports}
         kept, feed, startup = {n: getattr(self, n) for n in self.saved_fields}, self.feed, self.startup_config
         net.clock.drop(self)
         reborn(self)
         self.network, self.base_mac, self.boots, self.feed, self.powered = net, mac, boots, feed, False
         self.startup_config, self.logins.key = startup, key
+        if keep:
+            self.shelf.flash, self.shelf.hidden, self.startup_text, self.saved_at = flash, hidden, text, at
+            self.archive.names, self.archive.last = names, last
         for port in self.ports:
             link = port.link = cables[port.name]
             if link:
@@ -1151,6 +1317,16 @@ class CiscoDevice(Device):
         """The whole configuration, as this vendor's own command line shows it."""
         from .terminal import configuration_of
         return configuration_of(self)
+
+    def save_configuration(self) -> None:
+        """What "write memory" does: keep the configuration over a restart. Juniper and MikroTik devices always do."""
+        from .terminal.keeping import keep
+        keep(self)
+
+    @property
+    def saved_text(self) -> str:
+        """The saved configuration as this vendor writes it. Empty when nothing was saved."""
+        return self.startup_text if self.os == "eos" and self.startup_text else self.startup_config or ""
 
     def create_interface(self, name: str) -> Interface:
         """Find an interface, making virtual ones (loopback, VLAN, subinterface) on demand."""

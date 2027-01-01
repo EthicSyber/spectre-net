@@ -59,7 +59,9 @@ Until you set a password, a console stays open and nobody gets in over the netwo
 | Juniper | `set system login user ada class super-user authentication plain-text-password` | `set system services ssh` |
 | MikroTik | `/user add name=ada group=full password=engine` | both are on. `/ip service disable telnet` |
 | Firewall | `username ada password engine privilege 15`, `aaa authentication ssh console LOCAL` | `ssh 10.0.0.0 255.255.255.0 inside` |
-| Linux and Windows PCs | `adduser ada`, `passwd` | `systemctl start ssh` |
+| Linux | `sudo adduser ada`, `passwd` | `sudo systemctl start ssh` |
+| Windows | `net user ada engine /add` | `net start sshd` |
+| Mac | `sudo sysadminctl -addUser ada -password engine` | `sudo systemsetup -setremotelogin on` |
 
 `access-class 10 in` on the lines lets only some addresses knock. After ten quiet minutes a session is closed, and
 `exec-timeout` changes that. A Linux PC can sign in with a key instead of a password: `ssh-keygen`, then
@@ -98,7 +100,7 @@ The accounts on the device only count when no server answers. If a server says n
 ## Start again
 
 `reload` starts a Cisco-style or Arista device again, which takes half a minute, and forgets what `write memory` did not
-save. Before a change that could lock you out, type `reload in 5`. If all went well, `reload cancel`. `device.reload()` does
+save. [Save a configuration](saving.md) has where each vendor keeps it, and how to go back to an older one. Before a change that could lock you out, type `reload in 5`. If all went well, `reload cancel`. `device.reload()` does
 it from Python.
 
 `copy running-config tftp:` keeps a copy on a PC that runs `serve_tftp()`, and `copy tftp: running-config` brings it back.
@@ -131,7 +133,7 @@ with pc.sftp("10.0.0.9", "ada", "engine") as files:
 ```
 
 Routers and switches copy too: `copy running-config scp://ada:engine@10.0.0.9/r1.cfg`, or only `copy running-config scp:`, which
-asks for the rest. `sftp:` and `tftp:` work the same way, and `flash:NAME` is the device's own memory, with `dir`, `more` and
+asks for the rest. `sftp:` and `tftp:` work the same way, and `flash:NAME` is the device's [own memory](saving.md), with `dir`, `more` and
 `delete`. To fetch from a router instead, type `ip scp server enable` there and use an account with privilege 15:
 
 ```

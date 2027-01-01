@@ -79,7 +79,8 @@ def test_openssh_signs_in_to_our_pc_with_a_key(desk):
     pc.serve_ssh({"ada": "engine"})
     real.run("ssh-keygen -q -t ed25519 -N \"\" -f key")
     sh(f"chmod 600 {real.dir}/key")
-    pc.write_file("/home/user/.ssh/authorized_keys", (real.dir / "key.pub").read_text())
+    pc.make_folder("/home/ada/.ssh")
+    pc.write_file("/home/ada/.ssh/authorized_keys", (real.dir / "key.pub").read_text())
     out = real.talk(f"ssh {QUIET} -v -i key -o PasswordAuthentication=no ada@10.0.0.3 hostname")
     assert "\npc\n" in out.replace("\r", "") and "ssh-ed25519" in out, out
     found = re.search(r"Server host key: ssh-ed25519 (SHA256:\S+)", out)

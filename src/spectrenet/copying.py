@@ -1,8 +1,10 @@
 """Copying files to and from other devices over SSH, seen from the device that starts it, and the files of a router."""
 from __future__ import annotations
 
+import base64
 import posixpath
 import re
+from copy import copy
 from typing import TYPE_CHECKING, Any, Callable
 
 from .addresses import IP
@@ -18,31 +20,120 @@ RUNNING, STARTUP, FLASH = "/system/running-config", "/nvram/startup-config", "/f
 
 
 class RouterFiles:
-    """What a router or switch calls files: both configurations, and its flash memory."""
+    """What a router or switch calls files: its configurations, and its flash memory.
+
+    Every vendor keeps them somewhere else. Cisco has the saved configuration in ``nvram:``, Arista in ``flash:`` (which is the folder
+    /mnt/flash), Juniper in /config with the ones before it, and MikroTik in a database that is no file at all.
+    """
 
     def __init__(self, device: "CiscoDevice") -> None:
-        self.device = device
+        self.device, self.user = device, ""
         self.flash = MemoryFiles(256_000_000, "flash:")
-        self.flash.folders_to(FLASH)
+        self.flash.now = lambda: device.wall.time if device.network else 0.0
+        self.hidden: "set[str]" = set()  # what comes with the device, and was deleted
+        for folder in {"junos": ("/config", "/var/home", "/var/tmp", "/var/log", "/var/db/config", "/root"), "routeros": ()}.get(device.os, (FLASH,)):
+            self.flash.folders_to(folder)
+
+    def seen_by(self, user: str) -> "RouterFiles":
+        """The same files for somebody who signed in: on Junos, everybody has a folder of their own."""
+        other = copy(self)
+        other.user = user
+        return other
+
+    @property
+    def home(self) -> str:
+        if self.device.os != "junos":
+            return "/" if self.device.os == "routeros" else FLASH
+        home = f"/var/home/{self.user}" if self.user and self.user != "root" else "/root"
+        self.flash.folders_to(home)
+        return home
 
     def at(self, name: str) -> str:
         """Where "flash:notes", "running-config" and the like are."""
+        os = self.device.os
+        if os in ("junos", "routeros"):
+            return tidy(posixpath.join(self.home, name))
+        if os == "eos":
+            name = re.sub(r"^(file:)?/mnt/flash(/|$)", "flash:", name)
         disk, colon, rest = name.rpartition(":")
         rest = rest.strip("/")
-        if rest in ("running-config", "startup-config") and disk in ("", "system", "nvram"):
+        if rest in ("running-config", "startup-config") and disk in ("", "system", "nvram", "flash" if os == "eos" else ""):
             return RUNNING if rest == "running-config" else STARTUP
         if colon and disk not in ("flash", "flash0", "bootflash", "disk0"):
             return f"/{disk}/{rest}"
         return tidy(f"{FLASH}/{rest.removeprefix('flash/') if name.startswith('/') else rest}")
 
+    # --- what nobody put there ------------------------------------------------------------
+    def _older(self) -> "dict[str, Any]":
+        """Junos: the configurations of the last commits, and when they were replaced."""
+        out = {"/config/juniper.conf.gz": (self.device.front.tree_since, None)}  # type: ignore[attr-defined]
+        for n, (when, tree) in enumerate(self.device.front.history, 1):  # type: ignore[attr-defined]
+            out[f"{'/config' if n < 4 else '/var/db/config'}/juniper.conf.{n}.gz"] = (when, tree)
+        if self.device.front.rescue:  # type: ignore[attr-defined]
+            out["/config/rescue.conf.gz"] = self.device.front.rescue  # type: ignore[attr-defined]
+        return out
+
+    def built_in(self) -> "dict[str, bytes | None]":
+        """Files that come with the device. None for one that is too big to look at."""
+        from .terminal.keeping import IMAGES
+        d = self.device
+        if d.os == "routeros":
+            return {}
+        if d.os == "junos":
+            from .junos import as_text
+            out: "dict[str, bytes | None]" = {"/var/log/messages": "".join(f"{x}\n" for x in d.journal.lines()).encode()}
+            for path, (_, tree) in self._older().items():
+                out[path] = ("\n".join(as_text(tree if tree is not None else d.front.current())) + "\n").encode()  # type: ignore[attr-defined]
+            return out
+        image = IMAGES["asa" if d.kind == "firewall" else d.os]
+        out = {f"{FLASH}/{image}": None}
+        if d.os == "eos":
+            out[f"{FLASH}/boot-config"] = f"SWI=flash:/{image}\n".encode()
+        elif d.kind in ("switch", "layer3switch"):
+            from .terminal.show import vlan
+            out[f"{FLASH}/vlan.dat"] = (vlan(d) + "\n").encode()
+        return {path: data for path, data in out.items() if path not in self.hidden}
+
+    def saved(self) -> "dict[str, Any]":
+        """For the lab file."""
+        flash = self.flash
+        out: "dict[str, Any]" = {}
+        if flash.data:
+            out["data"] = {path: [base64.b64encode(data).decode(), flash.facts_of(path).changed] for path, data in flash.data.items()}
+        folders = sorted(flash.folders - RouterFiles(self.device).flash.folders)
+        if folders:
+            out["folders"] = folders
+        if self.hidden:
+            out["hidden"] = sorted(self.hidden)
+        return out
+
+    def load(self, saved: "dict[str, Any]") -> None:
+        for folder in saved.get("folders", []):
+            self.flash.folders_to(folder)
+        for path, (data, changed) in saved.get("data", {}).items():
+            self.flash.put(path, base64.b64decode(data))
+            self.flash.own(path, changed=changed)
+        self.hidden = set(saved.get("hidden", []))
+
+    def _shown(self, path: str) -> str:
+        """Junos unpacks by itself: juniper.conf and juniper.conf.gz are the same."""
+        return path + ".gz" if self.device.os == "junos" and re.fullmatch(r"/(config|var/db/config)/(juniper|rescue)\.conf(\.\d+)?", path) else path
+
+    # --- what anybody can do ------------------------------------------------------------------
     def get(self, path: str) -> bytes:
         d = self.device
         if path == RUNNING:
-            return (d.running_config + "\n").encode()
+            return (d.configuration + "\n").encode()
         if path == STARTUP:
             if d.startup_config is None:
                 raise NoFileError(f"{path}: No such file or directory")
-            return (d.startup_config + "\n").encode()
+            return (d.saved_text + "\n").encode()
+        path, built_in = self._shown(path), self.built_in()
+        if path in built_in and path not in self.flash.data:
+            data = built_in[path]
+            if data is None:
+                raise FileError(f"{path}: this stands for the operating system, and there is nothing in it to copy")
+            return data
         return self.flash.get(path)
 
     def put(self, path: str, data: bytes) -> None:
@@ -50,9 +141,44 @@ class RouterFiles:
         if path == RUNNING:
             merge(self.device, data.decode("utf-8", "replace"))
         elif path == STARTUP:
-            self.device.startup_config = data.decode("utf-8", "replace").rstrip("\n")
+            from .terminal.keeping import keep_text
+            keep_text(self.device, data.decode("utf-8", "replace").rstrip("\n"))
         else:
+            path = self._shown(path)
+            if self.device.os == "junos" and path in self.built_in():
+                raise FileError(f"{path}: Permission denied")
+            self.hidden.discard(path)
             self.flash.put(path, data)
+
+    def delete(self, path: str) -> None:
+        path = self._shown(path)
+        if path == STARTUP:
+            self.device.startup_config = None
+        elif path in self.flash.data or path in self.flash.folders or path not in self.built_in():
+            self.flash.delete(path)
+        elif self.device.os == "junos":
+            raise FileError(f"{path}: Permission denied")
+        else:
+            self.hidden.add(path)
+
+    def entries(self, path: str) -> "list[Entry]":
+        """What is in a folder."""
+        from .terminal.keeping import SIZES
+        d = self.device
+        if path in ("/system", "/nvram"):
+            place = RUNNING if path == "/system" else STARTUP
+            here = path == "/system" or d.startup_config is not None
+            return [Entry(posixpath.basename(place), False, len(self.get(place)), changed=d.wall.time if path == "/system" else d.saved_at)] if here else []
+        out = {e.name: e for e in self.flash.entries(path)}
+        older = self._older() if d.os == "junos" else {}
+        for name, data in self.built_in().items():
+            above, _, base = name.rpartition("/")
+            if (above or "/") == path and base not in out:
+                out[base] = Entry(base, False, SIZES.get(d.os, 0) if data is None else len(data), changed=d.wall.at(older[name][0]) if name in older else
+                                  d.wall.at(0.0) if data is None else d.wall.time)
+        if d.os == "eos" and path == FLASH and d.startup_config is not None:
+            out["startup-config"] = Entry("startup-config", False, len(self.get(STARTUP)), changed=d.saved_at)
+        return [out[name] for name in sorted(out)]
 
     def read(self, path: str, done: Done) -> None:
         MemoryFiles._now(done, self.get, path)
@@ -64,12 +190,7 @@ class RouterFiles:
         done(None, FileError(f"{path}: Permission denied"))
 
     def list(self, path: str, done: Done) -> None:
-        if path in ("/system", "/nvram"):
-            place = RUNNING if path == "/system" else STARTUP
-            here = path == "/system" or self.device.startup_config is not None
-            done([Entry(posixpath.basename(place), False, len(self.get(place)))] if here else [], None)
-        else:
-            MemoryFiles._now(done, self.flash.entries, path)
+        MemoryFiles._now(done, self.entries, path)
 
 
 class FileSession:

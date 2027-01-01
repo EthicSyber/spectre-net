@@ -255,12 +255,12 @@ def test_linux_computers_with_keys(net):
     t = pc.terminal()
     out = t.run("ssh ann@10.0.0.9\nyes\nsecret\nwhoami\necho boo > note.txt\nexit\nssh-keygen\n\n\n\nssh-copy-id ann@10.0.0.9\nsecret")
     assert "ann@srv:~$ whoami\nann" in out and "Number of key(s) added: 1" in out
-    assert srv.read_file("/home/user/note.txt") == "boo\n"
+    assert srv.read_file("/home/ann/note.txt") == "boo\n"
     assert t.execute("ssh ann@10.0.0.9 cat note.txt") == "boo"  # no password any more
     assert "-----BEGIN OPENSSH PRIVATE KEY-----" in pc.read_file("/home/user/.ssh/id_ed25519")
     out = t.run("ssh ann@10.0.0.9\npasswd\nwrong\npasswd\nsecret\nnew one\nnew one\nexit")
     assert "Authentication token manipulation error" in out and "password updated successfully" in out
-    srv.write_file("/home/user/.ssh/authorized_keys", "")
+    srv.write_file("/home/ann/.ssh/authorized_keys", "")
     srv.ssh("10.0.0.9", "ann", "new one").close()
     again = reloaded(net)
     again["pc1"].ssh("10.0.0.9", "ann", "new one").close()

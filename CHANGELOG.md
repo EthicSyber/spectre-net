@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.16.0
+
+**New**
+
+- [Operating systems](docs/systems.md): computers run a simulated Linux, Windows or macOS (`PC(..., os="macos")`), with a disk, files that belong
+  to somebody, accounts, `sudo`, services, processes, logs, `cron` and a restart. `pc.system` has all of it from Python.
+- A real shell on Linux and Mac: scripts, variables, arrays, loops, functions, pipes, `sed`, `awk`, `find` and about 200 commands. Compared with
+  bash and the GNU tools, script by script.
+- Windows has a command prompt with batch files and PowerShell with objects, and its own `sc`, `net`, `reg`, `icacls`, `netsh` and `winget`.
+- Programs come over the network: `serve_packages`, `apt`, `brew` and `winget`. `nginx` and `apache2` can be installed and serve `/var/www/html`.
+- Network settings live in files, such as `/etc/netplan` and `/etc/hosts`, and count again after a restart.
+- [Saved configurations](docs/saving.md): `dir` for `flash:`, `nvram:` and `system:`, `show file systems`, `show bootvar`, `mkdir`, `rename`, `verify`,
+  `archive`, `show archive config differences` and `configure replace` in Cisco style, and `flash:startup-config` on Arista.
+- Juniper: `load`, `save`, the rescue configuration, `file list`, `file show`, `file copy`, `show system rollback`, `request system zeroize`. MikroTik: `/export file=`, `/import`,
+  `/system backup`, `/system reset-configuration` and `/file`.
+- `save_configuration` and `start_over` on routers and switches, `restart` on computers.
+- The sample lab `systems`, with three challenges on the website.
+
+**Changed**
+
+- Each system only knows its own commands: `ls` is none on Windows, and `ip` is none on a Mac. Linux still takes the Windows names of some.
+- Files that belong to the system need `sudo`, as in `echo "10.0.0.9 box" | sudo tee -a /etc/hosts`. From Python, `write_file` may do everything.
+- Somebody who signs in over SSH has a home folder of their own, such as `/home/ada`, instead of sharing `/home/user`.
+- Files on routers and switches are kept in lab files, and so is what Juniper devices can roll back to.
+- A Cisco-style firewall forgets what was not saved when it is reloaded, like a router.
+- `show system commit` on Juniper starts with the configuration that counts now.
+
 ## 0.15.0
 
 **New**

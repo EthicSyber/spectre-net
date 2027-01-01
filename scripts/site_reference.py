@@ -25,7 +25,8 @@ from spectrenet.junos_schema import SCHEMA, Leaf, Many
 from spectrenet.copying import FileSession
 from spectrenet.remote import RemoteTerminal
 from spectrenet.routeros_menus import MENUS
-from spectrenet.terminal import FirewallTerminal, HostTerminal, Terminal
+from spectrenet.terminal import FirewallTerminal, Terminal
+from spectrenet.terminal.powershell import PowerShell
 
 PACKAGE = Path(spectrenet.__file__).parent
 
@@ -484,20 +485,26 @@ def _vendors() -> list[str]:
 
 
 def commands() -> str:
-    pc, router = spectrenet.PC("pc"), spectrenet.Router("r1")
+    router = spectrenet.Router("r1")
     net = spectrenet.Network()
-    net.add(pc)
     net.add(router)
     firewall = net.add(spectrenet.Firewall("fw"))
     out = ["# Commands", "", "What the terminals understand, generated from the code. On network gear, words can be shortened as "
            "long as they stay unambiguous, and `?` shows what may follow.", "",
            "## At the lab prompt", "", "`spectre-net` and the lab terminal on this site start here, at `lab>`.", "",
            "```text", *HELP.splitlines()[1:], "```", "",
-           "## On PCs and laptops", "", "Both kinds of PC know all of these, and print the way their own system does.", "",
-           "| Command | What it does |", "|---|---|"]
-    terminal = HostTerminal(pc)
-    out += [f"| `{name}` | {text.replace('|', chr(92) + '|')} |" for name, (_, text) in terminal.commands.items()]
-    out += ["", "## On switches, routers and access points", "", "In the style of Cisco IOS, which they use unless told otherwise. Words in `<angle brackets>` are yours to fill in. "
+           "## On computers", "", "Each system knows its own commands. [Linux, Windows and Mac](docs/systems.md) explains them.", ""]
+    for title, os, said in (("Linux", "linux", "Those of Windows at the end are there so that nobody gets stuck."),
+                            ("Windows: the command prompt", "windows", "`powershell` opens the other one."),
+                            ("Mac", "macos", "")):
+        terminal = net.add(spectrenet.PC(os, os=os)).terminal()
+        out += [f"### {title}", "", *([said, ""] if said else []), "| Command | What it does |", "|---|---|"]
+        out += [f"| `{name}` | {text.replace('|', chr(92) + '|')} |" for name, (_, text) in sorted(terminal.commands.items(), key=lambda x: x[0].lower())]
+        out += [""]
+    cmdlets = sorted(n[4:].replace("_", "-") for n in dir(PowerShell) if n.startswith("_do_"))
+    out += ["### Windows: PowerShell", "", "```text", *(", ".join(cmdlets[n:n + 5]) for n in range(0, len(cmdlets), 5)), "```", "",
+            "Programs such as `ping` and `ipconfig` work there too, and so do short names such as `ls`, `cat` and `cd`.", ""]
+    out += ["## On switches, routers and access points", "", "In the style of Cisco IOS, which they use unless told otherwise. Words in `<angle brackets>` are yours to fill in. "
             "Where a command exists only on some devices, they are named beside it.", ""]
     out += _patterns(router.terminal()._every_command(), SHORT)  # type: ignore[attr-defined]
     out += ["## On firewalls", "", "In the style of a Cisco ASA.", ""]

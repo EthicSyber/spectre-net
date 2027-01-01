@@ -34,6 +34,7 @@ def running_config(device: "CiscoDevice", access: bool = True) -> str:
     from . import dhcp6, ipv6, monitoring, routing, vpn, wan, wireless
     lines = ["!", "version 15.2", "!", f"hostname {device.hostname}", "!"]
     lines += who.running(device) if access else []
+    lines += device.archive.running()
     bridge = getattr(device, "bridge", None)
     if device.like == "layer3switch" and device.stack.forwarding:
         lines += ["ip routing", "!"]

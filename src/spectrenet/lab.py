@@ -82,6 +82,14 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
             data["os"], data["style"] = device.os, device.front.saved()
         if device.startup_config is not None:
             data["startup_config"] = device.startup_config
+            data["saved_at"] = device.saved_at
+            if device.startup_text:
+                data["startup_text"] = device.startup_text
+        files = device.shelf.saved()
+        if files:
+            data["files"] = files
+        if device.archive.names:
+            data["archived"] = [device.archive.last, *device.archive.names]
         if device.logins.key:
             data["ssh_key"] = [device.logins.key.bits, device.logins.key.seed.hex()]
         if isinstance(device, WirelessController):
@@ -293,7 +301,10 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
         device.configure(data["config"], saved=True)
         if "os" in data:
             device.front.load(data["style"])
-        device.startup_config = data.get("startup_config")
+        device.startup_config, device.startup_text = data.get("startup_config"), data.get("startup_text", "")
+        device.saved_at = data.get("saved_at", 0.0)
+        device.shelf.load(data.get("files", {}))
+        device.archive.last, *device.archive.names = data.get("archived", [0])
         if "ssh_key" in data:
             device.logins.key = Rsa(int(data["ssh_key"][0]), bytes.fromhex(data["ssh_key"][1]))
         for name, band, *plan in data.get("radios", []):
@@ -330,8 +341,14 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
 
 def reborn(device: CiscoDevice) -> None:
     """Make a device what it was when it was new, but with the ports it has."""
-    extra = {"poe": device.supply.budget} if isinstance(device, Switch) and device.supply else {}
-    type(device).__init__(device, device.name, [p.name for p in device.ports], os=device.os, **extra)
+    blank(device, device)
+
+
+def blank(device: CiscoDevice, like: CiscoDevice) -> None:
+    extra: "dict[str, Any]" = {"poe": like.supply.budget} if isinstance(like, Switch) and like.supply else {}
+    if like.os != "ios":
+        extra["os"] = like.os
+    type(like).__init__(device, like.name, [p.name for p in like.ports], **extra)
 
 
 def save(net: Network, path: "str | Path") -> Path:

@@ -5,7 +5,7 @@ import re
 from base64 import b64decode, b64encode
 from typing import TYPE_CHECKING, Callable
 
-from ..errors import NameNotFoundError, NoFileError, SignInError, SpectreError, TerminalError, DnsError
+from ..errors import NameNotFoundError, SignInError, SpectreError, TerminalError, DnsError
 from ..keys import Ed25519, Reader, fingerprint, kind_of, text
 from ..remote import RemoteTerminal, why
 from .copying import CopyCommands
@@ -13,8 +13,6 @@ from .copying import CopyCommands
 if TYPE_CHECKING:
     from .host import HostTerminal
 
-HOME = "/home/user/.ssh"
-KNOWN, OWN, ALLOWED = f"{HOME}/known_hosts", f"{HOME}/id_ed25519", f"{HOME}/authorized_keys"
 _MARK = b"openssh-key-v1\0"
 
 
@@ -51,20 +49,35 @@ class RemoteCommands:
             "ssh-keygen": (self.keygen, "make a key to sign in with, or forget a host (ssh-keygen -R HOST)"),
             "ssh-copy-id": (self.copy_id, "let your key in on another computer (ssh-copy-id USER@HOST)"),
             **CopyCommands(self).commands(),
-            "passwd": (self.passwd, "set a password for this computer"),
-            "adduser": (self.adduser, "make an account on this computer"),
-            "whoami": (lambda _: self.t.user or "user", "show who you are"),
         }
+
+    @property
+    def home(self) -> str:
+        return f"{self.t.account.home}/.ssh"
+
+    @property
+    def known(self) -> str:
+        return f"{self.home}/known_hosts"
+
+    @property
+    def own(self) -> str:
+        return f"{self.home}/id_ed25519"
 
     def _file(self, path: str) -> str:
         try:
-            return self.d.read_file(path)
-        except NoFileError:
+            return self.t.disk.read(path)
+        except SpectreError:
             return ""
 
-    def _write(self, path: str, content: str) -> None:
-        self.d.files.own.folders_to(HOME)
-        self.d.write_file(path, content)
+    def _write(self, path: str, content: str, mode: int = 0o600) -> None:
+        disk = self.t.disk
+        if not disk.is_folder(self.home):
+            disk.make_folder(self.home)
+            disk.own(self.home, mode=0o700)
+        new = not disk.exists(path)
+        disk.write(path, content)
+        if new:
+            disk.own(path, mode=mode)
 
     # --- ssh ------------------------------------------------------------------------------
     def _where(self, args: "list[str]") -> "tuple[str, str, int, list[str]]":
@@ -84,7 +97,7 @@ class RemoteCommands:
         if not rest:
             raise TerminalError("use: ssh [-p PORT] [USER@]HOST [COMMAND]")
         name, at, host = rest.pop(0).rpartition("@")
-        return user or name or self.t.user or "user", host, port, rest
+        return user or name or self.t.account.name, host, port, rest
 
     def _open(self, args: "list[str]", command: "str | None" = None, subsystem: str = "",
               ) -> "tuple[RemoteTerminal, str]":
@@ -119,22 +132,22 @@ class RemoteCommands:
         t, blob = self.t, session.host_key
         place = host if session.port == 22 else f"[{host}]:{session.port}"
         entry = f"{Reader(blob).text().decode()} {b64encode(blob).decode()}"
-        known = [row.split(None, 1)[1] for row in self._file(KNOWN).splitlines() if row.split()[:1] == [place]]
+        known = [row.split(None, 1)[1] for row in self._file(self.known).splitlines() if row.split()[:1] == [place]]
         if entry in known:
             return self._trusted(session, host, then, use)
         if known:
             session.close()
-            line = [row.split()[0] for row in self._file(KNOWN).splitlines()].index(place) + 1
+            line = [row.split()[0] for row in self._file(self.known).splitlines()].index(place) + 1
             return ("@" * 59 + "\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n" + "@" * 59
                     + "\nSomebody may be listening in, or the host was given a new key.\n"
                     f"The fingerprint for the {session.key_kind} key sent by the remote host is\n{session.fingerprint}.\n"
-                    f"Offending key in {KNOWN}:{line}\n  remove with:\n  ssh-keygen -R \"{place}\"\n"
+                    f"Offending key in {self.t.shown(self.known)}:{line}\n  remove with:\n  ssh-keygen -R \"{place}\"\n"
                     "Host key verification failed.")
 
         def answer(word: str) -> str:
             word = word.strip()
             if word.lower() == "yes" or word == session.fingerprint:
-                self._write(KNOWN, self._file(KNOWN) + f"{place} {entry}\n")
+                self._write(self.known, self._file(self.known) + f"{place} {entry}\n")
                 said = f"Warning: Permanently added '{place}' ({session.key_kind}) to the list of known hosts."
                 more = self._trusted(session, host, then, use)
                 return said + ("\n" + more if more else "")
@@ -177,7 +190,7 @@ class RemoteCommands:
 
         try:
             good = session.trust()
-            own = self._file(OWN)
+            own = self._file(self.own)
             if not good and own:
                 good = session.prove(read_private(own))
         except SpectreError as exc:
@@ -194,35 +207,35 @@ class RemoteCommands:
     def keygen(self, args: "list[str]") -> str:
         if "-R" in args:
             name = args[args.index("-R") + 1:][:1]
-            rows = self._file(KNOWN).splitlines()
+            rows = self._file(self.known).splitlines()
             left = [row for row in rows if row.split()[:1] != name]
             if not name or len(left) == len(rows):
-                return f"Host {(name or [''])[0]} not found in {KNOWN}"
-            self._write(KNOWN, "".join(row + "\n" for row in left))
-            return f"# Host {name[0]} found: line {rows.index(next(r for r in rows if r not in left)) + 1}\n{KNOWN} updated."
+                return f"Host {(name or [''])[0]} not found in {self.t.shown(self.known)}"
+            self._write(self.known, "".join(row + "\n" for row in left))
+            return f"# Host {name[0]} found: line {rows.index(next(r for r in rows if r not in left)) + 1}\n{self.t.shown(self.known)} updated."
         if "-l" in args:
-            blob = b64decode((self._file(OWN + ".pub").split() + ["", ""])[1])
-            return f"256 {fingerprint(blob)} user@{self.d.hostname} ({kind_of(blob)})" if blob else f"{OWN}.pub: No such file or directory"
+            blob = b64decode((self._file(self.own + ".pub").split() + ["", ""])[1])
+            return f"256 {fingerprint(blob)} {self.t.account.name}@{self.d.hostname} ({kind_of(blob)})" if blob else f"{self.t.shown(self.own)}.pub: No such file or directory"
         if "-t" in args and args[args.index("-t") + 1:][:1] != ["ed25519"]:
             raise TerminalError("only ed25519 keys can be made here: ssh-keygen -t ed25519")
 
         def make() -> str:
-            key, note = Ed25519(self.d.clock.random.randbytes(32)), f"user@{self.d.hostname}"
-            self._write(OWN, private_file(key, note))
-            self._write(OWN + ".pub", f"ssh-ed25519 {b64encode(key.blob).decode()} {note}\n")
-            return (f"Your identification has been saved in {OWN}\nYour public key has been saved in {OWN}.pub\n"
+            key, note = Ed25519(self.d.clock.random.randbytes(32)), f"{self.t.account.name}@{self.d.hostname}"
+            self._write(self.own, private_file(key, note))
+            self._write(self.own + ".pub", f"ssh-ed25519 {b64encode(key.blob).decode()} {note}\n", 0o644)
+            return (f"Your identification has been saved in {self.t.shown(self.own)}\nYour public key has been saved in {self.t.shown(self.own)}.pub\n"
                     f"The key fingerprint is:\n{fingerprint(key.blob)} {note}")
 
-        if self._file(OWN):
+        if self._file(self.own):
             self.t._ask("Overwrite (y/n)? ", lambda word: make() if word.strip().lower() in ("y", "yes") else "")
-            return f"Generating public/private ed25519 key pair.\n{OWN} already exists."
+            return f"Generating public/private ed25519 key pair.\n{self.t.shown(self.own)} already exists."
         return "Generating public/private ed25519 key pair.\n" + make()
 
     def copy_id(self, args: "list[str]") -> str:
-        own = self._file(OWN + ".pub").strip()
+        own = self._file(self.own + ".pub").strip()
         if not own:
             raise TerminalError("ERROR: No identities found. Make a key first: ssh-keygen")
-        return self.ssh(args, f"echo {own} >> ~/.ssh/authorized_keys", lambda out: out or "Number of key(s) added: 1")
+        return self.ssh(args, f"mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo {own} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys", lambda out: out or "Number of key(s) added: 1")
 
     # --- telnet -----------------------------------------------------------------------------
     def telnet(self, args: "list[str]") -> str:
@@ -242,37 +255,3 @@ class RemoteCommands:
             return f"Trying {ip}...\ntelnet: Unable to connect to remote host: {why(exc)}"
         out = self.t._visit(session, "\nConnection to host lost." if windows else "Connection closed by foreign host.")
         return out if windows else f"Trying {ip}...\nConnected to {host}.\nEscape character is '^]'." + f"\n{out}" * bool(out)
-
-    # --- accounts -----------------------------------------------------------------------------
-    def _new_password(self, name: str, done: str) -> str:
-        def again(first: str, second: str) -> str:
-            if first != second or not first:
-                return "Sorry, passwords do not match.\npasswd: password unchanged" if first else "No password has been supplied."
-            self.d.add_user(name, first)
-            return done
-        self.t._ask("New password: ", lambda first: self.t._ask(
-            "Retype new password: ", lambda second: again(first, second), True), True)
-        return ""
-
-    def passwd(self, args: "list[str]") -> str:
-        name = args[0] if args else self.t.user or "user"
-        if name != "user" and name not in self.d.logins.names:
-            raise TerminalError(f"user '{name}' does not exist")
-        done = "passwd: password updated successfully"
-        if name not in self.d.logins.names:
-            return self._new_password(name, done)
-
-        def known(word: str) -> str:
-            if not self.d.logins.knows(name, word):
-                return "passwd: Authentication token manipulation error\npasswd: password unchanged"
-            return self._new_password(name, done)
-        self.t._ask("Current password: ", known, True)
-        return f"Changing password for {name}."
-
-    def adduser(self, args: "list[str]") -> str:
-        if len(args) != 1 or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", args[0]):
-            raise TerminalError("use: adduser NAME")
-        if args[0] == "user" or args[0] in self.d.logins.names:
-            raise TerminalError(f"The user '{args[0]}' already exists.")
-        self._new_password(args[0], "passwd: password updated successfully")
-        return f"info: Adding user '{args[0]}' ..."

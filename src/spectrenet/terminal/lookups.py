@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..addresses import IP, is_any, to_any
 from ..bind import NamedConfError, read_named_conf, show_conf
-from ..errors import ServiceError, SpectreError, TerminalError
+from ..errors import NameNotFoundError, ServiceError, SpectreError, TerminalError
 from ..packets.dns import NOERROR, NXDOMAIN, QUESTIONS, TYPE_NAMES, DnsMessage, DnsQuestion, DnsRecord, dotted
 from ..services.dns import reverse_name
 from ..services.recursion import EDNS, Exchange, Reply, ZoneFetch
@@ -693,7 +693,7 @@ class LookupCommands:
             self.t.status = 1
             return f"open: {main}: {exc.message}"
 
-    def _checked(self, name: str, file: str, read: "Callable[[str], str | None]", strict: bool = False) -> "tuple[str, bool]":
+    def _checked(self, name: str, file: str, read: "Callable[[str], str | None]", strict: bool = False, mode: str = "local-sibling") -> "tuple[str, bool]":
         label = f"zone {clean(name) or '.'}/IN"
         try:
             text = read(file)
@@ -704,17 +704,42 @@ class LookupCommands:
         zone = Zone(name)
         try:
             zone.records, notes = read_zone(text, name, file, read)
-            notes += check_zone(zone, file, strict)
+            notes += check_zone(zone, file, strict, self._outside if mode.startswith("full") else None, not mode.endswith("sibling"))
         except ZoneFileError as exc:
             return "\n".join(exc.lines), False
         self._zone = zone
         return "\n".join([*notes, f"{label}: loaded serial {zone.serial}"]), True
 
+    def _outside(self, name: str) -> "tuple[list[str], str]":
+        """The addresses of a computer and its real name, as this computer finds them."""
+        resolver = self.d.resolver
+        known = [str(table[name]) for table in (resolver.hosts, resolver.hosts6) if name in table]
+        if known:
+            return known, name
+        found, real = [], name
+        for type in ("A", "AAAA"):
+            for record in self.d.query(name, type):
+                if record.type == type:
+                    found.append(record.value)
+                elif record.type == "CNAME" and record.name == real:
+                    real = record.value
+        if not found:
+            raise NameNotFoundError(f"{name} has no address", name=name)
+        return found, real
+
     def checkzone(self, args: "list[str]") -> str:
+        mode = "full"
+        if "-i" in args[:-1]:
+            at = args.index("-i")
+            mode, args = args[at + 1], args[:at] + args[at + 2:]
+            if mode == "none":
+                raise self.t.plain("-i none is not simulated", 1)
+            if mode not in ("full", "full-sibling", "local", "local-sibling"):
+                raise self.t.plain(f"invalid argument to -i: {mode}", 1)
         names = [a for a in args if not a.startswith("-")]
         if len(names) != 2:
-            raise self.t.plain("usage: named-checkzone [-D] [-q] ZONE FILE", 1)
-        text, fine = self._checked(names[0], names[1], self._reader())
+            raise self.t.plain("usage: named-checkzone [-D] [-q] [-i full|local] ZONE FILE", 1)
+        text, fine = self._checked(names[0], names[1], self._reader(), mode=mode)
         if not fine:
             self.t.status = 1
             return "" if "-q" in args else text

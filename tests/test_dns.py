@@ -238,3 +238,21 @@ def test_the_lab_has_a_secret_and_a_mistake():
     assert "SERVFAIL" in ada("dig www.shop.test") and "found the way" in ada("curl http://www.office.test/")
     log = net["resolver"].terminal().execute("grep badname /var/log/named/query.log")
     assert log.count("10.0.0.") >= 2 and str(next(iter(net["kiosk"].interfaces.values())).ip) in log
+
+
+def test_checkzone_looks_outside_the_zone():
+    net = Network()
+    pc, dns = net.add(PC("pc", "10.0.0.2/24", dns="10.0.0.1")), net.add(PC("dns", "10.0.0.1/24"))
+    net.connect(pc, dns)
+    dns.serve_dns().add_zone("example.net", {"here": "10.9.9.9"}).add("nick", "here", "CNAME")
+    pc.system.packages.add("bind9-utils")
+    shell = pc.terminal().execute
+    shell("cat > zone <<'X'\n$TTL 1h\n@ IN SOA ns1 h 1 1 1 1 1\n IN NS ns1\n IN MX 1 here.example.net.\n IN MX 2 gone.example.net.\n IN MX 3 nick.example.net.\nns1 IN A 10.0.0.1\n"
+          "branch IN NS ns.branch\nX")
+    label = "zone office.test/IN: "
+    glue = f"{label}branch.office.test/NS 'ns.branch.office.test' has no REQUIRED GLUE address records (A or AAAA)"
+    assert shell("named-checkzone office.test zone").splitlines() == [
+        f"{label}office.test/MX 'gone.example.net' (out of zone) has no addresses records (A or AAAA)",
+        f"{label}office.test/MX 'nick.example.net' (out of zone) is a CNAME 'here.example.net' (illegal)", glue,
+        f"{label}getaddrinfo(ns.branch.office.test) failed: Temporary failure in name resolution", f"{label}loaded serial 1", "OK"]
+    assert shell("named-checkzone -i local office.test zone").splitlines() == [glue, f"{label}loaded serial 1", "OK"]

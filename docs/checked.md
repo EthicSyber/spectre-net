@@ -35,7 +35,7 @@ The comparison ran on Ubuntu 24.04 on 31 December 2026 and 1 January 2027, with 
 | DHCP | dnsmasq 2.91 and ISC dhclient | our PCs with a real server, a real client with our server |
 | DNS servers | BIND 9.18, dnsmasq | the same files on both sides, zones copied both ways, notices of changes, names found from the root down through each other's servers |
 | DNS tools | dig, host, nslookup, rndc | 70 commands, line by line, and the log of questions they leave behind |
-| Zone files and `named.conf` | named-checkzone, named-checkconf | 24 files, most with a mistake in them: the same verdict in the same words |
+| Zone files and `named.conf` | named-checkzone, named-checkconf | 26 files, most with a mistake in them: the same verdict in the same words, also about computers outside the zone |
 | Time (NTP) | chrony 4.5 | server and client |
 | Logs (syslog) and SNMP | rsyslog, Net-SNMP | reading, walking and setting values, versions 1 and 2c |
 | Company Wi-Fi logins (RADIUS, EAP-pwd) | FreeRADIUS 3.2, eapol_test 2.10 | right and wrong passwords, from both sides |
@@ -98,8 +98,7 @@ These differences were found this way and are fixed. A test keeps each of them f
 * `nmap` has its own idea of which 1000 ports are usual, because its list may not be copied, and it cannot guess operating systems,
   ask for versions or run scripts.
 * `dig` shows names in small letters only and leaves out the reason that BIND adds to some refusals (EDE). `named-checkconf -p` keeps the order of the
-  file, where the real one sorts it. A whole zone takes a few bytes less than from BIND.
-* `named-checkzone` does not look names outside the zone up.
+  file, where the real one sorts it. `named-checkzone -i none` is not there. A whole zone takes a few bytes less than from BIND.
 * The DNS server of Windows, its PowerShell commands, `dns.log`, `nslookup` on Windows and `ip dns server` on Cisco are written from knowledge, not compared.
 * `virsh net-dhcp-leases` forgets the leases when a lab is opened again.
 * `netstat` leaves out the sockets inside the computer, `route print` the IPv6 half, and `arp -a` on Windows the fixed

@@ -3,6 +3,7 @@ import difflib
 import re
 import shutil
 import time
+from ipaddress import IPv4Address
 from pathlib import Path
 
 import pytest
@@ -139,7 +140,7 @@ def plain(text):
     """Take out times, numbers that are drawn, and the order of records that take turns."""
     for old, new in ((r"id: \d+", "id: N"), (r"DiG \S+", "DiG V"), (r"\d+ (msec|ms)\b", r"T \1"), (r"COOKIE: [0-9a-f]+", "COOKIE: C"), (r"WHEN: .*", "WHEN"),
                      (r"@0x[0-9a-f]+", "@H"), (r"#(?!53\b)\d+", "#P"), (r"(?m)^\d\d-\w{3}-\d{4} [\d:.]+", "DATE"), (r"query\.c:\d+", "query.c:N"), ("WWW", "www"), (r"bytes \d+\)", "bytes N)"),
-                     (r".*getaddrinfo\(.*\n", "")):
+                     ):
         text = re.sub(old, new, text)
     blocks = re.split(r"(\n\s*\n)", text)
     return "\n".join("\n".join(sorted(b.splitlines())) if "SECTION" in b or "\tIN\t" in b or " mail" in b or "nameserver =" in b or "name server" in b or "XFR" in b else b for b in blocks).strip()
@@ -260,7 +261,89 @@ def test_mistakes_in_files_are_found_in_the_same_words(live, folder):
     shell(f"cat > {FOLDER}/db.10.0.0 <<'END'\n{BACK}END")
     commands += [f"cd {FOLDER}; named-checkconf -z conf.fine; echo $?", f"cd {FOLDER}; named-checkconf nofile; echo $?", f"cd {FOLDER}; named-checkzone office.test nofile; echo $?",
                  f"cd {FOLDER}; named-checkzone -D office.test db.office"]
-    differences("\n".join(commands), shell, lambda c: host.run(c, check=False))
+    # without a DNS server on both sides: a computer on GitHub finds one even from in here
+    differences("\n".join(commands), shell, lambda c: host.run(lonely(c), check=False))
+
+
+def lonely(command, server="127.0.0.1"):
+    """The same command, where only this DNS server is known. Every command has files of its own to mount."""
+    settings = f"for f in resolv.conf nsswitch.conf; do mount --bind $PWD/$f $(readlink -f /etc/$f); done"
+    return f'printf "nameserver {server}\\n" > resolv.conf; printf "passwd: files\\nhosts: files dns\\n" > nsswitch.conf; {settings}; {command}'
+
+
+# names of other zones, and parts that are given away
+ELSEWHERE = '''$TTL 1h
+@ IN SOA ns1 h 1 1 1 1 1
+  IN NS ns1
+  IN NS gone.example.net.
+  IN MX 10 gone.example.net.
+  IN MX 10 nick.example.net.
+  IN MX 10 six.example.net.
+  IN MX 10 text.example.net.
+  IN MX 10 mail.unknown.test.
+ns1 IN A 10.0.0.1
+aa IN MX 10 gone2.example.net.
+b2 IN NS ns.branch
+b3 IN NS nope.b3
+b4 IN NS nobody
+b5 IN NS alias
+b6 IN NS nick.example.net.
+b7 IN NS nick2.example.net.
+c IN SRV 1 1 1 nick2.example.net.
+d IN MX 1 nick2.example.net.
+e IN MX 1 nick2.example.net.
+alias IN CNAME ns1
+branch IN NS ns.branch
+branch IN NS same.branch
+branch IN NS lost.branch
+branch IN NS nick.branch
+b8 IN NS nick.branch
+branch IN NS here.example.net.
+ns.branch IN A 10.0.0.5
+same.branch IN A 10.0.0.5
+zz IN MX 10 gone.example.net.
+zz IN MX 10 gone2.example.net.
+zz IN MX 10 x.branch
+_s._tcp IN SRV 1 1 1 gone3.example.net.
+_s._tcp IN SRV 1 1 1 nick.example.net.
+'''
+
+
+@pytest.mark.needs("named-checkzone", "named-checkconf")
+def test_computers_outside_a_zone_are_looked_up(live, folder):
+    def serve(pc):
+        server = pc.serve_dns()
+        zone = server.add_zone("example.net", {"here": "10.9.9.9", "six": "2001:db8::1"})
+        zone.add("nick", "here", "CNAME")
+        zone.add("nick2", "here", "CNAME")
+        zone.add("text", "hello", "TXT")
+        server.add_zone("branch.office.test", {"ns": "10.0.0.99", "same": "10.0.0.5"}).add("nick", "ns", "CNAME")
+        return pc
+    host = live.host("files")
+    live.wire(serve(live.add(PC("dns", "10.0.0.1/24"))), host, address="10.0.0.2/24")
+    net = Network()
+    pc = net.add(PC("names", "10.0.0.2/24", dns="10.0.0.1"))
+    net.connect(serve(net.add(PC("dns", "10.0.0.1/24"))), pc)
+    pc.system.packages.add("bind9-utils")
+    shell = pc.terminal().execute
+    shell("sudo su")
+    shell(f"mkdir -p {FOLDER}")
+    conf = f'zone "office.test" {{ type primary; file "{FOLDER}/zone"; }};\n'
+    for name, text in {"zone": ELSEWHERE, "zone2": OFFICE, "conf": conf}.items():
+        (folder / name).write_text(text)
+        shell(f"cat > {FOLDER}/{name} <<'END'\n{text}END")
+    commands = f"""named-checkzone office.test {FOLDER}/zone; echo $?
+named-checkzone office.test {FOLDER}/zone2; echo $?
+named-checkzone -i local office.test {FOLDER}/zone; echo $?
+named-checkzone -i full-sibling office.test {FOLDER}/zone; echo $?
+named-checkzone -i local-sibling office.test {FOLDER}/zone; echo $?
+named-checkconf -z {FOLDER}/conf; echo $?"""
+
+    def in_any_order(run):  # of the records of one name
+        return lambda command: "\n".join(sorted(run(command).splitlines()))
+    for server in ("127.0.0.1", "10.0.0.1"):  # in this order, as ours remembers answers
+        pc.resolver.servers = [IPv4Address(server)] if server != "127.0.0.1" else []
+        differences(commands, in_any_order(shell), in_any_order(lambda c: host.talk(lonely(c, server))))
 
 
 SMALL = (CONTROL.replace("{", "{{").replace("}", "}}") + 'options {{ directory "' + FOLDER + '"; listen-on {{ any; }}; listen-on-v6 {{ none; }}; dnssec-validation no; pid-file none; session-keyfile none; '

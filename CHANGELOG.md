@@ -19,6 +19,8 @@
 **Fixed**
 
 - The shell took `{a,b}` apart inside quotes when they began in the middle of a word, and did not expand braces inside braces.
+- `named-checkzone` looks up computers outside the zone, as the real one does, and says so when they have no address. It also compares the addresses of name
+  servers in parts that were given away, and knows `-i`.
 - `curl -m` is obeyed, and `curl -s` keeps quiet about failures.
 
 

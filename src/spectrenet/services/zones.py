@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from ..addresses import is_any, to_any, to_network, to_network6
-from ..errors import ConfigurationError, SpectreError
+from ..errors import ConfigurationError, DnsError, NameNotFoundError, SpectreError
 from ..packets.dns import NOERROR, NXDOMAIN, TYPES, DnsRecord, dotted
 
 if TYPE_CHECKING:
@@ -523,8 +523,13 @@ def read_zone(text: str, zone: str, file: str = "text", include: "Callable[[str]
     return reader.records, reader.notes
 
 
-def check_zone(zone: Zone, file: str, strict: bool = False) -> "list[str]":
-    """What is wrong with a zone as a whole. Raises ZoneFileError when it cannot be used, and returns remarks otherwise."""
+def check_zone(zone: Zone, file: str, strict: bool = False, look_up: "Callable[[str], tuple[list[str], str]] | None" = None,
+               siblings: bool = False) -> "list[str]":
+    """What is wrong with a zone as a whole. Raises ZoneFileError when it cannot be used, and returns remarks otherwise.
+
+    ``look_up`` finds the addresses and the real name of a computer outside the zone. Without it, such names are not checked.
+    ``siblings`` also wants the addresses of name servers that belong to another part that was given away.
+    """
     name, errors, notes = zone.title, [], []
     soas = zone.at(zone.name, "SOA")
     if len(soas) != 1:
@@ -541,12 +546,46 @@ def check_zone(zone: Zone, file: str, strict: bool = False) -> "list[str]":
             problems.append(f"zone {name}/IN: {owner}{label} '{target}' is a CNAME (illegal)")
         elif not found.answers and not zone.find(target, "AAAA").answers:
             problems.append(f"zone {name}/IN: {owner}{label} '{target}' has no address records (A or AAAA)")
+
+    said: "set[tuple[str, str]]" = set()
+
+    def once(kind: str, target: str, *lines: str) -> None:
+        if lines and (kind, target) not in said:
+            said.add((kind, target))
+            notes.extend(f"zone {name}/IN: {line}" for line in lines)
+
+    def outside(record: DnsRecord, target: str) -> None:
+        """Check a name that this zone does not decide about: one of another zone, or of a part that it has given away."""
+        inside = below(target, zone.name)
+        if not zone.find(target, "A").away if inside else record.type == "NS":
+            return
+        what = f"{record.name}/{record.type} '{target}'"
+        glue = {r.value: r.type for type in ("A", "AAAA") for r in zone.at(target, type)}
+        if record.type == "NS" and not glue:
+            needed = below(target, record.name)
+            if not needed and not siblings:
+                return
+            notes.append(f"zone {name}/IN: {what} has no {'REQUIRED' if needed else 'SIBLING'} GLUE address records (A or AAAA)")
+        if not look_up:
+            return
+        try:
+            addresses, real = look_up(target)
+        except NameNotFoundError:
+            return once("nothing", target, f"{what} (out of zone) has no addresses records (A or AAAA)")
+        except DnsError:
+            return once("failed", target, f"getaddrinfo({target}) failed: Temporary failure in name resolution")
+        if real != target:
+            once(record.type, target, f"{what} (out of zone) is a CNAME '{real}' (illegal)")
+        if record.type == "NS":
+            once("extra", target, *(f"{what} extra GLUE {type} record ({value})" for value, type in glue.items() if value not in addresses))
+            once("missing", target, *(f"{what} missing GLUE {'AAAA' if ':' in a else 'A'} record ({a})" for a in addresses if a not in glue))
     if soas:
         for record in servers:
             address_of("", "NS", record.value, errors)
-        for record in zone.records:
-            if record.type in ("MX", "SRV") and record.value.split()[-1] != ".":
+        for record in sorted(zone.records, key=lambda r: r.name.split(".")[::-1]):
+            if record.type in ("MX", "SRV", "NS") and record.value.split()[-1] != "." and (record.type != "NS" or record.name != zone.name):
                 address_of(f"{record.name}/", record.type, record.value.split()[-1], notes)
+                outside(record, record.value.split()[-1])
             elif record.type in ("A", "AAAA") and not re.fullmatch(r"(\*\.)?[a-z0-9.-]*", record.name):
                 if strict:
                     raise ZoneFileError("bad owner name (check-names)", zone=name, lines=[

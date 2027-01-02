@@ -30,7 +30,7 @@ WINDOWS = (("SYSTEM", 18, "SYSTEM", "/C:/Windows/System32/config/systemprofile",
            ("Guest", 501, "None", "", "", "Built-in account for guest access to the computer/domain"))
 GROUPS = {
     "linux": {"root": 0, "daemon": 1, "adm": 4, "sudo": 27, "www-data": 33, "shadow": 42, "users": 100, "nogroup": 65534,
-              "systemd-network": 998, "systemd-resolve": 991, "messagebus": 101, "syslog": 102, "_chrony": 104, "docker": 988},
+              "systemd-network": 998, "systemd-resolve": 991, "messagebus": 101, "syslog": 102, "_chrony": 104, "docker": 988, "kvm": 993},
     "macos": {"wheel": 0, "daemon": 1, "staff": 20, "admin": 80, "everyone": 12, "nobody": -2, "_mdnsresponder": 65},
     "windows": {"Administrators": 544, "Users": 545, "Guests": 546, "Remote Desktop Users": 555, "Backup Operators": 551,
                 "SYSTEM": 18, "None": 513},

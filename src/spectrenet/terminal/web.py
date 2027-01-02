@@ -11,6 +11,7 @@ from ..errors import (CertificateError, ConfigurationError, DnsError, NetworkErr
                       TcpTimeoutError, TcpUnreachableError, TerminalError, TlsError, TransportError)
 from ..packets.http import HTTP_PORT, HTTPS_PORT, HttpMessage, is_secure, split_url
 from ..tls import SUITE_NAME
+from ..files import claimed
 from ..layout import CERTIFICATES as LOCAL
 
 if TYPE_CHECKING:
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
 
 LONG = {"--proxy": "-x", "--cookie": "-b", "--cookie-jar": "-c", "--header": "-H", "--data": "-d", "--request": "-X",
         "--output": "-o", "--head": "-I", "--include": "-i", "--insecure": "-k", "--verbose": "-v", "--silent": "-s",
-        "--show-error": "-S", "--max-time": "-m"}
+        "--show-error": "-S", "--max-time": "-m", "--connect-timeout": "-~"}
 MORE = """
 More details here: https://curl.se/docs/sslcerts.html
 
@@ -46,11 +47,19 @@ class WebCommands:
 
     def commands(self) -> "dict[str, tuple[Callable[[list[str]], str], str]]":
         return {
-            "curl": (self.curl, "fetch a web page (-i headers, -v details, -k any certificate, -x proxy, -o file)"),
+            "curl": (self._curl, "fetch a web page (-i headers, -v details, -k any certificate, -x proxy, -o file)"),
             "wget": (self.wget, "save a web page in a file (-O file, -q quiet, --no-check-certificate)"),
             "update-ca-certificates": (self.update, f"believe the certificates in {LOCAL}"),
             "certutil": (self.certutil, "the same, Windows style (certutil -addstore Root FILE)"),
         }
+
+    def _curl(self, args: "list[str]") -> str:
+        out = self.curl(args)
+        short = "".join(a[1:] for a in args if re.fullmatch("-[a-zA-Z]+", a))
+        quiet = ("s" in short or "--silent" in args) and "S" not in short and "--show-error" not in args and "v" not in short
+        if quiet and (failed := re.match(r"curl: \((\d+)\)", out)):
+            raise self.t.plain("", int(failed[1]))
+        return out
 
     def curl(self, args: "list[str]") -> str:
         options: "dict[str, list[str]]" = {}
@@ -60,10 +69,10 @@ class WebCommands:
             arg = LONG.get(arg, arg)
             if arg == "--cacert":
                 options.setdefault(arg, []).append(queue.pop(0) if queue else "")
-            elif re.fullmatch("-[a-zA-Z]*[xbcHdXom]", arg):
+            elif re.fullmatch("-[a-zA-Z]*[xbcHdXom~]", arg):
                 flags, arg = flags + arg[1:-1], "-" + arg[-1]
                 if not queue:
-                    return f"curl: option {arg}: requires parameter"
+                    return f"curl: option {'--connect-timeout' if arg == '-~' else arg}: requires parameter"
                 options.setdefault(arg[1], []).append(queue.pop(0))
             elif arg.startswith("-"):
                 flags += arg.lstrip("-") if not arg.startswith("--") else ""
@@ -103,6 +112,12 @@ class WebCommands:
             if not also:
                 return f"curl: (77) error setting certificate file: {name}"
         loud = "v" in flags
+        limits: "dict[str, float | None]" = {}
+        for name in "m~":
+            text = options.get(name, ["0"])[-1]
+            if not re.fullmatch(r"\d+(\.\d*)?|\.\d+", text):
+                return f"curl: option {'--max-time' if name == 'm' else '--connect-timeout'}: expected a proper numerical parameter"
+            limits[name] = float(text) or None
 
         def told(text: str, certificate: "Certificate | None" = None, answer: "HttpMessage | None" = None) -> str:
             return self._verbose(parts, method, headers, certificate, answer, is_secure(url), text) if loud else text
@@ -112,7 +127,7 @@ class WebCommands:
 
         try:
             answer = self.d.http_request(url, method, body, headers=headers, proxy=options.get("x", [None])[-1],
-                                         verify="k" not in flags, trust=also)
+                                         verify="k" not in flags, trust=also, timeout=limits["m"] or 300.0, connect_timeout=limits["~"])
         except CertificateError as exc:
             return told(self._untrusted(exc, host), exc.details["certificate"])
         except TlsError as exc:
@@ -131,6 +146,8 @@ class WebCommands:
         except (TransportError, NetworkError) as exc:
             if isinstance(exc, (TcpTimeoutError, TcpUnreachableError, NetworkError)):
                 number = 28 if isinstance(exc, TcpTimeoutError) else 7
+                if number == 28 and any(limit and since() >= limit * 1000 for limit in limits.values()):
+                    return f"curl: (28) Connection timed out after {since()} milliseconds"
                 return (f"curl: ({number}) Failed to connect to {host.strip('[]')} port {port} after {since()} ms: "
                         + ("Connection timed out" if number == 28 else "Couldn't connect to server"))
             return f"curl: (52) {exc.message}"
@@ -140,8 +157,8 @@ class WebCommands:
             if rows:
                 self.write(options["c"][-1], "".join(f"{host}\tFALSE\t/\tFALSE\t0\t{k}\t{v}\n" for k, _, v in rows))
         text = answer.body.decode("utf-8", "replace")
-        if "o" in options:
-            self.write(options["o"][-1], text)
+        if "o" in options or "O" in flags:
+            self._keep(options["o"][-1] if "o" in options else path.partition("?")[0].rpartition("/")[2], answer.body)
             text = ""
         if "i" in flags or "I" in flags:
             head = "\n".join([answer.start, *(f"{k}: {v}" for k, v in answer.headers)])
@@ -285,7 +302,8 @@ class WebCommands:
         out += [trying + "connected.", f"{'Proxy' if where != bare and not is_secure(url) else 'HTTP'} request sent, awaiting response... {said}"]
         if answer.status >= 400:
             return end(f"{now()} ERROR {answer.status}: {said.partition(' ')[2]}.")
-        size, took = len(answer.body), max(self.d.clock.now - begun, 1e-6)
+        self._wait_for(answer.body)
+        size, took = claimed(answer.body)[0], max(self.d.clock.now - begun, 1e-6)
         text = answer.body.decode("utf-8", "replace")
         name = target or path.partition("?")[0].rpartition("/")[2] or "index.html"
         if name == "-":
@@ -295,10 +313,20 @@ class WebCommands:
         while not target and self._there(free):
             number += 1
             free = f"{name}.{number}"
-        self.write(free, text)
+        self.t.disk.write_bytes(free, answer.body)
         return end(f"Length: {size}{_short(size)}" + f" [{kind}]" * bool(kind), f"Saving to: '{free}'", "",
                    f"{free[:20]:<20}100%[===================>] {_units(size):>7}  --.-KB/s    in {_took(took)}", "",
                    f"{now()} ({_speed(size / took)}) - '{free}' saved [{size}/{size}]")
+
+    def _wait_for(self, body: bytes) -> None:
+        """An image that stands for a much longer one takes as long as that would."""
+        more = claimed(body)[0] - len(body)
+        if more > 0:
+            self.d.clock.run(more / 1.1e8)
+
+    def _keep(self, name: str, body: bytes) -> None:
+        self._wait_for(body)
+        self.t.disk.write_bytes(name, body)
 
     def _there(self, name: str) -> bool:
         try:

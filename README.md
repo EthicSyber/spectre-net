@@ -37,6 +37,8 @@ spectre-net world                    # five cities on one internet, with modems,
 spectre-net vendors                  # Cisco, Juniper, Arista and MikroTik in one network, each with its own command line
 spectre-net systems                  # a Linux PC, a Windows PC, a Mac and two servers, with files, programs and services of their own
 spectre-net dns                      # root servers, zones, a backup server and a DNS log with a secret in it
+spectre-net virtual                  # virtual machines on Linux, Windows and a Mac, set up from the command line
+spectre-net cloud                    # a shop on rented computers in a cloud, and the command "aws"
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
 python examples/made_up_world.py     # a world where everything has another name
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
@@ -199,6 +201,24 @@ In the `campus` lab:
 | `use sw1` | `enable`, `show port-security interface g0/3` | who set it off |
 
 A port that was shut down comes back with `shutdown` then `no shutdown` in its interface configuration.
+
+In the `virtual` lab (`spectre-net virtual`), where computers have computers inside:
+
+| At | Type | What happens |
+|---|---|---|
+| `use tower` | `virsh list --all`, `virsh start wiki` | a virtual machine that will not start, and the reason |
+| `use tower` | `cat user-data`, then `virt-install` as in [Virtual machines](docs/virtual.md) | a new machine that sets itself up |
+| `use win` | `powershell`, `Get-VMSwitch`, `New-VM …`, `vmconnect localhost web` | the same with Hyper-V |
+| `use mac` | `multipass launch --name box`, `multipass shell box` | the same on a Mac, in two commands |
+
+In the `cloud` lab (`spectre-net cloud`), where a small shop rents its computers:
+
+| At | Type | What happens |
+|---|---|---|
+| `use laptop` | `aws ec2 describe-instances --output table`, `aws ec2 describe-security-groups --filters Name=group-name,Values=web` | what runs, and who may reach it |
+| `use laptop` | `ssh -i shop.pem spectre@shop.lab.test` | a look at the rented computer from the inside |
+| `use laptop` | `aws cloudtrail lookup-events --max-items 5` | who changed what |
+| `use desk` | `aws s3 ls`, `aws iam list-users` | the same cloud from Windows, with fewer rights. [A cloud](docs/cloud.md) has more |
 
 ## Use it from Python
 
@@ -438,6 +458,7 @@ same on all of them, and `net.save` keeps everything.
   of your own world, and everything works the same: [your own names](docs/names.md).
 * **Keep it:** `net.save("lab.json")` and `Network.load("lab.json")`, with
   [device types of your own](docs/names.md#device-types-of-your-own) too. `net.capture().save("x.pcap")`.
+* **Virtual machines** are in `pc.vms`, and a cloud is the device `Cloud`: [Virtual machines](docs/virtual.md) and [A cloud](docs/cloud.md).
 * **Errors** are one single-inheritance tree under `SpectreError`, in `errors.py`.
 
 ## What behaves like the real thing
@@ -572,13 +593,21 @@ RouterOS devices ask no login servers. `reload` on Junos and RouterOS keeps ever
 
 Of the operating systems: windows, mice and desktops, and editors that fill the screen (ours go line by line). Programs are written
 for the simulation, so nothing you download or compile runs, and Python does not either. Only the network part of the Windows registry,
-no Windows firewall, no `iptables` or `nft` on computers, no Docker yet. Linux has no kernel modules, no LVM and no partitions to make. Hard links are
+no Windows firewall, no `iptables` or `nft` on computers, no Docker and no Kubernetes. Linux has no kernel modules, no LVM and no partitions to make. Hard links are
 copies. Administrators need no `sudo` for network commands and `systemctl`, which the real ones do. Loops stop after 1000 rounds and
 `awk` after a million steps.
 
 Of DNS: signatures (DNSSEC), DNS over HTTPS or TLS, changes over the network (dynamic updates, and what Active Directory does with them), several views
 in one `named.conf`, transfers of changes alone (IXFR), shortened questions (QNAME minimization) and the extra reasons in errors (EDE). `named.conf` is
 checked for the settings that do something here and for the usual others, and `named-checkconf -p` keeps the order of your file. Names are always in small letters.
+
+Of virtual machines: graphical consoles, sound and USB, machines inside machines, sharing folders with the host, moving a running machine, and how fast a host with too
+many of them gets. Only Linux comes as a cloud image. A network for machines is up (`virbr0`) even when none runs, and one network card can be in one bridge.
+Hyper-V does not take two machines of the same name.
+
+Of the cloud: it has one region and the services `ec2`, `s3`, `iam`, `sts` and `cloudtrail`, with the commands that `aws <service> help` lists. Left out are network ACLs,
+several network cards, extra volumes and snapshots, peering and private endpoints, roles and temporary keys, versions of files, uploads in parts, load balancers,
+databases, functions, IPv6, Windows machines and the bill. The cloud understands the command `aws` in here, not programs that speak the real interface.
 
 Of saved configurations: `copy running-config startup-config` does not ask for the file name, the flash holds no real operating system,
 and there are no boot variables to set. Junos has no `inactive:` statements.
@@ -592,7 +621,7 @@ the real one does not. Sign-in and encryption are there to learn from, not to pr
 
 Of the data centre: HTTP/2, load balancing below HTTP except plain TCP, SNMP version 3, syslog
 over TCP, NTP passwords, Windows file sharing (SMB), Fibre Channel, NVMe, NFS version 4, file locks,
-several paths to one disk, snapshots, virtual machines and containers. The settings files of the load balancer and the
+several paths to one disk, snapshots of shared disks, and moving virtual machines between hosts. The settings files of the load balancer and the
 proxy take common HAProxy and Squid lines, not all.
 
 Of the other vendors: IPv6, IPsec, PPPoE servers, serial lines, phones, PoE and wireless in their command lines. More than
@@ -630,7 +659,8 @@ converters, and `appliances` holds printers and cameras, and `phones` the phone.
 client's side of Wi-Fi and `wifi` the access point's, `ciphers` and `dragonfly` their mathematics, and `access_point`,
 `controller` and `gadgets` the devices. `clocks`, `files` and `duties` give every device a clock, files and server jobs. `computer` is the operating system of a PC, with `layout` (what is on
 a new disk), `people` (accounts), `daemons` (services), `packages`, `cron` and `net_settings` (netplan and the like). `archive` keeps older
-configurations of a router.
+configurations of a router. `vms` is the virtual machines in a computer, `virtual` their switches and cables, and `first_start` what cloud-init does. `cloud` is the cloud, with
+`cloud_network`, `cloud_machines`, `cloud_storage` and `cloud_accounts`.
 `balancer`, `servers`, `storage` and `monitor` are the data centre. `modems`, `mobile`, `ppp`, `pppoe` and `serial_line`
 are the ways to the internet, which is `internet`. `ipsec`, `wireguard` and `vpn` are the VPNs, and `vpn_ciphers` their
 mathematics. `logins` holds accounts and lines, `aaa` decides

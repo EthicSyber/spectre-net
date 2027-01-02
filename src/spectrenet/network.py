@@ -73,6 +73,7 @@ class Network:
 
     def remove(self, device: "Device | str") -> None:
         found = self[device if isinstance(device, str) else device.name]
+        found.leaving()
         for port in found.ports:
             if port.link:
                 self.disconnect(port.link)

@@ -40,6 +40,7 @@ GROUPS = [
     ("Firewalls and home routers", "", ["Firewall", "HomeRouter"]),
     ("Wireless", "", ["AccessPoint", "WirelessController", "Microwave"]),
     ("Data centre", "", ["LoadBalancer", "ProxyServer", "Storage", "Monitor"]),
+    ("The cloud", "", ["Cloud"]),
     ("Modems, VPN and the internet", "", ["Internet", "Modem", "HeadEnd", "MobileModem", "CellTower", "VpnGateway"]),
     ("Phones, printers and cameras", "", ["Phone", "Printer", "Camera"]),
     ("Simple boxes", "They have no command line. `status()` shows what you would see by looking at them.",
@@ -226,6 +227,7 @@ FAMILIES = [
     ("Signing in", ("login", "ssh", "radius", "tacacs", "dot1x", "config")),
     ("Phones", ("phone", "voice")), ("Wireless", ("wifi", "capwap")),
     ("Data centre", ("balancer", "proxy", "storage", "nfs", "iscsi", "monitor", "snmp", "syslog", "ntp")),
+    ("Virtual machines and the cloud", ("vm", "cloud")),
     ("Modems, VPN and the internet", ("modem", "ppp", "mobile", "internet", "vpn")),
 ]
 MEANING = {
@@ -315,6 +317,9 @@ MEANING = {
     "ppp.refused": "A provider refused a name or password.", "mobile.connected": "A mobile modem found a tower.",
     "mobile.moved": "It moved on to another tower.", "mobile.lost": "No tower is in reach.",
     "internet.cut": "A cable between two cities was cut.", "internet.mended": "It works again.",
+    "vm.started": "A virtual machine was switched on.", "vm.stopped": "A virtual machine went off. `reason` says why.",
+    "cloud.machine": "A rented machine has a new `state`.", "cloud.asked": "Somebody asked the cloud for something. `error` is empty when it was done.",
+    "cloud.refused": "A security group threw a packet away.",
     "vpn.up": "An encrypted tunnel is ready.", "vpn.down": "An encrypted tunnel ended.", "vpn.rekeyed": "A tunnel has new keys.",
     "vpn.moved": "The other end has a new address.", "vpn.refused": "Somebody with the wrong key or settings was turned away.",
     "vpn.failed": "The other end did not agree.",

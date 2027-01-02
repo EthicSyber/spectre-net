@@ -22,6 +22,7 @@ class Card:
     up: bool = True
     auto6: bool = True
     wireless: bool = False
+    ports: "list[str] | None" = None  # the cards in it, when it is a bridge
 
 
 @dataclass
@@ -33,7 +34,8 @@ class NetSettings:
 
 
 def _cards(d: "PC") -> "list[Any]":
-    return [i for i in d.interfaces.values() if not i.point_to_point]
+    bridges = d._vms.bridges if d._vms else {}
+    return [i for i in d.interfaces.values() if not i.point_to_point and (i.lasting or i.name in bridges)]
 
 
 def take(d: "PC") -> NetSettings:
@@ -45,6 +47,9 @@ def take(d: "PC") -> NetSettings:
         four = [] if dhcp else [str(a) for a in i.addresses]
         six = [str(a) for a in i.v6.addresses if a.origin not in ("auto", "dhcp", "prefix")]
         out.cards[i.name] = Card(dhcp, [*four, *six], i.admin_up, i.v6.autoconf, i.wireless)
+        if not i.lasting:
+            uplink = d.vms.bridges[i.name].uplink
+            out.cards[i.name].ports = [uplink.name] if uplink else []
     out.routes = [(str(r.network), str(r.next_hop), r.distance) for r in d.stack.static_routes if r.source == "S" and r.next_hop]
     out.routes += [(str(r.network), str(r.next_hop) + (f"%{r.interface.name}" if r.interface else ""), r.distance)
                    for r in d.stack.v6.static_routes if r.next_hop]
@@ -53,6 +58,18 @@ def take(d: "PC") -> NetSettings:
 
 def give(d: "PC", new: NetSettings) -> None:
     """Make the running settings like these. What is right already is left alone."""
+    old = take(d)
+    for name in [n for n, c in old.cards.items() if c.ports is not None and n not in new.cards]:
+        d.vms.drop_bridge(name)
+    for name, card in new.cards.items():
+        if card.ports is None or name in old.cards and card.ports == old.cards[name].ports:
+            continue
+        if name not in old.cards:
+            d.vms.add_bridge(name)
+        if d.vms.bridges[name].uplink:
+            d.vms.enslave("", d.vms.bridges[name].uplink.name)  # type: ignore[union-attr]
+        for port in card.ports:
+            d.vms.enslave(name, port)
     old = take(d)
     for name, card in new.cards.items():
         if name not in old.cards or card == old.cards[name]:
@@ -99,18 +116,23 @@ def give(d: "PC", new: NetSettings) -> None:
 def write_netplan(s: NetSettings) -> str:
     """The settings as netplan writes them."""
     out = ["network:", "  version: 2"]
-    for kind, wireless in (("ethernets", False), ("wifis", True)):
-        cards = {n: c for n, c in s.cards.items() if c.wireless == wireless}
+    inside = {p for c in s.cards.values() for p in c.ports or ()}
+    free = [n for n, c in s.cards.items() if n not in inside]
+    first = next((n for n in free if not s.cards[n].wireless), (free or [""])[0])  # gets what belongs to no card
+    for kind, wireless in (("ethernets", False), ("wifis", True), ("bridges", False)):
+        cards = {n: c for n, c in s.cards.items() if c.wireless == wireless and (c.ports is not None) == (kind == "bridges")}
         if cards:
             out.append(f"  {kind}:")
-        for n, (name, card) in enumerate(cards.items()):
+        for name, card in cards.items():
             out.append(f"    {name}:")
+            if card.ports is not None:
+                out.append(f"      interfaces: [{', '.join(card.ports)}]")
             out.append(f"      dhcp4: {'true' if card.dhcp else 'false'}")
             if not card.auto6:
                 out.append("      accept-ra: false")
             if card.addresses:
                 out += ["      addresses:", *(f"        - {_quoted(a)}" for a in card.addresses)]
-            mine = [r for r in s.routes if _leads(r[1], card, n == 0 and not wireless)]
+            mine = [r for r in s.routes if _leads(r[1], card, name == first)]
             if mine:
                 out.append("      routes:")
                 for network, via, distance in mine:
@@ -118,7 +140,7 @@ def write_netplan(s: NetSettings) -> str:
                     out += [f"        - to: {to}", f"          via: {_quoted(via.partition('%')[0])}"]
                     if distance != 1:
                         out.append(f"          metric: {distance}")
-            if (s.dns or s.domain) and n == 0 and not (wireless and any(not c.wireless for c in s.cards.values())):
+            if (s.dns or s.domain) and name == first:
                 out.append("      nameservers:")
                 if s.dns:
                     out.append(f"        addresses: [{', '.join(map(_quoted, s.dns))}]")
@@ -210,8 +232,11 @@ def read_netplan(text: str, now: NetSettings) -> NetSettings:
     net = found.get("network") if isinstance(found, dict) else None
     if not isinstance(net, dict):
         raise lines.wrong(1, "the file must start with \"network:\"")
-    out = NetSettings(cards={name: Card(up=card.up, auto6=card.auto6, wireless=card.wireless) for name, card in now.cards.items()})
-    for kind in ("ethernets", "wifis"):
+    out = NetSettings(cards={name: Card(up=card.up, auto6=card.auto6, wireless=card.wireless) for name, card in now.cards.items() if card.ports is None})
+    for name, wanted in (net.get("bridges") or {}).items():
+        ports = [str(p) for p in (wanted or {}).get("interfaces") or []]
+        out.cards[name] = Card(ports=[p for p in ports if p in out.cards])
+    for kind in ("ethernets", "wifis", "bridges"):
         for name, wanted in (net.get(kind) or {}).items():
             if name not in out.cards:
                 continue  # netplan waits for a card of that name to turn up
@@ -244,5 +269,5 @@ def read_netplan(text: str, now: NetSettings) -> NetSettings:
     return out
 
 
-KNOWN = ("dhcp4", "dhcp6", "accept-ra", "addresses", "routes", "gateway4", "gateway6", "nameservers", "match", "set-name",
+KNOWN = ("dhcp4", "interfaces", "parameters", "dhcp6", "accept-ra", "addresses", "routes", "gateway4", "gateway6", "nameservers", "match", "set-name",
          "optional", "access-points", "mtu", "macaddress", "link-local", "dhcp-identifier", "wakeonlan")

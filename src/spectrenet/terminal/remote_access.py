@@ -1,46 +1,24 @@
 """ssh, telnet and what goes with them on Linux and Windows computers."""
 from __future__ import annotations
 
-import re
 from base64 import b64decode, b64encode
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..errors import NameNotFoundError, SignInError, SpectreError, TerminalError, DnsError
-from ..keys import Ed25519, Reader, fingerprint, kind_of, text
+from ..key_files import private_file, read_private
+from ..keys import Ed25519, Reader, fingerprint, kind_of
 from ..remote import RemoteTerminal, why
 from .copying import CopyCommands
 
 if TYPE_CHECKING:
     from .host import HostTerminal
 
-_MARK = b"openssh-key-v1\0"
-
-
-def private_file(key: Ed25519, note: str) -> str:
-    """The way OpenSSH keeps a private key that has no passphrase."""
-    check = key.public[:4] * 2
-    inside = check + key.blob + text(key.seed + key.public) + text(note)
-    inside += bytes(range(1, -len(inside) % 8 + 1))
-    data = _MARK + text("none") + text("none") + text("") + (1).to_bytes(4, "big") + text(key.blob) + text(inside)
-    body = b64encode(data).decode()
-    rows = [body[i:i + 70] for i in range(0, len(body), 70)]
-    return "\n".join(["-----BEGIN OPENSSH PRIVATE KEY-----", *rows, "-----END OPENSSH PRIVATE KEY-----", ""])
-
-
-def read_private(content: str) -> Ed25519:
-    try:
-        read = Reader(b64decode("".join(content.split("-----")[2].split())).removeprefix(_MARK))
-        read.text(), read.text(), read.text(), read.number(), read.text()
-        inside = Reader(read.text()[8:])
-        inside.text(), inside.text()
-        return Ed25519(inside.text()[:32])
-    except (IndexError, ValueError, SpectreError):
-        raise TerminalError("the key file is damaged") from None
-
 
 class RemoteCommands:
     def __init__(self, terminal: "HostTerminal") -> None:
         self.t, self.d = terminal, terminal.device
+        self._given: "list[str]" = []  # key files named with -i
+        self._eager = False  # believe a host that is new
 
     def commands(self) -> "dict[str, tuple[Callable[[list[str]], str], str]]":
         return {
@@ -82,6 +60,7 @@ class RemoteCommands:
     # --- ssh ------------------------------------------------------------------------------
     def _where(self, args: "list[str]") -> "tuple[str, str, int, list[str]]":
         user, port, rest = "", 22, list(args)
+        self._given, self._eager = [], False
         while rest and rest[0].startswith("-"):
             flag = rest.pop(0)
             if flag[:2] in ("-p", "-l", "-o", "-i"):
@@ -90,6 +69,10 @@ class RemoteCommands:
                 value = flag[2:] or rest.pop(0)
                 if flag[1] == "l":
                     user = value
+                elif flag[1] == "i":
+                    self._given.append(value)
+                elif flag[1] == "o" and value.replace(" ", "=").lower() in ("stricthostkeychecking=no", "stricthostkeychecking=accept-new"):
+                    self._eager = True
                 elif flag[1] == "p":
                     if not value.isdigit() or not 0 < int(value) < 65536:
                         raise TerminalError(f"Bad port '{value}'")
@@ -157,6 +140,8 @@ class RemoteCommands:
             t._ask("Please type 'yes', 'no' or the fingerprint: ", answer)
             return ""
 
+        if self._eager:
+            return answer("yes")
         t._ask("Are you sure you want to continue connecting (yes/no/[fingerprint])? ", answer)
         return (f"The authenticity of host '{host} ({session.ip})' can't be established.\n"
                 f"{session.key_kind} key fingerprint is {session.fingerprint}.\nThis key is not known by any other names.")
@@ -190,19 +175,40 @@ class RemoteCommands:
 
         try:
             good = session.trust()
-            own = self._file(self.own)
-            if not good and own:
-                good = session.prove(read_private(own))
+            keys, warned = self._keys()
+            for key in keys:
+                good = good or session.prove(key)
         except SpectreError as exc:
             return exc.message
-        said = session.banner.rstrip("\n")
+        said = "\n".join(filter(None, (*warned, session.banner.rstrip("\n"))))
         if good:
             return "\n".join(p for p in (said, inside()) if p)
         if "password" not in session._ways:
             session.close()
-            return f"{who}: Permission denied ({','.join(session._ways)})."
+            return "\n".join(filter(None, (said, f"{who}: Permission denied ({','.join(session._ways)}).")))
         t._ask(f"{who}'s password: ", answer, True)
         return said
+
+    def _keys(self) -> "tuple[list[Any], list[str]]":
+        """The keys to try, and what there is to say about those that are no good."""
+        keys, said = [], []
+        for name in self._given or [self.own]:
+            try:
+                content, entry = self.t.disk.read(name), self.t.disk.entry(name)
+            except SpectreError as exc:
+                if self._given:
+                    said.append(f"Warning: Identity file {name} not accessible: {exc.message.rpartition(': ')[2]}.")
+                continue
+            if entry.mode & 0o077 and not self.t.windows and self._given:
+                said.append("@" * 59 + "\n@         WARNING: UNPROTECTED PRIVATE KEY FILE!          @\n" + "@" * 59 +
+                            f"\nPermissions 0{entry.mode:o} for '{name}' are too open.\nIt is required that your private key files are NOT accessible by "
+                            f"others.\nThis private key will be ignored.\nLoad key \"{name}\": bad permissions")
+                continue
+            try:
+                keys.append(read_private(content))
+            except SpectreError:
+                said.append(f'Load key "{name}": error in libcrypto')
+        return keys, said
 
     def keygen(self, args: "list[str]") -> str:
         if "-R" in args:

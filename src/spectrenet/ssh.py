@@ -379,7 +379,7 @@ class SshServer(Ssh):
     def _judge(self, read: Reader) -> None:
         user, service, how = read.text(), read.text(), read.text()
         self.user = user.decode("utf-8", "replace")
-        if how == b"password":
+        if how == b"password" and "password" in self.methods:
             read.byte()
             self.on_login(self.user, "password", read.text().decode("utf-8", "replace"))
         elif how == b"publickey":
@@ -429,7 +429,7 @@ class SshClient(Ssh):
 
     def prove(self, key: HostKey) -> None:
         """Sign in with a key instead."""
-        body = b"\1" + text(key.kind) + text(key.blob)
+        body = b"\1" + text("rsa-sha2-256" if key.kind == "ssh-rsa" else key.kind) + text(key.blob)
         start = bytes([AUTH]) + text(self.user) + text("ssh-connection") + text("publickey")
         self._try("publickey", body + text(key.sign(text(self.session) + start + body)))
 

@@ -305,6 +305,7 @@ class System:
             process.service, process.stop = name, lambda name=name: self.stop(name)
             out.append(process)
         out += self._sessions(shells)
+        out += self._virtual()
         self._new = False
         for job in self.device._programs:
             if not job.done:
@@ -319,6 +320,32 @@ class System:
         for p in out:
             p.used = (self.now - p.started) * (zlib.crc32(p.name.encode()) % 97) / 40000 + p.memory / 400000
         return sorted(out, key=lambda p: p.pid)
+
+    def _virtual(self) -> "list[Process]":
+        """Every virtual machine is a program, and so is what gives its network addresses."""
+        out, vms = [], self.device._vms
+        keys = set()
+        for network in vms.networks.values() if vms and self.os == "linux" else ():
+            if network.active and network.kind in ("nat", "isolated"):
+                key = f"vm-net {network.name}"
+                keys.add(key)
+                out.append(self._process(key, "dnsmasq", f"/usr/sbin/dnsmasq --conf-file=/var/lib/libvirt/dnsmasq/{network.name}.conf "
+                                         "--leasefile-ro --dhcp-script=/usr/lib/libvirt/libvirt_leaseshelper", "nobody", 2400))
+        for m in vms or ():
+            if m.running:
+                key = f"vm {m.owner} {m.name} {m.number}"
+                keys.add(key)
+                name, command, user = {
+                    "linux": ("qemu-system-x86_64", f"/usr/bin/qemu-system-x86_64 -name guest={m.name},debug-threads=on -machine pc-q35-noble,accel=kvm -m size={m.memory * 1024}k "
+                              f"-smp {m.cpus},sockets={m.cpus},cores=1,threads=1 -uuid {m.uuid}", "libvirt-qemu"),
+                    "macos": ("qemu-system-aarch64", f"/Library/Application Support/com.canonical.multipass/bin/qemu-system-aarch64 -m {m.memory}M -smp {m.cpus} -name {m.name}", "root"),
+                    "windows": ("vmwp.exe", f"C:\\WINDOWS\\System32\\vmwp.exe {m.uuid.upper()}", "SYSTEM")}[self.os]
+                process = self._process(key, name, command, user, m.memory * 700)
+                process.stop = m.destroy
+                out.append(process)
+        for key in [k for k in self._alive if k.startswith("vm") and k not in keys]:
+            del self._alive[key]
+        return out
 
     def _sessions(self, shells: "tuple[Any, ...]") -> "list[Process]":
         """The shells of those who are signed in."""

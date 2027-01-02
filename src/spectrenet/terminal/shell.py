@@ -1675,25 +1675,54 @@ def _regex(pattern: str) -> str:
 
 def _braces(raw: str) -> "list[str]":
     """{a,b} and {1..5}, outside quotes."""
-    if "{" not in raw or raw[0] in "'\"":
-        return [raw]
-    found = re.search(r"(?<![$\\]){([^{}'\"]*)}", raw)
-    if not found:
-        return [raw]
-    steps = re.fullmatch(r"(?:(-?\d+)\.\.(-?\d+)|([a-zA-Z])\.\.([a-zA-Z]))(?:\.\.-?(\d+))?", found[1])
-    jump = int(steps[5] or 1) or 1 if steps else 1
-    if steps and steps[1]:
-        first, last = int(steps[1]), int(steps[2])
-        wide = len(steps[1]) if steps[1].startswith("0") else 0
-        options = [str(n).zfill(wide) for n in range(first, last + (1 if last >= first else -1), jump if last >= first else -jump)][:10000]
-    elif steps:
-        first, last = ord(steps[3]), ord(steps[4])
-        options = [chr(n) for n in range(first, last + (1 if last >= first else -1), jump if last >= first else -jump)]
-    elif "," in found[1]:
-        options = found[1].split(",")
-    else:
-        return [raw]
-    return [w for o in options for w in _braces(raw[:found.start()] + o + raw[found.end():])]
+    at = 0
+    while "{" in raw[at:]:
+        after = _past(raw, at)
+        if raw[at] == "{" and (found := _options(raw, at)):
+            options, end = found
+            rest = _braces(raw[end:])
+            return [raw[:at] + middle + tail for option in options for middle in _braces(option) for tail in rest]
+        at = after
+    return [raw]
+
+
+def _past(raw: str, at: int) -> int:
+    """Where the next thing in a word begins, when something quoted is one thing."""
+    if raw[at] == "\\":
+        return at + 2
+    if raw[at] == "'":
+        end = raw.find("'", at + 1)
+        return end + 1 if end >= 0 else len(raw)
+    if raw[at] == '"':
+        at += 1
+        while at < len(raw) and raw[at] != '"':
+            at = _past(raw, at) if raw[at] != "'" else at + 1
+        return at + 1
+    if raw[at:at + 2] in ("${", "$("):
+        return (_brace if raw[at + 1] == "{" else _closing)(raw, at + 2) + 1
+    return at + 1
+
+
+def _options(raw: str, start: int) -> "tuple[list[str], int] | None":
+    """What the braces that open here offer, and where they end. None when they are just braces."""
+    at, depth, cuts = start + 1, 0, [start]
+    while at < len(raw) and (depth or raw[at] != "}"):
+        if raw[at] == "," and not depth:
+            cuts.append(at)
+        depth += (raw[at] == "{") - (raw[at] == "}")
+        at = _past(raw, at)
+    if at >= len(raw):
+        return None
+    if len(cuts) > 1:
+        return [raw[a + 1:b] for a, b in zip(cuts, [*cuts[1:], at])], at + 1
+    steps = re.fullmatch(r"(?:(-?\d+)\.\.(-?\d+)|([a-zA-Z])\.\.([a-zA-Z]))(?:\.\.-?(\d+))?", raw[start + 1:at])
+    if not steps:
+        return None
+    jump = int(steps[5] or 1) or 1
+    first, last = (int(steps[1]), int(steps[2])) if steps[1] else (ord(steps[3]), ord(steps[4]))
+    wide = len(steps[1]) if steps[1] and steps[1].startswith("0") else 0
+    numbers = range(first, last + (1 if last >= first else -1), jump if last >= first else -jump)
+    return [str(n).zfill(wide) if steps[1] else chr(n) for n in numbers][:10000], at + 1
 
 
 def escaped(text: str) -> str:

@@ -3,6 +3,7 @@ from .access_point import AccessPoint
 from .appliances import Camera, Printer
 from .capture import Capture
 from .certificates import CertificateAuthority
+from .cloud import Cloud
 from .controller import WirelessController
 from .devices import PC, Device, Laptop, Layer3Switch, Router, Switch
 from .errors import SpectreError
@@ -22,8 +23,8 @@ from .servers import LoadBalancer, ProxyServer
 from .storage import Storage
 from .vpn import VpnGateway
 
-__version__ = "0.17.0"
-__all__ = ["AccessPoint", "Camera", "Capture", "CellTower", "CertificateAuthority", "HeadEnd", "Hub", "Internet", "MobileModem", "Modem",
+__version__ = "0.18.0"
+__all__ = ["AccessPoint", "Camera", "Capture", "CellTower", "CertificateAuthority", "Cloud", "HeadEnd", "Hub", "Internet", "MobileModem", "Modem",
            "VpnGateway", "Laptop", "Microwave", "Smartphone", "WirelessController",
            "MediaConverter", "PC", "Phone", "PowerInjector",
            "Printer", "Device", "Layer3Switch", "Router", "Switch", "UnmanagedSwitch", "SpectreError", "Event",

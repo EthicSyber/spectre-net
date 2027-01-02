@@ -5,6 +5,7 @@ charon-systemd
 chrony
 curl
 dnsmasq
+dnsmasq-base
 eapoltest
 ethtool
 ffmpeg
@@ -22,6 +23,8 @@ libauthen-tacacsplus-perl
 libcharon-extra-plugins
 libiscsi-bin
 libnfs-utils
+libvirt-clients
+libvirt-daemon-system
 lldpd
 net-tools
 netcat-openbsd
@@ -31,6 +34,8 @@ openssh-client
 openssh-server
 openssl
 openvswitch-switch
+qemu-system-x86
+qemu-utils
 rsyslog
 sip-tester
 snmp
@@ -44,6 +49,7 @@ tftp-hpa
 tftpd-hpa
 traceroute
 tshark
+virtinst
 wget
 wireguard-go
 wireguard-tools

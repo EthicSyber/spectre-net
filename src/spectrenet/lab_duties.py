@@ -14,7 +14,7 @@ from .net_settings import Card, NetSettings
 from .monitor import Monitor
 from .people import Account
 from .servers import LoadBalancer, ProxyServer
-from .services.http import HttpServer
+from .services.http import HttpServer, HttpService
 from .storage import GB, Drive, Storage
 from .wireguard import text_of, up, wg_ports
 
@@ -145,6 +145,8 @@ def _set_system(d: PC, saved: dict[str, Any]) -> None:
 def web_servers(device: Any) -> dict[str, Any]:
     pages, options = {}, {}
     for port, server in device.http_servers.items():
+        if isinstance(server, HttpService):
+            continue  # a part of the device
         if any(getattr(page, "__self__", None) is device for page in server.pages.values()):
             continue  # its own status page, which comes with the device
         if any(map(callable, server.pages.values())):
@@ -202,6 +204,8 @@ def to_dict(device: PC) -> dict[str, Any]:
             out["disk"] = own
     if d._system and (names := d.system.names.to_dict()):
         out["names"] = names
+    if d._vms and d._vms.used:
+        out["vms"] = d._vms.to_dict()
     if d.tftp_server:
         out["tftp"] = d.tftp_folder
     logins, doors = d.logins, sorted(d.logins.lines["vty0"].transport)
@@ -277,6 +281,8 @@ def from_dict(device: PC, data: dict[str, Any]) -> None:
         _old_files(d, data["files"])
     d.system.packages.show()
     d.system.names.load(data.get("names", {}))
+    if "vms" in data:
+        d.vms.load(data["vms"])
     if "tftp" in data:
         d.serve_tftp(data["tftp"])
     if "logins" in data:

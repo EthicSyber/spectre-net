@@ -33,7 +33,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $(grep -v '^#' realcheck/programs.txt)
           # the comparison starts these programs with settings of its own, which their security profiles do not expect
           sudo aa-teardown || true
-          python -m pip install -e . pytest pytest-xdist
+          python -m pip install -e . pytest pytest-xdist awscli "moto[server]"  # a command line for clouds, and a cloud to try it on
       - name: Compare
         run: sudo env "PATH=$PATH" python -m pytest -n 4 -rs realcheck
 

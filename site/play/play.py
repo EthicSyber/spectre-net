@@ -94,6 +94,9 @@ PLACES: dict[str, dict[str, tuple[float, float]]] = {
     "systems": {"linux": (8, 16), "windows": (8, 50), "mac": (8, 84), "sw1": (32, 50), "r1": (54, 50), "sw2": (74, 50), "server": (94, 24), "repo": (94, 76)},
     "dns": {"ada": (8, 12), "grace": (8, 50), "kiosk": (8, 88), "sw1": (28, 50), "resolver": (28, 88), "r1": (46, 50), "isp": (62, 50), "sw2": (78, 50),
             "root": (62, 12), "tld": (78, 12), "web": (95, 12), "ns1": (95, 50), "ns2": (95, 88)},
+    "virtual": {"tower": (24, 20), "wiki": (6, 20), "win": (24, 52), "mac": (24, 84), "home": (56, 52), "repo": (88, 52)},
+    "cloud": {"laptop": (8, 24), "desk": (8, 76), "home": (28, 50), "isp": (44, 50), "sw": (60, 50), "names": (60, 88), "cloud": (78, 50), "web": (95, 24),
+              "stock": (95, 76)},
     "wireless": {"core": (50, 88), "desk1": (8, 88), "wlc1": (68, 95), "server": (30, 95), "www": (90, 95)},
 }
 KINDS = {"layer3switch": "switch3", "unmanaged": "switch", "homerouter": "home", "wlc": "controller"}
@@ -159,15 +162,23 @@ def _built(self: Network, *args: Any, **options: Any) -> None:
 Network.__init__ = _built  # type: ignore[method-assign]
 
 
-def _ends(net: Network, device: str, interface: str, raw: bytes) -> list[str]:
+def _inside(net: Network) -> dict[str, tuple[str, Any]]:
+    """The routers inside a cloud, which nobody sees: by their names, the cloud and the router."""
+    return {space.router.name: (d.name, space.router) for d in net.devices.values() for space in getattr(d, "spaces", {}).values()}
+
+
+def _ends(net: Network, device: str, interface: str, raw: bytes, inside: dict[str, tuple[str, Any]]) -> list[str]:
     """Who is at the other end of the cable, or in the air around this radio."""
     try:
-        port = net[device].interface(interface)
+        port = (inside[device][1] if device in inside else net[device]).interface(interface)
     except SpectreError:
         return []
     link = getattr(port, "link", None)
     if link:
-        return [link.other(port).device.name]
+        other = link.other(port).device.name
+        return [inside[other][0] if other in inside else other]
+    if device in inside:
+        return []
     card = getattr(net[device], "wifi", None)
     if card is not None and card is port:
         return [card.network.radio.device.name] if card.network else []
@@ -195,13 +206,17 @@ def frames_json(tap: Tap) -> list[list]:
     foes = {i for i, f in enumerate(tap.frames) if is_foe(tap.net, NET["lab"], f[1], f[3])} if NET["lab"] in FOES else set()
     busy = [i for i, f in enumerate(tap.frames) if f[3][:3] not in CHATTER or i in foes]
     calm = [i for i, f in enumerate(tap.frames) if f[3][:3] in CHATTER and i not in foes]
+    inside = _inside(tap.net)
     chosen = sorted(busy[:SHOWN] + calm[:max(0, min(40, SHOWN - len(busy)))])
     out = []
     for i in chosen:
         time, device, interface, raw = tap.frames[i]
         kind, text = _label(raw)
-        for end in _ends(tap.net, device, interface, raw):
-            out.append([round(time, 7), device, end, kind, text, 1 if i in tap.lost else 0, 1 if i in foes else 0])
+        for end in _ends(tap.net, device, interface, raw, inside):
+            here = inside[device][0] if device in inside else device
+            if here == end or not {here, end} <= set(tap.net.devices):
+                continue
+            out.append([round(time, 7), here, end, kind, text, 1 if i in tap.lost else 0, 1 if i in foes else 0])
     return out
 
 
@@ -221,9 +236,12 @@ def _by_radio(rows: list[list]) -> list[list]:
 def arrange(net: Network) -> dict[str, tuple[float, float]]:
     """Places for a network nobody drew: columns by distance from the busiest device."""
     near: dict[str, list[str]] = {name: [] for name in net.devices}
+    inside = {name: seen for name, (seen, _) in _inside(net).items()}
     for link in net.links:
-        near[link.a.device.name].append(link.b.device.name)
-        near[link.b.device.name].append(link.a.device.name)
+        a, b = (inside.get(port.device.name, port.device.name) for port in (link.a, link.b))
+        if a != b and {a, b} <= set(near):
+            near[a].append(b)
+            near[b].append(a)
     left, spots, groups = set(near), {}, []
     while left:
         root = max(sorted(left), key=lambda n: len(near[n]))
@@ -284,11 +302,14 @@ def picture(net: Network, lab: str) -> dict[str, Any]:
         x, y = spots[device.name]
         nodes.append({"id": device.name, "kind": kind, "x": x, "y": y, "on": bool(device.powered), "ip": address,
                       "foe": device.name in FOES.get(lab, ())})
-    links = []
+    links, inside = [], {name: seen for name, (seen, _) in _inside(net).items()}
     for link in net.links:
+        ends = [inside.get(port.device.name, port.device.name) for port in (link.a, link.b)]
+        if ends[0] == ends[1] or not set(ends) <= set(net.devices):
+            continue
         live = link.plugged and link.a.is_up and link.b.is_up
         state = "down" if not live else _state(link.a) or _state(link.b) or ("faulty" if link.loss else "")
-        links.append({"a": link.a.device.name, "b": link.b.device.name, "state": state,
+        links.append({"a": ends[0], "b": ends[1], "state": state,
                       "ports": f"{link.a.short} - {link.b.short}"})
     for device in net.devices.values():
         card = getattr(device, "wifi", None)
@@ -353,6 +374,15 @@ def _running_again(line: str, out: str) -> bool:
 def _three_languages(line: str, out: str) -> bool:
     return all(any(e.name.lower() == "notes.txt" for e in NET["net"][name].list_files(home)) for name, home in (
         ("linux", "/home/user"), ("windows", "C:\\Users\\user"), ("mac", "/Users/user")))
+
+
+def _own_machine(line: str, out: str) -> bool:
+    return any(m.running for m in NET["net"]["win"].vms)
+
+
+def _keys_taken(line: str, out: str) -> bool:
+    sky = NET["net"]["cloud"]
+    return "intern" not in sky.store["users"] or all(k["Status"] == "Inactive" for k in sky.call("iam", "ListAccessKeys", UserName="intern")["AccessKeyMetadata"])
 
 
 CHALLENGES = [
@@ -424,6 +454,26 @@ CHALLENGES = [
      "use ns1, echo 'blog IN A 198.51.100.80' | sudo tee -a /etc/bind/db.office.test, sudo nano /etc/bind/db.office.test for the serial number, "
      "sudo rndc reload office.test, exit, wait 5",
      lambda line, out: bool(NET["net"]["ns2"].dns_server.zones["office.test"].at("blog.office.test", "A"))),
+    ("virtual", "The wiki will not start", "tower has a virtual machine called wiki, and it does not start any more. Find out why, start it, and read its page "
+     "from tower.",
+     "use tower, virsh start wiki, virsh net-list --all, virsh net-start default, virsh start wiki, sleep 30, virsh domifaddr wiki, curl http://192.168.122.2/",
+     lambda line, out: _by("tower") and "curl" in line and "computer inside a computer" in out),
+    ("virtual", "A machine of your own", "Make a virtual machine on win and start it. C:\\images has a disk with a system on it.",
+     "use win, powershell, New-VHD -Path C:\\web.vhdx -ParentPath C:\\images\\spectre-linux-1.vhdx -Differencing, "
+     "New-VM -Name web -MemoryStartupBytes 2GB -VHDPath C:\\web.vhdx -SwitchName \"Default Switch\", Start-VM web", _own_machine),
+    ("cloud", "The shop is closed", "Nobody can open http://shop.lab.test/ since this morning, although its machine in the cloud runs. Open the shop again, and look at "
+     "its page from laptop or desk.",
+     "use laptop, aws ec2 describe-security-groups --filters Name=group-name,Values=web, aws ec2 authorize-security-group-ingress --group-id sg-... --protocol tcp --port 80 "
+     "--cidr 0.0.0.0/0, curl http://shop.lab.test/",
+     lambda line, out: _by("laptop", "desk") and "shop.lab.test" in line and "<h1>The shop</h1>" in out),
+    ("cloud", "Who was that?", "Somebody closed the shop. The cloud keeps a list of who asked for what: find out who it was, and take their keys away.",
+     "use laptop, aws cloudtrail lookup-events --lookup-attributes AttributeKey=EventName,AttributeValue=RevokeSecurityGroupIngress, "
+     "aws iam list-access-keys --user-name intern, aws iam update-access-key --user-name intern --status Inactive --access-key-id AKIA...", _keys_taken),
+    ("cloud", "A page without a computer", "Put a page in a bucket, make the bucket a web site, and open it with curl from desk.",
+     "use laptop, echo '<h1>Mine</h1>' > index.html, aws s3 mb s3://my-pages, aws s3 cp index.html s3://my-pages/, "
+     "aws s3 website s3://my-pages --index-document index.html, aws s3api delete-public-access-block --bucket my-pages, aws s3api put-bucket-policy with a policy "
+     "for everybody (the guide has one), exit, use desk, curl http://my-pages.s3-website-us-east-1.cloud.spectre.test/",
+     lambda line, out: _by("desk") and "curl" in line and ".s3-website-" in line and bool(out) and "<title>40" not in out and "curl: (" not in out),
     ("wireless", "Walk through walls", "Carry the laptop across the floor until it moves on to another access point.",
      "walk laptop 26 8, then walk laptop 44 12", _heard("wifi.roamed", device="laptop")),
     ("wireless", "Show your badge", "desk1 hangs on a cable, and its port asks for a login too. Sign in there as grace, and open the staff "
@@ -507,6 +557,24 @@ TOURS: dict[str, list[tuple[str, list[tuple[str, str]]]]] = {
                                   ("resolver", "awk '{print $7}' /var/log/named/query.log | cut -d'#' -f1 | sort | uniq -c")]),
             ("Look after a zone", [("ns1", "cat /etc/bind/named.conf.local"), ("ns1", "cat /etc/bind/db.office.test"), ("ns1", "sudo rndc zonestatus office.test")]),
             ("The backup server gets its copy", [("ns2", "dig @198.51.100.11 office.test axfr"), ("ns2", "journalctl -u named")])],
+    "virtual": [("What runs where?", [("tower", "virsh list --all"), ("tower", "virsh net-list --all"), ("win", 'powershell "Get-VMSwitch"'), ("mac", "multipass list")]),
+                ("A new machine on the Mac", [("mac", "multipass launch --name box"), ("mac", "multipass exec box -- ip a"), ("mac", "multipass exec box -- ping -c1 192.168.1.10"),
+                                              ("mac", "multipass list")]),
+                ("A new machine on Linux", [("tower", "cat user-data"), ("tower", "sudo qemu-img create -f qcow2 -b spectre-linux-1-cloudimg-amd64.img -F qcow2 "
+                                                                                 "/var/lib/libvirt/images/web.qcow2 10G"),
+                                            ("tower", "virsh net-start default"),
+                                            ("tower", "virt-install --name web --memory 1024 --disk /var/lib/libvirt/images/web.qcow2 --import --osinfo spectre1 "
+                                                      "--cloud-init user-data=user-data --noautoconsole"),
+                                            ("", "wait 60"), ("tower", "virsh domifaddr web"), ("tower", "curl http://192.168.122.2/")]),
+                ("What is in a disk image?", [("tower", "qemu-img info /var/lib/libvirt/images/wiki.qcow2"), ("tower", "virsh dumpxml wiki")])],
+    "cloud": [("What do we rent?", [("laptop", "aws ec2 describe-instances --query 'Reservations[].Instances[].{Name:Tags[0].Value,State:State.Name,"
+                                               "Public:PublicIpAddress,Private:PrivateIpAddress}' --output table"),
+                                    ("laptop", "aws s3 ls"), ("laptop", "aws s3 ls s3://shop-backups --recursive")]),
+              ("Who are you?", [("laptop", "aws sts get-caller-identity"), ("desk", "aws sts get-caller-identity"), ("desk", "aws iam list-users")]),
+              ("The network of the shop", [("laptop", "aws ec2 describe-subnets --query 'Subnets[].[CidrBlock,Tags[0].Value,MapPublicIpOnLaunch]' --output text"),
+                                           ("laptop", "aws ec2 describe-route-tables --query 'RouteTables[].Routes[].[DestinationCidrBlock,GatewayId]' --output text")]),
+              ("Inside a rented machine", [("laptop", "ssh -o StrictHostKeyChecking=no -i shop.pem spectre@shop.lab.test ip a"),
+                                           ("laptop", "ssh -i shop.pem spectre@shop.lab.test curl -s http://169.254.169.254/latest/meta-data/instance-type")])],
     "wireless": [("Where everything is", [("", "map")]),
                  ("Take the laptop for a walk", [("", "walk laptop 26 8"), ("", "walk laptop 44 12")]),
                  ("Sign in at a wall socket", [("desk1", "wpa_supplicant -D wired -i eth0 -c wired.conf"), ("core", "enable"),

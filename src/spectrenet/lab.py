@@ -15,6 +15,7 @@ from . import lab_duties
 from .access_point import AccessPoint
 from .addresses import Mac
 from .appliances import Appliance, Camera, Printer
+from .cloud import Cloud
 from .controller import RadioPlan, WirelessController
 from .devices import KINDS as MAIN_KINDS
 from .devices import PC, CiscoDevice, Device, Switch
@@ -46,7 +47,7 @@ VERSION = 1
 KINDS = {**MAIN_KINDS, **{c.kind: c for c in (Hub, UnmanagedSwitch, MediaConverter, Printer, Camera, Phone, Firewall,
                                            HomeRouter, PowerInjector, Smartphone, Microwave, AccessPoint,
                                            WirelessController, LoadBalancer, ProxyServer, Storage, Monitor, Modem, HeadEnd,
-                                           CellTower, MobileModem, VpnGateway, Internet)}}
+                                           CellTower, MobileModem, VpnGateway, Internet, Cloud)}}
 
 
 def network_to_dict(net: Network) -> dict[str, Any]:
@@ -103,12 +104,13 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
                 i.name: {
                     "address": "dhcp" if i.name in device.dhcp_clients else str(i.address) if i.address else None,
                     **({"more": [str(a) for a in i.secondary]} if i.secondary else {}),
+                    **({"mac": str(i.given_mac)} if getattr(i, "given_mac", None) else {}),
                     **({"speed": i.fixed_speed} if getattr(i, "fixed_speed", None) else {}),
                     **({"login": [i.supplicant.user, i.supplicant.password]} if getattr(i, "supplicant", None) else {}),
                     "up": i.admin_up,
                     "ipv6": _ipv6(device, i),
                 }
-                for i in device.interfaces.values() if not isinstance(i, WgPort)
+                for i in device.interfaces.values() if i.lasting and not isinstance(i, WgPort)
             },
             routes=[
                 {"network": str(r.network), "via": str(r.next_hop), "distance": r.distance}
@@ -172,6 +174,8 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
         data.update(lab_duties.web_servers(device))
     if isinstance(device, PC):
         data.update(lab_duties.to_dict(device))
+    if isinstance(device, Cloud):
+        data["cloud"] = device.to_dict()
     return data
 
 
@@ -205,6 +209,11 @@ def network_from_dict(data: dict[str, Any]) -> Network:
         for entry in data["devices"]:
             if not entry.get("powered", True):
                 net[entry["name"]].power_off()
+        for device in list(net.devices.values()):
+            if isinstance(device, PC) and device._vms:
+                device._vms.go_on()
+            if isinstance(device, Cloud):
+                device.go_on()
         return net
     except SpectreError:
         raise
@@ -260,6 +269,8 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
             device.set_ip(name, settings["address"])
             for address in settings.get("more", []):
                 device.add_ip(name, address)
+            if "mac" in settings:
+                device.interface(name).given_mac = Mac(settings["mac"])
             if "speed" in settings:
                 device.interface(name).fixed_speed = settings["speed"]
             if "login" in settings:
@@ -334,6 +345,8 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
     lab_duties.load_web_servers(device, data)
     if isinstance(device, PC):
         lab_duties.from_dict(device, data)
+    if "cloud" in data:
+        device.load(data["cloud"])
     return device
 
 

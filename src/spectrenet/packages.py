@@ -30,6 +30,7 @@ class Package:
     there: bool = True  # on a new computer
     needs: "tuple[str, ...]" = ()
     removable: bool = True
+    snap: bool = False  # comes from the snap store and not from apt
 
 
 def _list(*rows: "tuple[Any, ...]", **more: Any) -> "dict[str, Package]":
@@ -76,6 +77,7 @@ LINUX = {
             ("open-iscsi", "2.1.9-3", 342, "iSCSI initiator tools", "iscsiadm"),
             ("openssh-client", "1:9.6p1-3", 906, "secure shell (SSH) client", "ssh scp sftp ssh-keygen ssh-copy-id"),
             ("openssh-server", "1:9.6p1-3", 509, "secure shell (SSH) server, for secure access from remote machines", ""),
+            ("snapd", "2.63", 27000, "Daemon and tooling that enable snap packages", "snap"),
             ("snmp", "5.9.4", 176, "SNMP (Simple Network Management Protocol) applications", "snmpwalk snmpget snmpset"),
             ("socat", "1.8.0.0-4", 374, "multipurpose relay for bidirectional data transfer", "socat"),
             ("tcpdump", "4.99.4-3", 479, "command-line network traffic analyzer", "tcpdump"),
@@ -90,6 +92,16 @@ LINUX = {
     "bind9": Package("bind9", "9.18.30", 259, "Internet Domain Name Server", (), "named", False, ("bind9-utils",)),
     "bind9-utils": Package("bind9-utils", "9.18.30", 159, "Utilities for BIND 9", ("rndc", "named-checkconf", "named-checkzone"), "", False),
     "apache2": Package("apache2", "2.4.58-1", 1900, "Apache HTTP Server", ("apache2ctl",), "apache2", False),
+    "qemu-utils": Package("qemu-utils", "1:8.2.2", 2121, "QEMU utilities", ("qemu-img",), "", False),
+    "qemu-system-x86": Package("qemu-system-x86", "1:8.2.2", 11100, "QEMU full system emulation binaries (x86)", (), "", False, ("qemu-utils",)),
+    "libvirt-clients": Package("libvirt-clients", "10.0.0-2", 435, "Programs for the libvirt library", ("virsh",), "", False),
+    "libvirt-daemon-system": Package("libvirt-daemon-system", "10.0.0-2", 538, "Libvirt daemon configuration files", (), "libvirtd", False,
+                                     ("libvirt-clients", "qemu-system-x86", "qemu-utils")),
+    "virtinst": Package("virtinst", "1:4.1.0-3", 1030, "utilities to create and edit virtual machines", ("virt-install", "virt-clone"), "", False, ("libvirt-clients", "qemu-utils")),
+    "bridge-utils": Package("bridge-utils", "1.7.1-1", 34, "Utilities for configuring the Linux Ethernet bridge", ("brctl",), "", False),
+    "cpu-checker": Package("cpu-checker", "0.7-1", 7, "tools to help evaluate certain CPU (or BIOS) features", ("kvm-ok",), "", False),
+    "multipass": Package("multipass", "1.14.1", 124000, "Instant Linux VMs", ("multipass",), "", False, snap=True),
+    "awscli": Package("awscli", "2.22.0-1", 14200, "Unified command line interface to a cloud", ("aws",), "", False),
     "htop": Package("htop", "3.3.0-4", 171, "interactive processes viewer", ("htop",), "", False),
     "tree": Package("tree", "2.1.1-2", 47, "displays an indented directory tree, in color", ("tree",), "", False),
     "cowsay": Package("cowsay", "3.03", 18, "configurable talking cow", ("cowsay",), "", False),
@@ -104,16 +116,21 @@ MACOS = {
     "bind": Package("bind", "9.20.13", 3900, "Implementation of the DNS protocols", ("rndc", "named-checkconf", "named-checkzone"), "", False),
     "telnet": Package("telnet", "303.141.1", 60, "User interface to the TELNET protocol", ("telnet",), "", False),
     "tree": Package("tree", "2.2.1", 60, "Display directories as trees (with optional color/HTML output)", ("tree",), "", False),
+    "multipass": Package("multipass", "1.14.1", 124000, "Tool to launch and manage VMs", ("multipass",), "", False),
+    "awscli": Package("awscli", "2.22.0", 21000, "Official command-line interface to a cloud", ("aws",), "", False),
     "htop": Package("htop", "3.4.1", 170, "Improved top (interactive process viewer)", ("htop",), "", False),
     "cowsay": Package("cowsay", "3.8.4", 30, "Apjanke's fork of the classic cowsay project", ("cowsay",), "", False),
 }
 WINDOWS = {
     "Insecure.Nmap": Package("Insecure.Nmap", "7.98", 34000, "Nmap", ("nmap",)),
+    "Amazon.AWSCLI": Package("Amazon.AWSCLI", "2.22.0", 41000, "AWS Command Line Interface v2", ("aws",)),
     "ar51an.iPerf3": Package("ar51an.iPerf3", "3.19.1", 1900, "iperf3", ("iperf3",)),
     "Gyan.FFmpeg": Package("Gyan.FFmpeg", "8.0", 150000, "FFmpeg", ("ffplay",)),
     "WireGuard.WireGuard": Package("WireGuard.WireGuard", "0.5.3", 8000, "WireGuard", ("wg", "wg-quick")),
     "ISC.Bind": Package("ISC.Bind", "9.16.50", 12000, "BIND tools", ("dig",)),
     "GnuWin32.Grep": Package("GnuWin32.Grep", "2.5.4", 1500, "GnuWin32: Grep", ("grep",), "", False),
+    "Canonical.Multipass": Package("Canonical.Multipass", "1.14.1", 110000, "Multipass", ("multipass",), "", False),
+    "Amazon.AWSCLI": Package("Amazon.AWSCLI", "2.22.0", 40000, "AWS Command Line Interface", ("aws",), "", False),
     "JernejSimoncic.Wget": Package("JernejSimoncic.Wget", "1.21.4", 2500, "Wget", ("wget",), "", False),
 }
 CATALOGUES = {"linux": LINUX, "macos": MACOS, "windows": WINDOWS}
@@ -169,6 +186,15 @@ class Installed:
         self.show()
         if "bind9" in names or "bind" in names:
             self.system.names.install()
+        if "libvirt-daemon-system" in self.names:
+            people = self.system.people
+            people.groups.setdefault("libvirt", 992)
+            if "libvirt-daemon-system" in names:
+                for account in people.all.values():
+                    if "sudo" in account.groups and "libvirt" not in account.groups:
+                        account.groups.append("libvirt")
+            if self.system.device.network:
+                self.system.device.vms.default_network()
 
     def drop(self, *names: str) -> None:
         for name in names:
@@ -189,6 +215,8 @@ class Installed:
         for path in [p for p, m in made.items() if m.owner == "root" and m.mode == 0o755]:
             del made[path]
         made.update(self.programs())
+        if "libvirt-daemon-system" in self.names:
+            self.system.device.files.own.folders_to("/var/lib/libvirt/images")
 
     def programs(self) -> "dict[str, Made]":
         admin = ("useradd", "userdel", "usermod", "groupadd", "groupdel", "adduser", "deluser", "iscsiadm", "ethtool", "visudo",
@@ -211,6 +239,20 @@ def _filler(package: Package) -> "Callable[[], str]":
     return lambda: "x" * min(package.size * 1024, 400_000)
 
 
+# systems to put on virtual machines: file, what it is, kind, size in MB
+IMAGES = (("spectre-linux-1-cloudimg-amd64.img", "linux", "qcow2", 3584, "Spectre Linux 1, ready to start (for --import and --cloud-init)"),
+          ("spectre-linux-1-cloudimg-amd64.vhdx", "linux", "vhdx", 30720, "the same, for Hyper-V"),
+          ("spectre-linux-1-live-server-amd64.iso", "linux", "iso", 2600, "Spectre Linux 1, the installer"),
+          ("windows-server-eval-x64.iso", "windows", "iso", 4800, "Windows Server, the installer"))
+
+
+def _image(os: str, kind: str, size: int, text: str) -> "Callable[[], bytes]":
+    def make() -> bytes:
+        from .vms import MB, DiskImage
+        return DiskImage(kind, size * MB, os, label=text.split(",")[0], setup=kind != "iso").pack()
+    return make
+
+
 def serve(device: "Device", port: int = 80) -> Any:
     """Make a device the place that packages come from. Its web pages go on working beside them."""
     pages: "dict[str, Any]" = {}
@@ -219,6 +261,9 @@ def serve(device: "Device", port: int = 80) -> Any:
         for p in catalogue.values():
             pages[f"/{os}/{p.name}"] = _filler(p)
     pages["/spectre/dists/stable/InRelease"] = "Origin: spectre\nSuite: stable\n"
+    for name, os, kind, size, text in IMAGES:
+        pages[f"/images/{name}"] = _image(os, kind, size, text)
+    pages["/images/"] = "<h1>System images</h1>\n" + "".join(f'<a href="{name}">{name}</a> {text}<br>\n' for name, _, _, _, text in IMAGES)
     server = device.http_servers.get(port)
     if server:
         server.hidden.update(pages)

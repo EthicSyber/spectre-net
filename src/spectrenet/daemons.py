@@ -180,6 +180,9 @@ def _linux(system: "System") -> "list[Daemon]":
     if d.dns_server or here("bind9"):
         out.append(new("named", "BIND Domain Name Server", "/usr/sbin/named -f -u bind", user="bind", memory=32, also=("bind9",),
                        config="/etc/bind/named.conf", **_bind(system)))
+    if here("libvirt-daemon-system"):
+        out.append(new("libvirtd", "libvirt legacy monolithic daemon", "/usr/sbin/libvirtd --timeout 120", memory=30, also=("libvirt-daemon", "virtqemud"),
+                       config="/etc/libvirt/libvirtd.conf"))
     if d.dhcp_server:
         out.append(new("isc-dhcp-server", "ISC DHCP IPv4 server", "dhcpd -user dhcpd -group dhcpd -f -4 -pf /run/dhcp-server/dhcpd.pid",
                        memory=9, also=("dhcpd",), **_part(d.dhcp_server)))
@@ -285,6 +288,9 @@ def _windows(system: "System") -> "list[Daemon]":
         new("wuauserv", "Windows Update", host + "netsvcs -p", memory=10),
         new("sshd", "OpenSSH SSH Server", "C:\\WINDOWS\\System32\\OpenSSH\\sshd.exe", memory=8, also=("ssh",), **_ssh(system)),
     ]
+    if d._vms and d._vms.feature in ("on", "leaving"):
+        out += [new("vmms", "Hyper-V Virtual Machine Management", "C:\\WINDOWS\\system32\\vmms.exe", memory=36),
+                new("vmcompute", "Hyper-V Host Compute Service", "C:\\WINDOWS\\system32\\vmcompute.exe", memory=9)]
     if d.http_servers:
         out.append(new("W3SVC", "World Wide Web Publishing Service", host + "iissvcs", memory=14, **_web(system)))
     if d.dns_server:

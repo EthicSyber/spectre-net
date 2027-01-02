@@ -310,10 +310,12 @@ class Duties:
 
     def http_request(self, url: str, method: str = "GET", body: "bytes | str" = b"", *,
                      headers: "dict[str, str] | None" = None, proxy: "str | None" = None, verify: bool = True,
-                     trust: "tuple[Certificate, ...]" = ()) -> HttpMessage:
+                     trust: "tuple[Certificate, ...]" = (), timeout: float = 300.0, connect_timeout: "float | None" = None) -> HttpMessage:
         """Ask a web server for something and return its whole answer. ``proxy=""`` goes there directly.
-        For https, ``verify=False`` takes any certificate, and ``trust`` adds authorities for this one time."""
+        For https, ``verify=False`` takes any certificate, and ``trust`` adds authorities for this one time.
+        ``timeout`` and ``connect_timeout`` are in seconds."""
         message, where, port, through, secure = self._web_question(url, method, body, headers, proxy, verify, trust)
+        start = self.clock.now
         try:
             ips = self.resolve_all(where)
         except SpectreError as exc:
@@ -322,8 +324,10 @@ class Duties:
             raise
         for last, ip in enumerate(ips, 1 - len(ips)):
             self._settle(ip)
+            gone = self.clock.now - start  # looking for the name counts too
+            left = {"timeout": max(0.01, timeout - gone), "connect_timeout": max(0.01, connect_timeout - gone) if connect_timeout else None}
             try:
-                return self._wait(lambda done, ip=ip: Fetch(self, ip, port, message, done, timeout=300.0, **secure))
+                return self._wait(lambda done, ip=ip, left=left: Fetch(self, ip, port, message, done, **left, **secure))
             except (NetworkError, TransportError) as exc:
                 if last:
                     continue

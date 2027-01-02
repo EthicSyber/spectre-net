@@ -20,6 +20,7 @@ from .flows import Gate, flow_of, is_error
 from .interfaces import Interface
 from .packets import ETH_IPV4, ETH_IPV6, IPv4
 from .vpn_ciphers import blake, blake_mac, clamp, seal, stretch, unseal, x25519
+from .virtual import blocked
 
 if TYPE_CHECKING:
     from .devices import PC
@@ -509,7 +510,7 @@ class WgPort(Interface):
 
 
 class SharedAddress(Gate):
-    """Lets VPN users go out with this computer's own address, as "iptables ... -j MASQUERADE" does."""
+    """Lets VPN users and virtual machines go out with this computer's own address, as "iptables ... -j MASQUERADE" does."""
 
     def __init__(self, device: "PC") -> None:
         self.device = device
@@ -536,14 +537,16 @@ class SharedAddress(Gate):
         if found:
             carry = self.connections.carry_error if is_error(packet) else self.connections.carry
             return carry(found[0], packet, found[1])
-        if not isinstance(iface, WgPort) or not iface.sharing or stack.is_local(packet.dst) or packet.ttl <= 1 \
+        if blocked(self, packet, iface):
+            return None
+        if not getattr(iface, "sharing", False) or stack.is_local(packet.dst) or packet.ttl <= 1 \
                 or is_error(packet):
             return packet
         try:
             out = stack.lookup(packet.dst)[0]
         except NoRouteError:
             return packet
-        if isinstance(out, WgPort) or not out.ip:
+        if out is iface or isinstance(iface, WgPort) and isinstance(out, WgPort) or not out.ip:
             return packet
         flow = flow_of(packet)
         borrowed = self.connections.borrow(flow, out.ip)
@@ -552,6 +555,19 @@ class SharedAddress(Gate):
             return None
         conn = self.connections.add(flow, borrowed, flow.dst, iface.name, out.name)
         return self.connections.carry(conn, packet, True)
+
+
+def share(device: "PC") -> None:
+    """Somebody in here uses the computer's own address."""
+    if device.stack.gate is None:
+        device.stack.gate = SharedAddress(device)
+
+
+def unshare(device: "PC") -> None:
+    """One of them is gone. The last one takes the table of conversations with it."""
+    if isinstance(device.stack.gate, SharedAddress) and not any(getattr(i, "sharing", False) for i in device.interfaces.values()):
+        device.stack.gate.reset()
+        device.stack.gate = None
 
 
 # --- settings, as wg-quick reads them ------------------------------------------------------------
@@ -601,8 +617,8 @@ def up(device: "PC", name: str, text: str) -> WgPort:
     if iface.dns:
         device.resolver.inside = [to_any(s) for s in iface.dns]
         device.resolver.cache.clear()
-    if iface.sharing and device.stack.gate is None:
-        device.stack.gate = SharedAddress(device)
+    if iface.sharing:
+        share(device)
     iface.refresh()
     return iface
 
@@ -621,10 +637,7 @@ def down(device: "PC", name: str) -> None:
         device.resolver.inside = []
         device.resolver.cache.clear()
     del device.interfaces[name]
-    if isinstance(device.stack.gate, SharedAddress) and not any(
-            isinstance(i, WgPort) and i.sharing for i in device.interfaces.values()):
-        device.stack.gate.reset()
-        device.stack.gate = None
+    unshare(device)
     device.routes_changed()
 
 

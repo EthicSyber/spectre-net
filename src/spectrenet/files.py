@@ -62,6 +62,21 @@ class Made:
     size: int = -1  # when the real thing is much longer than what "read" gives
 
 
+CLAIM = b"SPNSIZE"
+
+
+def claim(data: bytes, length: int, used: int) -> bytes:
+    """A file that stands for a much longer one, such as the disk of a virtual machine."""
+    return data + CLAIM + length.to_bytes(8, "big") + used.to_bytes(8, "big")
+
+
+def claimed(data: bytes) -> "tuple[int, int]":
+    """How long a file is, and how many bytes it really takes on the disk."""
+    if data[-23:-16] == CLAIM:
+        return int.from_bytes(data[-16:-8], "big"), int.from_bytes(data[-8:], "big")
+    return len(data), len(data)
+
+
 def tidy(path: str) -> str:
     """An absolute path without "." and ".."."""
     path = posixpath.normpath("/" + path.replace("\\", "/"))
@@ -99,7 +114,7 @@ class MemoryFiles:
 
     @property
     def used(self) -> int:
-        return self.system + sum(map(len, self.data.values()))
+        return self.system + sum(claimed(data)[1] for data in self.data.values())
 
     def facts_of(self, path: str) -> Facts:
         if path in self.made:
@@ -212,7 +227,7 @@ class MemoryFiles:
         return Entry(name, False, self.size_of(path), *about)
 
     def size_of(self, path: str) -> int:
-        return self.made[path].size if path in self.made and self.made[path].size >= 0 else len(self.get(path))
+        return self.made[path].size if path in self.made and self.made[path].size >= 0 else claimed(self.get(path))[0]
 
     def entries(self, path: str) -> "list[Entry]":
         if path in self.data or path in self.made:

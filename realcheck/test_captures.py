@@ -15,6 +15,10 @@ THINGS_TO_DO = {
     "datacentre": [("pc1", "curl http://shop.lab/"), ("web1", "ls /var/www"),
                    ("mon", "snmpwalk -v2c -c public 10.0.10.1")],
     "systems": [("linux", "sudo apt update"), ("linux", "sudo apt install -y cowsay"), ("windows", "winget install JernejSimoncic.Wget")],
+    "virtual": [("tower", "virsh net-start default"), ("tower", "virsh start wiki"), ("tower", "sleep 30"), ("tower", "curl http://192.168.122.2/"),
+                ("mac", "multipass launch --name box"), ("mac", "multipass exec box -- ping -c1 192.168.1.10")],
+    "cloud": [("laptop", "aws ec2 describe-instances"), ("laptop", "aws s3 ls s3://shop-backups"),
+              ("laptop", "ssh -i shop.pem -o StrictHostKeyChecking=no spectre@shop.lab.test ping -c1 198.51.100.53")],
     "world": [("pc2", "ping files.corp.lab"), ("anna", "curl http://files.corp.lab/")],
 }
 CHECKS = [f"-o{kind}.check_checksum:TRUE" for kind in ("ip", "tcp", "udp")]

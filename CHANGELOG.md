@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.18.0
+
+**New**
+
+- [Virtual machines](docs/virtual.md) from the command line: `virsh`, `virt-install`, `virt-clone` and `qemu-img` on Linux, Hyper-V in PowerShell on Windows, and
+  `multipass` on all three systems. Every machine is a whole computer with a disk, a console, snapshots and a network card. In Python they are in `pc.vms`.
+- Networks for them: NAT, isolated, bridges on the real card (`ip link add br0 type bridge`, `brctl`, `bridges:` in netplan), and virtual switches on Windows.
+- cloud-init: accounts, keys, packages, files and commands for the first start of a machine.
+- [A cloud](docs/cloud.md), the device `Cloud`: private networks, route tables, internet and NAT gateways, security groups, machines, key pairs, images, public addresses, buckets with
+  files and web sites, people with policies, and a log of who asked for what.
+- The command `aws` on Linux, Windows and a Mac, with `configure`, profiles, `--query`, and JSON, YAML, text and table output. Requests are signed and go over HTTPS.
+- The sample labs `virtual` and `cloud`, with five challenges on the website.
+- Events `vm.started`, `vm.stopped`, `cloud.machine`, `cloud.asked` and `cloud.refused`. Errors `VirtualizationError` and `CloudError`.
+- `http_request` takes `timeout` and `connect_timeout`, and `curl` knows `--connect-timeout`.
+- `PasswordAuthentication no` in `/etc/ssh/sshd_config` or `sshd_config.d` is obeyed.
+
+**Fixed**
+
+- The shell took `{a,b}` apart inside quotes when they began in the middle of a word, and did not expand braces inside braces.
+- `curl -m` is obeyed, and `curl -s` keeps quiet about failures.
+
+
 ## 0.17.0
 
 **New**

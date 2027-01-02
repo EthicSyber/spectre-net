@@ -95,6 +95,18 @@ class Doors:
             self.desks.append(Desk(self, conn, how, line))
 
 
+def _takes_passwords(device: Any) -> bool:
+    """What PasswordAuthentication says in the settings of a computer's SSH server. The first file that says something counts."""
+    if device.kind != "pc" or not device._files:
+        return True
+    own = device.files.own.data
+    for name in [*sorted(n for n in own if re.fullmatch(r"/etc/ssh/sshd_config\.d/[^/]+\.conf", n)), "/etc/ssh/sshd_config"]:
+        found = re.search(rb"(?im)^[ \t]*PasswordAuthentication[ \t]+(\w+)", own.get(name, b""))
+        if found:
+            return found[1].lower() != b"no"
+    return True
+
+
 class Desk:
     """One visitor from the network. What they type ends up in a terminal here."""
 
@@ -121,7 +133,7 @@ class Desk:
             self.wire.on_login = lambda *login: self._later(lambda: self._judge(*login))
             self.wire.on_allowed = lambda user, blob: logins.allows(user, blob)
             if logins.keys or not self.device.forwarding and self.device.kind == "pc":
-                self.wire.methods = "publickey,password"
+                self.wire.methods = "publickey,password" if _takes_passwords(self.device) else "publickey"
             self.wire.on_shell = self._shell
             self.wire.on_subsystem = self._subsystem
             self.wire.on_eof = lambda: self._later(self._no_more)

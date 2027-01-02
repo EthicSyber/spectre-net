@@ -53,6 +53,7 @@ class DhcpServer:
     excluded: list[tuple[IPv4Address, IPv4Address]] = field(default_factory=list)
     bindings: dict[IPv4Address, Binding] = field(default_factory=dict)
 
+    fixed: "dict[Mac, IPv4Address]" = field(default_factory=dict)  # those who always get the same one
     trust_agents: bool = True  # answer requests that a switch marked with option 82 but no relay sent on
 
     running: bool = False
@@ -112,6 +113,8 @@ class DhcpServer:
                      if p.network and near and near in p.network), None)
 
     def _free(self, ip: IPv4Address, pool: DhcpPool, mac: Mac) -> bool:
+        if mac in self.fixed or ip in self.fixed.values():
+            return self.fixed.get(mac) == ip and ip in pool.network
         held = self.bindings.get(ip)
         return (ip in pool.network and ip not in (pool.network.network_address, pool.network.broadcast_address)
                 and ip != pool.router and not self.device.stack.is_local(ip)
@@ -120,6 +123,8 @@ class DhcpServer:
 
     def _choose(self, pool: DhcpPool, message: DhcpMessage) -> IPv4Address | None:
         mine = [b.ip for b in self.bindings.values() if b.mac == message.client_mac]
+        if message.client_mac in self.fixed:
+            mine = [self.fixed[message.client_mac]]
         for ip in mine + ([message.requested_ip] if message.requested_ip else []):
             if self._free(ip, pool, message.client_mac):
                 return ip

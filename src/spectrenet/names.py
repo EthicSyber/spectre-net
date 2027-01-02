@@ -19,7 +19,7 @@ KIND_WORDS: dict[str, str] = {
     "homerouter": "home router", "microwave": "microwave oven", "ap": "access point", "wlc": "wireless controller",
     "loadbalancer": "load balancer", "proxy": "proxy server", "storage": "storage box", "monitor": "monitor",
     "modem": "modem", "headend": "head end", "tower": "cell tower", "mobilemodem": "mobile modem",
-    "vpn": "VPN gateway", "internet": "internet",
+    "vpn": "VPN gateway", "internet": "internet", "cloud": "cloud",
 }
 _SHORTER = {"microwave": "microwave", "tower": "tower"}  # other ways it writes them
 _LEADS = ("do", "no", "sudo", "run")  # words that may stand before a command

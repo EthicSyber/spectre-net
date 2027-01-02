@@ -140,6 +140,7 @@ class CopyCommands:
     def __init__(self, remote: "RemoteCommands") -> None:
         self.remote, self.t, self.d = remote, remote.t, remote.d
         self.local = Local(remote.t)
+        self.keys: "list[str]" = []  # "-i" and the key files, for ssh
 
     def commands(self) -> "dict[str, tuple[Callable[[list[str]], str], str]]":
         return {
@@ -158,6 +159,7 @@ class CopyCommands:
     def scp(self, args: "list[str]") -> str:
         names, port, flags = [], "22", set()
         args = list(args)
+        keys = self.keys = []
         while args:
             arg = args.pop(0)
             if len(arg) < 2 or arg[0] != "-" or names:
@@ -167,6 +169,7 @@ class CopyCommands:
                     raise TerminalError(f"option requires an argument -- '{arg[1]}'")
                 value = arg[2:] or args.pop(0)
                 port = value if arg[1] == "P" else port
+                keys += ["-i", value] * (arg[1] == "i")
             elif set(arg[1:]) - set("rOpqCv46s3BT"):
                 raise TerminalError(f"unknown option -- {(set(arg[1:]) - set('rOpqCv46s3BT')).pop()}")
             else:
@@ -244,11 +247,12 @@ class CopyCommands:
             finally:
                 if not isinstance(self.t.away, SftpShell):
                     session.close()
-        return self.remote.ssh(["-p", port, who], command, use=careful, subsystem="" if command else "sftp")
+        return self.remote.ssh(["-p", port, *self.keys, who], command, use=careful, subsystem="" if command else "sftp")
 
     # --- sftp --------------------------------------------------------------------------------
     def sftp(self, args: "list[str]") -> str:
         port, args = "22", list(args)
+        keys = self.keys = []
         while args and args[0][:1] == "-" and len(args[0]) > 1:
             flag = args.pop(0)
             if flag[1] in "Pio":
@@ -256,6 +260,7 @@ class CopyCommands:
                     raise TerminalError(f"option requires an argument -- '{flag[1]}'")
                 value = flag[2:] or args.pop(0)
                 port = value if flag[1] == "P" else port
+                keys += ["-i", value] * (flag[1] == "i")
         if not 1 <= len(args) <= 2:
             raise TerminalError("use: sftp [-P PORT] [USER@]HOST[:PATH]")
         who, path = self._far(args[0]) or (args[0], "")

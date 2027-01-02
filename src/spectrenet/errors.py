@@ -337,6 +337,16 @@ class NoFileError(FileError):
     code = "service.file.missing"
 
 
+class VirtualizationError(ServiceError):
+    """A virtual machine, or what it needs, did not do what it should."""
+    code = "service.vm"
+
+
+class CloudError(ServiceError):
+    """The cloud said no. ``details["name"]`` is its own name for that, such as UnauthorizedOperation."""
+    code = "service.cloud"
+
+
 class DeniedError(FileError):
     """Permission denied: the file belongs to somebody else."""
     code = "service.file.denied"

@@ -13,9 +13,12 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from .powershell_data import DataCommands
 from .powershell_dns import DnsCommands
+from .powershell_vms import VmCommands
 from .. import layout
 from ..addresses import is_any, to_any, to_any_network
+from ..files import claimed
 from ..errors import NameNotFoundError, SpectreError, TerminalError
+from ..virtual import Tap
 from .shell import Exact, Io
 
 if TYPE_CHECKING:
@@ -36,7 +39,8 @@ ALIASES = {
 SWITCHES = {"recurse", "force", "file", "directory", "hidden", "name", "descending", "unique", "autosize", "append", "nonewline", "wrap", "passthru", "raw", "whatif",
             "detailed", "includeusername", "confirm", "sum", "average", "maximum", "minimum", "line", "word", "character", "quiet", "simplematch", "casesensitive",
             "usebasicparsing", "asplaintext", "allmatches", "all", "nopassword", "listenonly", "notmatch", "restart", "ignorecase", "noemphasis", "cached", "examples",
-            "wait", "computerinfo", "last_", "asstring", "reset", "notypeinformation", "nti", "compress"}
+            "wait", "computerinfo", "last_", "asstring", "reset", "notypeinformation", "nti", "compress", "online", "norestart", "dynamic",
+            "fixed", "differencing", "turnoff", "save", "novhd", "managementos", "nocheck", "includeallchildsnapshots", "includeallsubfeature", "includemanagementtools"}
 MISSING = object()
 
 
@@ -119,7 +123,7 @@ def flat(value: Any) -> "list[Any]":
     return [] if value is None or value is MISSING else list(value) if isinstance(value, list) else [value]
 
 
-class PowerShell(DataCommands, DnsCommands):
+class PowerShell(DataCommands, DnsCommands, VmCommands):
     def __init__(self, cmd: "Cmd") -> None:
         self.cmd, self.t, self.d, self.disk = cmd, cmd.t, cmd.d, cmd.disk
         self.variables: "dict[str, Any]" = {}
@@ -1218,7 +1222,7 @@ class PowerShell(DataCommands, DnsCommands):
     def _cards(self, o: Any, rest: Any = ()) -> "list[tuple[int, Any]]":
         name = o.get("interfacealias", o.get("name", rest[0] if rest else None))
         number = o.get("interfaceindex", o.get("ifindex"))
-        found = [(n, i) for n, i in enumerate(self.d.interfaces.values(), 2) if (name is None or fnmatch.fnmatchcase(self.d.shown_name(i.name).lower(), show(name).lower()) or
+        found = [(n, i) for n, i in enumerate(self.d.interfaces.values(), 2) if (i.lasting or not i.physical and not isinstance(i, Tap)) and (name is None or fnmatch.fnmatchcase(self.d.shown_name(i.name).lower(), show(name).lower()) or
                                                                                  i.name == show(name)) and (number is None or n == int(_num(number)))]
         if not found and (name is not None or number is not None):
             raise PsError(f"No MSFT_NetAdapter objects found with property 'Name' equal to '{show(name if name is not None else number)}'. Verify the value of the property and retry.")
@@ -1433,7 +1437,8 @@ class PowerShell(DataCommands, DnsCommands):
         url = show(o.get("uri", rest[0] if rest else ""))
         url = url if "://" in url else "http://" + url
         try:
-            status, body = self.d.http_get(url)
+            answer = self.d.http_request(url)
+            status, body = answer.status, answer.body.decode("utf-8", "replace")
         except NameNotFoundError:
             raise PsError(f"Invoke-WebRequest : The remote name could not be resolved: '{re.sub('^.*://|[/:].*$', '', url)}'") from None
         except SpectreError as exc:
@@ -1441,7 +1446,8 @@ class PowerShell(DataCommands, DnsCommands):
         if status >= 400:
             raise PsError(f"Invoke-WebRequest : The remote server returned an error: ({status}).")
         if "outfile" in o:
-            self.disk.write(show(o["outfile"]), body)
+            self.d.clock.run((claimed(answer.body)[0] - len(answer.body)) / 1.1e8)
+            self.disk.write_bytes(show(o["outfile"]), answer.body)
             return None
         return Item("List", {"StatusCode": status, "StatusDescription": "OK", "Content": body, "RawContentLength": len(body.encode())}, body)
 
@@ -1756,7 +1762,11 @@ def _format(text: str, values: "list[Any]") -> str:
 COLUMNS = {"Process": ("Handles", "NPM(K)", "PM(K)", "WS(K)", "CPU(s)", "Id", "SI", "ProcessName"), "Service": ("Status", "Name", "DisplayName"),
            "Group": ("Count", "Name", "Group"), "Table4": ("Success", "Restart Needed", "Exit Code", "Feature Result"),
            "DnsZone": ("ZoneName", "ZoneType", "IsAutoCreated", "IsDsIntegrated", "IsReverseLookupZone", "IsSigned"),
-           "DnsRecord": ("HostName", "RecordType", "Type", "Timestamp", "TimeToLive", "RecordData"), "Route": ("ifIndex", "DestinationPrefix", "NextHop", "RouteMetric", "ifMetric")}
+           "DnsRecord": ("HostName", "RecordType", "Type", "Timestamp", "TimeToLive", "RecordData"), "Route": ("ifIndex", "DestinationPrefix", "NextHop", "RouteMetric", "ifMetric"),
+           "VM": ("Name", "State", "CPUUsage(%)=CPUUsage", "MemoryAssigned(M)=_Memory", "Uptime", "Status", "Version"), "VMSwitch": ("Name", "SwitchType", "NetAdapterInterfaceDescription"),
+           "VMNic": ("Name", "IsManagementOs", "VMName", "SwitchName", "MacAddress", "Status", "IPAddresses"),
+           "VMDisk": ("VMName", "ControllerType", "ControllerNumber", "ControllerLocation", "Path"),
+           "VMSnapshot": ("VMName", "Name", "SnapshotType", "CreationTime", "ParentSnapshotName")}
 
 
 def _cell(value: Any) -> str:
@@ -1764,9 +1774,11 @@ def _cell(value: Any) -> str:
 
 
 def _table(rows: "list[Item]", columns: "list[str]") -> str:
-    right = {c for c in columns if all(isinstance(r.find(c), (int, float)) and not isinstance(r.find(c), bool) or r.find(c) in (None, MISSING) for r in rows)
-             and any(isinstance(r.find(c), (int, float)) for r in rows)}
-    cells = [[_cell(r.find(c)).split("\n")[0][:60] for c in columns] for r in rows]
+    """A column may be written as TITLE=NAME."""
+    names, columns = [c.rpartition("=")[2] for c in columns], [c.partition("=")[0] for c in columns]
+    right = {c for c, n in zip(columns, names) if all(isinstance(r.find(n), (int, float)) and not isinstance(r.find(n), bool) or r.find(n) in (None, MISSING) for r in rows)
+             and any(isinstance(r.find(n), (int, float)) for r in rows)}
+    cells = [[_cell(r.find(n)).split("\n")[0][:60] for n in names] for r in rows]
     wide = [max(len(c), *(len(row[n]) for row in cells)) for n, c in enumerate(columns)]
 
     def line(values: "list[str]") -> str:

@@ -148,6 +148,11 @@ class DnsServer:
         self.forwarders = [to_any(ip)] if ip else []
 
     @property
+    def asker(self) -> "Device":
+        """Whose connection is used for asking others."""
+        return self.device
+
+    @property
     def full(self) -> bool:
         """Whether it works like the servers of the internet, and not from one simple table."""
         return bool(self.zones or self.ahead) or self.recursion is not None
@@ -651,7 +656,7 @@ class DnsServer:
             if not silent:  # nobody is left, and the last one can't be reached
                 finish(failed)
 
-        upstream = self.device.stack.udp_open(0, reply, lambda *_: ask())
+        upstream = self.asker.stack.udp_open(0, reply, lambda *_: ask())
         giving_up = moving_on = self.device.clock.after(FORWARD_TIMEOUT, finish, failed)
         moving_on = self.device.clock.after(FORWARD_NEXT, ask, True)
         ask()

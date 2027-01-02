@@ -109,6 +109,7 @@ class SystemCommands:
             "systemctl": (self.systemctl, "services: status, start, stop, restart, reload, enable, disable, list-units"),
             "service": (self.service, "the older way (service nginx restart)"),
             "journalctl": (self.journalctl, "the log (-u nginx, -n 20, -p err, -k, -b, -f, --since '10 min ago')"),
+            "snap": (self.snap, "programs from the snap store (snap install multipass, snap list, snap remove)"),
             "apt": (self.apt, "programs: apt update, install, remove, list --installed, search, show, upgrade"),
             "apt-get": (self.apt, "the same"),
             "apt-cache": (self.apt, "the same, for search, show and policy"),
@@ -879,7 +880,7 @@ class SystemCommands:
     def apt(self, args: "list[str]") -> str:
         opts, words, installed = [a for a in args if a.startswith("-")], [a for a in args if not a.startswith("-")], self.s.packages
         what, names = (words or [""])[0], words[1:]
-        known = installed.catalogue
+        known = {n: p for n, p in installed.catalogue.items() if not p.snap}
         if what == "list":
             chosen = [p for p in known.values() if "--installed" not in opts or p.name in installed.names]
             if "--upgradable" in opts:
@@ -923,6 +924,14 @@ class SystemCommands:
             there = [f"{n} is already the newest version ({known[n].version})." for n in names if n in installed.names and what == "install"]
             if not wanted:
                 return head + "\n".join([*there, nothing])
+            more: "list[Package]" = []
+            for p in wanted:  # grows while it goes through
+                found = [known[n] for n in p.needs if n not in installed.names and known[n] not in wanted]
+                more += found
+                wanted += found
+            wanted = [*reversed(more), *(p for p in wanted if p not in more)]
+            if more:
+                there += ["The following additional packages will be installed:", "  " + " ".join(sorted(p.name for p in more))]
             fetch, space = sizes(wanted)
             return (head + "\n".join([*there, "The following NEW packages will be installed:", "  " + " ".join(p.name for p in wanted),
                                       f"0 upgraded, {len(wanted)} newly installed, 0 to remove and 0 not upgraded.",
@@ -1012,6 +1021,46 @@ class SystemCommands:
                 if self.disk.is_folder(root) and not self.disk.exists(f"{root}/index.html"):
                     self.d.files.keep(f"{root}/index.html", f"<html><head><title>Welcome</title></head><body><h1>{p.name} works</h1>"
                                                             f"<p>This page is in {root}.</p></body></html>\n")
+        return "\n".join(out)
+
+    def snap(self, args: "list[str]") -> str:
+        installed, (what, *names) = self.s.packages, [a for a in args if not a.startswith("-")] or [""]
+        stock = {"aws-cli" if n == "awscli" else n: p for n, p in installed.catalogue.items() if p.snap or n == "awscli"}
+        here = [(n, p) for n, p in sorted(stock.items()) if p.name in installed.names]
+        if what == "list":
+            return _grid([("Name", "Version", "Rev", "Tracking", "Publisher", "Notes"), *((n, p.version, str(len(p.text) * 97), "latest/stable", "store", "classic" if n == "aws-cli" else "-") for n, p in here)]) \
+                if here else "No snaps are installed yet. Try 'snap install multipass'."
+        if what == "find":
+            return _grid([("Name", "Version", "Publisher", "Notes", "Summary"), *((n, p.version, "store", "-", p.text) for n, p in sorted(stock.items()) if not names or names[0] in n)])
+        if what not in ("install", "remove", "refresh") or what != "refresh" and not names:
+            raise self.t.plain("Usage: snap <command> [<options>...]\nCommonly used commands: find, install, list, remove", 64)
+        if not self.t.account.almighty:
+            raise self.t.plain(f'error: access denied (try with sudo)')
+        out = [] if names else ["All snaps up to date."]
+        for name in names:
+            p = stock.get(name)
+            if not p:
+                raise self.t.plain(f'error: snap "{name}" not found')
+            there = p.name in installed.names
+            if what == "remove":
+                if not there:
+                    raise self.t.plain(f'snap "{name}" is not installed')
+                installed.drop(p.name)
+                out.append(f"{name} removed")
+            elif there:
+                out.append(f'snap "{name}" is already installed, see \'snap help refresh\'' if what == "install" else f'snap "{name}" has no updates available')
+            elif what == "install":
+                if name == "aws-cli" and "--classic" not in args:
+                    raise self.t.plain(f'error: This revision of snap "{name}" was published using classic confinement and thus may perform\n'
+                                       "       arbitrary system changes outside of the security sandbox that snaps are usually confined to,\n"
+                                       f"       which may put your system at risk.\n\n       If you understand and want to proceed repeat the command including --classic.")
+                try:
+                    self.fetch(f"/linux/{p.name}")
+                except SpectreError as exc:
+                    raise self.t.plain(f"error: unable to contact snap store ({self._reason(exc)})") from None
+                self.d.clock.run(4.0)
+                installed.add(p.name)
+                out.append(f"{name} {p.version} from the snap store installed")
         return "\n".join(out)
 
     def dpkg(self, args: "list[str]") -> str:
@@ -1287,6 +1336,11 @@ class SystemCommands:
             at = d.wall.date() + timedelta(minutes=minutes)
             return f"{'Reboot' if again else 'Shutdown'} scheduled for {at:%a %Y-%m-%d %H:%M:%S} UTC, use 'shutdown -c' to cancel."
         return self.power("reboot" if again else "halt", [])
+
+
+def _grid(rows: "list[tuple[str, ...]]") -> str:
+    wide = [max(len(r[n]) for r in rows) + 2 for n in range(len(rows[0]))]
+    return "\n".join("".join(f"{c:<{w}}" for c, w in zip(r, wide)).rstrip() for r in rows)
 
 
 def _short(user: str) -> str:

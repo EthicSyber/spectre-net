@@ -60,6 +60,7 @@ from .stack import IPStack
 from .stateful import FlowGate
 from .styles import engine_name, port_names, shown_name, style_of
 from .tcp import TcpConnection
+from .vms import Hypervisor, Machine
 from .tunnels import Tunnel
 from .wlan import Heard, Profile, WlanPort
 from .dot1x import Supplicant
@@ -159,6 +160,9 @@ class Device(Duties):
             if self.dns_server:
                 self.dns_server.resume()
             self._duties_begin()
+
+    def leaving(self) -> None:
+        """Called before it is taken out of the network."""
 
     def emit(self, name: str, /, **data: Any) -> None:
         if self.network:
@@ -867,6 +871,8 @@ class PC(Device):
     kind = "pc"
     kind_of_computer = True
     ipv6 = True
+    guest: "Machine | None" = None  # the virtual machine that this computer is
+    _vms: "Hypervisor | None" = None
     copies = ("sftp", "scp")
 
     @renamed.settings(interfaces="ports")
@@ -927,6 +933,31 @@ class PC(Device):
             self.system.names.publish()
         return self._files
 
+    @property
+    def vms(self) -> "Hypervisor":
+        """The virtual machines in this computer, and their networks."""
+        if self._vms is None:
+            self._vms = Hypervisor(self)
+        return self._vms
+
+    def leaving(self) -> None:
+        if self._vms:
+            for machine in self._vms:
+                self._vms.forget(machine)
+        if self.guest:  # somebody takes the computer away, and leaves an empty machine
+            self.guest.detach()
+
+    def handle_frame(self, port: Port, frame: Ethernet) -> None:
+        if self._vms is None or not self._vms.take(port, frame):
+            super().handle_frame(port, frame)
+
+    def power_off(self) -> None:
+        if self._vms and self.powered:
+            self._vms.host_off()
+        super().power_off()
+        if self.guest:
+            self.guest.went_off()
+
     def _dns_made(self, server: DnsServer) -> None:
         if self.os == "linux":
             self.system.packages.names |= {"bind9", "bind9-utils"}
@@ -946,6 +977,8 @@ class PC(Device):
         super().attached()
         if self._system:
             self._system.wind_cron()
+        if self._vms:
+            self._vms.attached()
 
     def _come_back(self) -> None:
         if self.switched_on:  # and nobody pulled the plug meanwhile
@@ -960,22 +993,24 @@ class PC(Device):
         super().power_on()
         if self.powered and not was_on:
             self.system.boot()
+            if self._vms:
+                self._vms.host_on()
 
     def shown_name(self, interface: str) -> str:
         """What people see: "Ethernet" or "Wi-Fi" on Windows and a Mac, and "eth0" on Linux."""
         port = self.interfaces.get(interface)
-        if self.os == "linux" or port is None or port.point_to_point:
+        if self.os == "linux" or port is None or port.point_to_point or not port.lasting:
             return interface
         if port.wireless:
             return "Wi-Fi"
-        number = [i.name for i in self.interfaces.values() if not i.wireless and not i.point_to_point].index(interface) + 1
+        number = [i.name for i in self.interfaces.values() if not i.wireless and not i.point_to_point and i.lasting].index(interface) + 1
         return "Ethernet" if number == 1 else f"Ethernet {number}"
 
     def device_name(self, interface: str) -> str:
         """What the system itself says: en0 on a Mac, where Wi-Fi comes first."""
-        if self.os != "macos" or interface not in self.interfaces or self.interfaces[interface].point_to_point:
+        if self.os != "macos" or interface not in self.interfaces or self.interfaces[interface].point_to_point or not self.interfaces[interface].lasting:
             return interface
-        cards = sorted((i for i in self.interfaces.values() if not i.point_to_point), key=lambda i: not i.wireless)
+        cards = sorted((i for i in self.interfaces.values() if not i.point_to_point and i.lasting), key=lambda i: not i.wireless)
         return f"en{[i.name for i in cards].index(interface)}"
 
     def engine_name(self, name: str) -> str:

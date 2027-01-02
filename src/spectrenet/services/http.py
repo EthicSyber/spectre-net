@@ -121,10 +121,14 @@ class HttpServer:
             self._done(conn, message, 404, "Not found\n")
 
     def _done(self, conn: TcpConnection, message: HttpMessage, status: int, body: "bytes | str") -> None:
-        headers = {"Server": "spectre-net", "Content-Type": "text/html"}
+        path = message.target.partition("?")[0]
+        headers = {"Server": "spectre-net", "Content-Type": "application/octet-stream" if path.endswith((".img", ".iso", ".qcow2", ".vhdx")) else "text/html"}
         if self.max_age is not None and status == 200:
             headers["Cache-Control"] = f"max-age={self.max_age}" if self.max_age else "no-store"
-        self._send(conn, message, response(status, body, headers))
+        self._finish(conn, message, response(status, body, headers))
+
+    def _finish(self, conn: TcpConnection, message: HttpMessage, answer: HttpMessage) -> None:
+        self._send(conn, message, answer)
         self.busy = max(0, self.busy - 1)
         if self._waiting:
             later = self._waiting.popleft()
@@ -142,6 +146,17 @@ class HttpServer:
         except SpectreError:
             return  # whoever asked has gone
         conn.close()
+
+
+class HttpService(HttpServer):
+    """A web server where a function answers everything. It gets the request and the address of whoever asks."""
+
+    def __init__(self, device: "Device", answer: "Callable[[HttpMessage, Any], HttpMessage]", port: int = 80, **options: Any) -> None:
+        self.answer = answer
+        super().__init__(device, {}, port, **options)
+
+    def _work(self, conn: TcpConnection, message: HttpMessage) -> None:
+        self._finish(conn, message, self.answer(message, conn.remote[0]))
 
 
 class Fetch:

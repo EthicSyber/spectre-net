@@ -51,8 +51,10 @@ The comparison ran on Ubuntu 24.04 on 31 December 2026 and 1 January 2027, with 
 | WireGuard | wireguard-go | a tunnel with traffic both ways |
 | Load balancer and proxy | curl | pages through both |
 | Cameras (RTSP) and calls (SIP) | FFmpeg, SIPp | a film, a registration and a whole call |
-| Recordings of all eleven sample labs | Wireshark 4.2 | no broken message and no wrong checksum |
+| Recordings of all sample labs | Wireshark 4.2 | no broken message and no wrong checksum |
 | 80 Linux commands with their mistakes | the same commands on Ubuntu 24.04 | the text on the screen, word for word, without times and hardware addresses |
+| Virtual machines: `virsh`, `virt-install`, `qemu-img` | libvirt 10.0, virt-install 4.1, QEMU 8.2 | 60 commands with their mistakes, line by line and with their exit codes, on a real virtual machine and on ours |
+| `aws`, the command line of the cloud | AWS CLI 1.46 and 2.27, moto 5.2, botocore, jmespath | 60 commands against a free stand-in for the cloud, the signatures byte for byte, and tables, text and queries for thousands of made-up answers |
 | The shell on Linux, and `sed`, `awk`, `find`, `sort` and some 50 other tools | bash 5.2 and Ubuntu 24.04 | 210 small scripts, whose output and exit codes have to be the same |
 | Windows: `ping`, `tracert`, `ipconfig`, `route print`, `arp`, `netstat` | the same commands on a live Windows computer at GitHub | the messages word for word, the labels, headings and columns |
 
@@ -81,6 +83,9 @@ These differences were found this way and are fixed. A test keeps each of them f
 * The first version of the shell for 0.16 differed from bash in every third script: how words are split, what goes on inside a pipe, how `sed` and
   `awk` count, and how dozens of complaints are worded.
 
+* `{a,b}` in the middle of a word with quotes was taken apart in the shell, `curl -m` was ignored and `curl -s` still complained.
+* Machines made with `--osinfo` without a system had the wrong disks and network cards, and `qemu-img` resolved the name of a base image from the wrong folder.
+
 * `dig`, `host` and `nslookup` knew only the simplest answers, and our DNS server never said who is in charge of a name.
 
 ## Known differences that stay
@@ -96,6 +101,7 @@ These differences were found this way and are fixed. A test keeps each of them f
   file, where the real one sorts it. A whole zone takes a few bytes less than from BIND.
 * `named-checkzone` does not look names outside the zone up.
 * The DNS server of Windows, its PowerShell commands, `dns.log`, `nslookup` on Windows and `ip dns server` on Cisco are written from knowledge, not compared.
+* `virsh net-dhcp-leases` forgets the leases when a lab is opened again.
 * `netstat` leaves out the sockets inside the computer, `route print` the IPv6 half, and `arp -a` on Windows the fixed
   entries for multicast.
 * Open vSwitch 3.3 often does not answer a proposal on its spare port. Then the port opens after 30 seconds, not one.
@@ -119,6 +125,8 @@ Nobody has compared these with the real thing. They follow standards, public man
 * PPP, PPPoE, serial lines, GRE, modems, mobile networks, and the times and distances on the simulated internet.
 * RAID rebuild times, printers, phones beyond the calls above, and the monitoring pages.
 * Asking a real server for a whole IPv6 network: no free one in Ubuntu's list was at hand, so only ours lent us one.
+* What the cloud itself decides and answers: states and their timing, rules, routes, policies and most messages. It follows the public manual, and no real cloud was asked.
+* Hyper-V and multipass.
 * The command prompt beyond the commands above, batch files and PowerShell, and everything on a Mac. They follow the public manuals, and no Windows or Mac
   was asked. The shell on a Mac is the one that was compared on Linux, with the differences of zsh and the BSD tools that we know of.
 * `apt`, `systemctl`, `journalctl`, `netplan`, `useradd` and the other commands that change a whole Linux system.
@@ -131,7 +139,7 @@ computer. A check is skipped when its program is missing.
 
 ```
 sudo apt install $(grep -v '^#' realcheck/programs.txt)
-pip install -e . pytest
+pip install -e . pytest awscli "moto[server]"
 sudo env "PATH=$PATH" python -m pytest realcheck
 ```
 

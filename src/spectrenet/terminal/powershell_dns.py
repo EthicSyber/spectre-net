@@ -47,8 +47,17 @@ class DnsCommands:
         from .powershell import Item, PsError, show
         self._raised(name)
         wanted = show(o.get("name", rest[0] if rest else ""))
+        if wanted.lower() == "hyper-v":
+            vms = self.d.vms
+            needed = vms.feature != ("on" if install else "")
+            if needed:
+                vms.feature = "pending" if install else "leaving"
+                if "restart" in o:
+                    return self.t.power(True) or None
+            return Item("Table4", {"Success": True, "Restart Needed": "Yes" if needed else "No", "Exit Code": "SuccessRestartRequired" if needed else "NoChangeNeeded",
+                                   "Feature Result": ["Hyper-V"] if needed else []})
         if wanted.lower() != "dns":
-            raise PsError(f"{name} : ArgumentNotValid: The role, role service, or feature name is not valid: '{wanted}'. Only DNS can be installed here.")
+            raise PsError(f"{name} : ArgumentNotValid: The role, role service, or feature name is not valid: '{wanted}'. Only DNS and Hyper-V can be installed here.")
         there = self.d.dns_server is not None
         if install and not there:
             self.d.system.names.install()
@@ -66,7 +75,10 @@ class DnsCommands:
     def _do_Get_WindowsFeature(self, o: Any, rest: Any, values: Any) -> Any:
         from .powershell import Item
         on = self.d.dns_server is not None
-        return Item("Custom", {"Display Name": f"[{'X' if on else ' '}] DNS Server", "Name": "DNS", "Install State": "Installed" if on else "Available"})
+        more = self.d.vms.feature
+        return [Item("Custom", {"Display Name": f"[{'X' if on else ' '}] DNS Server", "Name": "DNS", "Install State": "Installed" if on else "Available"}),
+                Item("Custom", {"Display Name": f"[{'X' if more == 'on' else ' '}] Hyper-V", "Name": "Hyper-V",
+                                "Install State": "Installed" if more == "on" else "InstallPending" if more == "pending" else "Available"})]
 
     # --- zones --------------------------------------------------------------------------------------------------------------
     def _described(self, zone: Zone) -> Any:

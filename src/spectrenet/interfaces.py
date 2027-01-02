@@ -86,6 +86,8 @@ class OspfSettings:
 class Interface:
     """Anything that can hold an IP address."""
 
+    lasting = True  # False for those that a program on the device makes, which are gone when it is
+    physical = False
     point_to_point = False  # True when there is only one possible receiver, so nobody asks for MAC addresses
     wireless = False  # a radio, or a way to one
     has_neighbours = True  # False when nobody else could have the same address
@@ -191,6 +193,7 @@ class Port(Interface):
     def __init__(self, device: "Device", name: str, index: int, *, switched: bool = False) -> None:
         super().__init__(device, name)
         self.index = index
+        self.given_mac: "Mac | None" = None  # instead of the one it was built with
         self.link: "Link | None" = None
         self.switched = switched
         self.mode = "access"
@@ -223,7 +226,7 @@ class Port(Interface):
 
     @property
     def mac(self) -> Mac:
-        return Mac(self.device.base_mac.value + 1 + self.index)
+        return self.given_mac or Mac(self.device.base_mac.value + 1 + self.index)
 
     @property
     def bandwidth(self) -> int:

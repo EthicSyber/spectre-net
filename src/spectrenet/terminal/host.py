@@ -13,7 +13,7 @@ from ipaddress import ip_interface
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 
 from ..addresses import Mac, endpoint, is_any, to_any_network, to_ip, to_ip6, to_network
-from ..errors import (AddressError, SpectreError, DhcpError, DhcpTimeoutError, DnsError,
+from ..errors import (AddressError, ConfigurationError, SpectreError, DhcpError, DhcpTimeoutError, DnsError,
                       NameNotFoundError, NetworkError, NoRouteError,
                       NoSourceAddressError, RouteError, TcpRefusedError, TerminalError, TransportError,
                       UnknownCommandError, UnknownInterfaceError)
@@ -21,6 +21,7 @@ from ..interfaces import Interface, Port
 from ..layout import KERNEL
 from ..stack import ArpEntry
 from ..tools import PingReply
+from ..virtual import SwitchPort, Tap
 from ..names import Names
 from . import wifi, wireguard
 from .base import Terminal, table
@@ -28,6 +29,8 @@ from .cmd import Cmd
 from .disk import Disk
 from .inspecting import InspectCommands
 from .mac import MacCommands
+from .aws import AwsCommands
+from .multipass import MultipassCommands
 from .remote_access import RemoteCommands
 from .server import ServerCommands
 from .shell import Exact, Io, Jump, Parser, Shell, SyntaxTrouble, Unfinished
@@ -35,6 +38,7 @@ from .lookups import LookupCommands
 from .unix_files import FileCommands
 from .unix_system import SystemCommands
 from .unix_text import TextCommands
+from .virsh import VirshCommands
 from .web import WebCommands
 from .windows import WindowsCommands
 from .wired import WiredCommands
@@ -160,7 +164,8 @@ class HostTerminal(Terminal):
             "ver": (self._uname, "the same, Windows style"),
         }
         known |= {**more.commands(), **WebCommands(self, more).commands(), **self._inspect.commands(),
-                  **WindowsCommands(self).commands(), **LookupCommands(self).commands(), **WiredCommands(self, more).commands(), **remote.commands()}
+                  **WindowsCommands(self).commands(), **LookupCommands(self).commands(), **WiredCommands(self, more).commands(), **remote.commands(),
+                  **MultipassCommands(self).commands(), **AwsCommands(self).commands()}
         last: dict[str, tuple[Callable[[list[str]], str], str]] = {
             "history": (self._history, "show earlier commands"), "clear": (lambda _: "\x1b[H\x1b[2J", "clear the screen"),
             "cls": (lambda _: "\x1b[H\x1b[2J", "the same, Windows style"), "help": (self._help, "show this list"),
@@ -184,7 +189,7 @@ class HostTerminal(Terminal):
         aliases: dict[str, tuple[Callable[[list[str]], str], str]] = {
             "dir": (self._files.ls, "list files, Windows style"), "copy": (self._files.cp, "copy files, Windows style"),
             "del": (self._files.rm, "delete files, Windows style"), "findstr": (self._texts.grep, "grep, Windows style")}
-        self.commands = {**known, **files, **self._texts.commands(), **SystemCommands(self).commands(), **aliases, **built_in, **last}
+        self.commands = {**known, **files, **self._texts.commands(), **SystemCommands(self).commands(), **VirshCommands(self).commands(), **aliases, **built_in, **last}
 
     # --- who and where --------------------------------------------------------------------
     @property
@@ -244,7 +249,16 @@ class HostTerminal(Terminal):
 
     def _needs_word(self) -> bool:
         who = self.account
-        return not who.almighty and who.name in self.device.logins.names and self.device.clock.now > self.trusted_until
+        return not who.almighty and who.name in self.device.logins.names and self.device.clock.now > self.trusted_until and not self._wordless(who)
+
+    def _wordless(self, who: "Account") -> bool:
+        """Whether /etc/sudoers lets them do everything without a password."""
+        own = self.device.files.own
+        for path in (p for p in own.data if p in ("/etc/sudoers", "/private/etc/sudoers") or p.startswith(("/etc/sudoers.d/", "/private/etc/sudoers.d/"))):
+            for name in re.findall(r"^\s*(%?[\w.-]+)\s+ALL\s*=\s*(?:\([^)]*\))?\s*NOPASSWD:\s*ALL\s*$", own.data[path].decode("utf-8", "replace"), re.M):
+                if name == who.name or name[1:] in who.groups and name[0] == "%":
+                    return True
+        return False
 
     @property
     def search_path(self) -> str:
@@ -323,8 +337,9 @@ class HostTerminal(Terminal):
     def _cron(self) -> None:
         """Do what was due while an earlier command let time go by."""
         from ..cron import CronJob
+        from ..first_start import Setup
         net = self.device.network
-        while net and net.jobs and isinstance(net.jobs[0], CronJob):
+        while net and net.jobs and isinstance(net.jobs[0], (CronJob, Setup)):
             net.jobs.popleft().work()
 
     def _line(self, line: str) -> str:
@@ -428,7 +443,7 @@ class HostTerminal(Terminal):
             io.err.append(self._unknown(name) + "\n")
             return 127
         except PlainError as exc:
-            io.err.append(exc.message + "\n")
+            io.err += [exc.message + "\n"] if exc.message else []
             self.status = exc.details.get("status", 1)
         except SpectreError as exc:
             io.err.append(f"{self.shell.me if name in ('cd', 'pushd', 'popd') and not self.mac else ''}{name}: {exc.message}\n")
@@ -442,7 +457,7 @@ class HostTerminal(Terminal):
             return f"{self.shell.me}command not found: {name}"
         package = self.device.system.packages.missing(name)
         if package:
-            return f"Command '{name}' not found, but can be installed with:\nsudo apt install {package.name}"
+            return f"Command '{name}' not found, but can be installed with:\nsudo {'snap' if package.snap else 'apt'} install {package.name}"
         return f"{self.shell.me if self.shell._script else ''}{name}: command not found"
 
     def _run_file(self, name: str, args: "list[str]", io: "Io") -> int:
@@ -857,16 +872,19 @@ class HostTerminal(Terminal):
                         "    inet6 ::1/128 scope host", "       valid_lft forever preferred_lft forever"]
             if names:
                 return "\n".join(out)
+        vms = self.device._vms
         for number, i in enumerate(self.device.interfaces.values(), 2):
             if names and i.name not in names:
                 continue
+            master = vms.master_of(i) if vms else ""
+            of = f"master {master} {group}" if master else group
             flags = self._flags(i)
             if i.point_to_point:
                 out += [f"{number}: {i.name}: <{flags}> mtu {i.mtu} qdisc noqueue state "
-                        f"{'UNKNOWN' if i.is_up else 'DOWN'} {group} qlen 1000", "    link/none"]
+                        f"{'UNKNOWN' if i.is_up else 'DOWN'} {of} qlen 1000", "    link/none"]
             else:
-                out += [f"{number}: {i.name}: <{flags}> mtu {i.mtu} qdisc fq_codel state "
-                        f"{'UP' if i.is_up else 'DOWN'} {group} qlen 1000",
+                out += [f"{number}: {i.name}: <{flags}> mtu {i.mtu} qdisc {'noqueue' if isinstance(i, SwitchPort) else 'fq_codel'} state "
+                        f"{'UP' if i.is_up else 'DOWN'} {of} qlen 1000",
                         f"    link/ether {i.mac} brd ff:ff:ff:ff:ff:ff"]
             if i.address and not link_only and self._family != 6:
                 client = self.device.dhcp_clients.get(i.name)
@@ -925,6 +943,28 @@ class HostTerminal(Terminal):
         return out
 
     def _ip_link(self, args: list[str]) -> str:
+        if args and args[0] in ("add", "del", "delete") and self.device.os == "linux":
+            self.need("RTNETLINK answers: Operation not permitted")
+            kind, words = self._after(args, "type"), [a for a in args[1:] if a not in ("dev", "name")]
+            name = words[0] if words else ""
+            if args[0] == "add":
+                if kind != "bridge":
+                    raise PlainError('only bridges can be made here: ip link add NAME type bridge' if kind else
+                                     'Not enough information: "type" argument is required')
+                try:
+                    self.device.vms.add_bridge(name).own.set_admin(False)
+                except ConfigurationError as exc:
+                    raise PlainError(exc.message) from None
+                return ""
+            self._card(name)
+            if name not in self.device.vms.bridges:
+                raise PlainError("RTNETLINK answers: Operation not supported")
+            self.device.vms.drop_bridge(name)
+            return ""
+        if args[:2] == ["type", "bridge"] or args[:1] == ["master"] and len(args) == 2:
+            vms = self.device.vms
+            found = [i.name for i in self.device.interfaces.values() if (isinstance(i, SwitchPort) if args[0] == "type" else vms.master_of(i) == args[1])]
+            return "\n".join(self._ip_addr([name], link_only=True) for name in found)
         if args and args[0] == "set":
             self.need("RTNETLINK answers: Operation not permitted")
             rest = [a for a in args[1:] if a != "dev"]
@@ -933,6 +973,13 @@ class HostTerminal(Terminal):
                 return ""
             if len(rest) == 3 and rest[1] == "mtu":
                 self._card(rest[0]).mtu = _whole(rest[2], 68, 1500)
+                return ""
+            if len(rest) == 3 and rest[1] == "master" or rest[1:] == ["nomaster"]:
+                card, bridge = self._card(rest[0]), "" if rest[1] == "nomaster" else rest[2]
+                if bridge and bridge not in self.device.vms.bridges:
+                    raise PlainError("Error: argument \"" + bridge + "\" is wrong: Device does not exist" if bridge not in self.device.interfaces else
+                                     "RTNETLINK answers: Operation not supported")
+                self.device.vms.enslave(bridge, card.name)
                 return ""
             if len(rest) == 2:
                 raise PlainError(f'Error: either "dev" is duplicate, or "{rest[1]}" is a garbage.')
@@ -1196,6 +1243,8 @@ class HostTerminal(Terminal):
                     *([field("DNS Suffix Search List", d.resolver.domain)] if d.resolver.domain else []), ""]
         sure = "(Preferred)" if what == "all" else ""
         for number, i in enumerate(d.interfaces.values(), 2):
+            if isinstance(i, Tap):
+                continue  # Windows does not show where machines are plugged in
             kind = "Wireless LAN" if i.wireless else "Ethernet"
             out += [f"{kind} adapter {self._adapter(i)}:", ""]
             if not i.is_up:
@@ -1238,6 +1287,8 @@ class HostTerminal(Terminal):
     def _adapter(self, iface: Interface) -> str:
         if iface.wireless:
             return "Wi-Fi"
+        if isinstance(iface, SwitchPort):
+            return iface.name
         index = iface.index if isinstance(iface, Port) else 0
         return "Ethernet" if index == 0 else f"Ethernet {index + 1}"
 
@@ -1273,6 +1324,9 @@ class HostTerminal(Terminal):
                 self._lease(name)
         except DhcpError:
             return "No DHCPOFFERS received.\nNo working leases in persistent database - sleeping."
+        except AddressError:
+            self.device.set_ip(name, None)
+            raise
         client = self.device.dhcp_clients[name]
         return (f"DHCPACK of {client.lease.your_ip} from {client.server}\n"
                 f"bound to {client.lease.your_ip} -- renewal in {(client.lease.lease or 0) // 2} seconds."

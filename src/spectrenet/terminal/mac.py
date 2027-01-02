@@ -27,7 +27,7 @@ VERSION, BUILD = "26.2", "25C56"
 class MacCommands:
     SHARED = ("traceroute", "traceroute6", "nslookup", "dig", "host", "rndc", "named-checkconf", "named-checkzone", "wg", "wg-quick", "lp", "lpr", "ffplay", "nc", "curl", "wget", "nmap",
               "iperf3", "telnet", "ssh", "scp", "sftp", "ssh-keygen", "ssh-copy-id", "tcpdump", "snmpwalk", "snmpget", "snmpset",
-              "showmount", "df", "mount", "umount", "date", "jobs", "fg", "timeout", "logger")
+              "showmount", "multipass", "aws", "df", "mount", "umount", "date", "jobs", "fg", "timeout", "logger")
     ABSENT = ("free", "tac", "tree_", "dir", "copy", "del", "findstr", "useradd", "watch")
 
     def __init__(self, terminal: "HostTerminal") -> None:

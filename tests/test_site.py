@@ -22,7 +22,20 @@ def _at(switch: str) -> list:
 
 SNOOP = [*_at("sw1"), ("sw1", "ip dhcp snooping"), ("sw1", "ip dhcp snooping vlan 10"), ("sw1", "interface g0/8"),
          ("sw1", "ip dhcp snooping trust")]
+POLICY = '{"Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::my-pages/*"}], "Version": "2012-10-17"}'
 SOLUTIONS = {
+    "The wiki will not start": [("tower", "virsh net-start default"), ("tower", "virsh start wiki"), ("", "wait 30"), ("tower", "curl http://192.168.122.2/")],
+    "A machine of your own": [("win", "powershell"), ("win", "New-VHD -Path C:\\web.vhdx -ParentPath C:\\images\\spectre-linux-1.vhdx -Differencing"),
+                              ("win", 'New-VM -Name web -MemoryStartupBytes 2GB -VHDPath C:\\web.vhdx -SwitchName "Default Switch"'), ("win", "Start-VM web")],
+    "The shop is closed": [("laptop", "aws ec2 authorize-security-group-ingress --protocol tcp --port 80 --cidr 0.0.0.0/0 --group-id "
+                                      "$(aws ec2 describe-security-groups --filters Name=group-name,Values=web --query SecurityGroups[0].GroupId --output text)"),
+                           ("laptop", "curl http://shop.lab.test/")],
+    "Who was that?": [("laptop", "aws iam update-access-key --user-name intern --status Inactive --access-key-id "
+                                 "$(aws iam list-access-keys --user-name intern --query AccessKeyMetadata[0].AccessKeyId --output text)")],
+    "A page without a computer": [("laptop", "echo '<h1>Mine</h1>' > index.html"), ("laptop", "aws s3 mb s3://my-pages"), ("laptop", "aws s3 cp index.html s3://my-pages/"),
+                                  ("laptop", "aws s3 website s3://my-pages --index-document index.html"), ("laptop", "aws s3api delete-public-access-block --bucket my-pages"),
+                                  ("laptop", f"aws s3api put-bucket-policy --bucket my-pages --policy '{POLICY}'"),
+                                  ("desk", "curl http://my-pages.s3-website-us-east-1.cloud.spectre.test/")],
     "First contact": [("pc1", "ping www.office.lab")],
     "Cut the wire": [("", "unplug sw1 core"), ("", "wait 60"), ("pc1", "ping www.office.lab")],
     "Bottle the spectres": [("", "capture lab.pcap"), ("pc1", "ping www.office.lab"), ("", "capture stop")],

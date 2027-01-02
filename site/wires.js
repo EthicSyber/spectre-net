@@ -67,6 +67,7 @@
     tower: function (c) { path(c, [-9, 17, 0, -7, 9, 17]); path(c, [-5.5, 8, 5.5, 8]); path(c, [-3, 1, 3, 1]); path(c, [-5.5, 8, 3, 1]); wave(c, 0, -8, 2); },
     mobilemodem: function (c) { box(c, -14, 2, 28, 12, 3); path(c, [-8, 8, -7.6, 8]); path(c, [-3, 8, -2.6, 8]); path(c, [9, 2, 9, -8]); wave(c, 0, -2, 2); },
     vpn: function (c) { path(c, [0, -17, 14, -12, 14, 1, 8, 11, 0, 17, -8, 11, -14, 1, -14, -12], true); box(c, -5.5, -2, 11, 9, 1.5); c.moveTo(-3.5, -2); c.lineTo(-3.5, -5); c.arc(0, -5, 3.5, Math.PI, 0); c.lineTo(3.5, -2); },
+    cloud: function (c) { c.moveTo(-10, 11); c.bezierCurveTo(-21, 11, -21, -3, -11, -3); c.bezierCurveTo(-10, -15, 7, -16, 9, -5); c.bezierCurveTo(20, -6, 21, 11, 10, 11); c.closePath(); },
     internet: function (c) { c.moveTo(17, 0); c.arc(0, 0, 17, 0, 7); c.moveTo(7, 0); c.ellipse(0, 0, 7, 17, 0, 0, 7); path(c, [-17, 0, 17, 0]); path(c, [-14.5, -9, 14.5, -9]); path(c, [-14.5, 9, 14.5, 9]); }
   };
   function wave(c, x, y, n) {

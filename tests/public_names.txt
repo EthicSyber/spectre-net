@@ -23,6 +23,14 @@ CiscoDevice.save_configuration: save_configuration()
 CiscoDevice.saved_text: saved_text: str
 CiscoDevice.shown_name: shown_name(name: str, unit: bool = True) -> str
 CiscoDevice.start_over: start_over(commands: str = '', keep: bool = True)
+Cloud.account: account: str
+Cloud.call: call( service: str, action: str, *, user: str = '', source: str = '', **parameters: Any, ) -> dict[str, Any]
+Cloud.image: image: str
+Cloud.launch: launch( name: str, *, kind: str = 't3.micro', subnet: str | None = None, groups: list[str] | None = None, key: str | None = None, user_data: str = '', **more: Any, ) -> Any
+Cloud.load: load(data: dict[str, Any])
+Cloud.machine: machine(name: str) -> CloudMachine
+Cloud.pool: pool: IPv4Network
+Cloud: Cloud( name: str, ip: str | None = 'dhcp', gateway: str | None = None, dns: str | list[str] | None = None, *, public: str | None = None, region: str = 'us-east-1', domain: str = 'cloud.spectre.test', user: str = 'spectre', limit: int = 20, )
 Device.add_ip6: add_ip6(interface: str, address: str = 'auto')
 Device.add_ip: add_ip(interface: str, address: str)
 Device.add_route: add_route(network: str, via: str, distance: int = 1)
@@ -38,9 +46,10 @@ Device.free_port: free_port() -> Port
 Device.gateway6: gateway6: IPv6Address | None
 Device.gateway: gateway: IPv4Address | None
 Device.http_get: http_get(url: str, **options: Any) -> tuple[int, str]
-Device.http_request: http_request( url: str, method: str = 'GET', body: bytes | str = b'', *, headers: dict[str, str] | None = None, proxy: str | None = None, verify: bool = True, trust: tuple[Certificate, ...] = (), ) -> HttpMessage
+Device.http_request: http_request( url: str, method: str = 'GET', body: bytes | str = b'', *, headers: dict[str, str] | None = None, proxy: str | None = None, verify: bool = True, trust: tuple[Certificate, ...] = (), timeout: float = 300.0, connect_timeout: float | None = None, ) -> HttpMessage
 Device.interface: interface(name: str) -> Interface
 Device.ip6: ip6(interface: str | None = None) -> list[IPv6Address]
+Device.leaving: leaving()
 Device.list_files: list_files(path: str = '/') -> list[Entry]
 Device.log_to: log_to(*servers: str)
 Device.make_folder: make_folder(path: str)
@@ -216,6 +225,7 @@ PC.scan: scan() -> list[Heard]
 PC.shown_name: shown_name(interface: str) -> str
 PC.sign_out: sign_out(interface: str = 'eth0')
 PC.system: system: System
+PC.vms: vms: Hypervisor
 PC.watch_camera: watch_camera(camera: str, seconds: float = 5.0) -> StreamResult
 PC.wifi: wifi: WlanPort | None
 PC: PC( name: str, ip: str | None = None, gateway: str | None = None, dns: str | list[str] | None = None, *, os: str = 'linux', ports: int = 1, ip6: str | None = None, gateway6: str | None = None, ipv6: bool | None = None, wifi: bool = False, )
@@ -291,6 +301,7 @@ error AddressOverlapError: config.address.overlap
 error AmbiguousCommandError: terminal.ambiguous
 error CertificateError: service.tls.certificate
 error ChecksumError: packet.decode.checksum
+error CloudError: service.cloud
 error ConfigurationError: config
 error DeniedError: service.file.denied
 error DeviceError: config.device
@@ -349,6 +360,7 @@ error UnknownAddressError: config.address.unknown
 error UnknownCommandError: terminal.unknown
 error UnknownDeviceError: config.device.unknown
 error UnknownInterfaceError: config.interface.unknown
+error VirtualizationError: service.vm
 error VlanError: config.vlan
 error VoiceError: service.voice
 error WirelessError: service.wifi
@@ -372,6 +384,9 @@ event channel.joined: channel interface reason
 event channel.left: channel interface reason
 event channel.misconfig: interface
 event channel.suspended: channel interface reason
+event cloud.asked: action client error service user
+event cloud.machine: machine state
+event cloud.refused: dst inbound machine port proto src
 event config.changed: by where
 event connection.closed: bytes client client_out in_interface number out_interface proto reason seconds server server_out
 event connection.opened: client client_out in_interface number out_interface proto server server_out
@@ -505,6 +520,8 @@ event tftp.stored: client file stored
 event tls.established: certificate client host server
 event tls.failed: client reason server
 event tunnel.recursion: interface
+event vm.started: machine
+event vm.stopped: machine reason
 event voice.call: called caller
 event voice.registered: ip number
 event voice.unregistered: ip number

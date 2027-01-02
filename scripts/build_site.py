@@ -74,6 +74,8 @@ PAGES = [
         ("systems", "docs/systems.md", "Linux, Windows and Mac"),
         ("saving", "docs/saving.md", "Save a configuration"),
         ("dns", "docs/dns.md", "DNS and its logs"),
+        ("virtual", "docs/virtual.md", "Virtual machines"),
+        ("cloud", "docs/cloud.md", "A cloud"),
         ("signing-in", "docs/signing-in.md", "Signing in"),
         ("port-logins", "docs/port-logins.md", "Logins on switch ports"),
         ("https", "docs/https.md", "HTTPS and certificates"),
@@ -112,7 +114,7 @@ MISSING: list[str] = []  # links to things that don't exist, found while rewriti
 
 # The hardware on the landing page: class, drawing, a word about it. Left out if this version doesn't have it.
 HARDWARE = [
-    ("PC", "pc", "Linux or Windows"), ("Switch", "switch", "VLANs, spanning tree"), ("Layer3Switch", "switch3", "Routes between VLANs"),
+    ("PC", "pc", "Linux, Windows or macOS"), ("Switch", "switch", "VLANs, spanning tree"), ("Layer3Switch", "switch3", "Routes between VLANs"),
     ("Router", "router", "Cisco, Juniper, Arista, MikroTik"), ("Firewall", "firewall", "ASA style"), ("HomeRouter", "home", "NAT, Wi-Fi, port forwarding"),
     ("AccessPoint", "ap", "2.4 and 5 GHz"), ("WirelessController", "controller", "Runs the access points"), ("Laptop", "laptop", "Roams between them"),
     ("Smartphone", "smartphone", "Wi-Fi only"), ("Phone", "phone", "SIP calls you can rate"), ("Camera", "camera", "Streams over RTSP"),
@@ -121,12 +123,12 @@ HARDWARE = [
     ("LoadBalancer", "loadbalancer", "HAProxy style"), ("ProxyServer", "proxy", "Squid style"), ("Storage", "storage", "RAID, NFS, iSCSI"),
     ("Monitor", "monitor", "SNMP and logs"), ("Modem", "modem", "Cable, DSL or fibre"), ("HeadEnd", "headend", "The other end of the line"),
     ("CellTower", "tower", "4G and 5G"), ("MobileModem", "mobilemodem", "Moves between towers"), ("VpnGateway", "vpn", "WireGuard"),
-    ("Internet", "internet", "36 cities, real distances"),
+    ("Internet", "internet", "36 cities, real distances"), ("Cloud", "cloud", "Machines and storage to rent"),
 ]
 HARDWARE_NAMES = {"Layer3Switch": "Layer 3 switch", "HomeRouter": "Home router", "AccessPoint": "Access point",
                   "LoadBalancer": "Load balancer", "ProxyServer": "Proxy", "Storage": "Storage box", "Monitor": "Monitoring server",
                   "HeadEnd": "CMTS, DSLAM and OLT", "CellTower": "Mobile tower", "MobileModem": "Mobile modem",
-                  "VpnGateway": "VPN gateway", "Internet": "The internet",
+                  "VpnGateway": "VPN gateway", "Internet": "The internet", "Cloud": "Cloud",
                   "WirelessController": "Wireless controller", "UnmanagedSwitch": "Unmanaged switch",
                   "MediaConverter": "Media converter", "PowerInjector": "Power injector", "Microwave": "Microwave oven"}
 SCENES = [("Ping a server", [("pc1", "ping -c 2 www.office.lab")]), ("Open a web page", [("pc3", "curl http://www.office.lab/")]),

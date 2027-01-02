@@ -9,12 +9,12 @@ import posixpath
 import re
 import zlib
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from .. import layout
 from ..addresses import is_any, to_any, to_any_network
 from ..computer import Process, terminal_name
-from ..errors import ConfigurationError, DeniedError, FileError, NoFileError, RouteError, ServiceError, SpectreError, TerminalError
+from ..errors import DeniedError, FileError, NoFileError, RouteError, ServiceError, SpectreError, TerminalError
 from .disk import reason
 from .editor import edit
 from .powershell import PowerShell
@@ -55,7 +55,7 @@ class Cmd:
 
     SHARED = ("ping", "tracert", "pathping", "ipconfig", "arp", "netstat", "nslookup", "getmac", "lpr", "curl", "certutil", "nmap", "iperf3",
               "ffplay", "dig", "wg", "wg-quick", "ssh", "telnet", "ssh-keygen", "scp", "sftp", "w32tm", "wget", "showmount", "snmpwalk", "snmpget",
-              "snmpset", "Test-NetConnection", "test-netconnection", "tnc", "grep")
+              "snmpset", "multipass", "aws", "Test-NetConnection", "test-netconnection", "tnc", "grep")
     INSIDE = ("dir", "cd", "chdir", "type", "copy", "move", "ren", "rename", "del", "erase", "md", "mkdir", "rd", "rmdir", "set", "echo", "ver",
               "date", "time", "vol", "pushd", "popd", "title", "rem", "start", "cls", "exit", "call", "path", "pause", "assoc", "color", "verify", "help")
 
@@ -119,7 +119,7 @@ class Cmd:
             "notepad": (lambda args: edit(self.t, "notepad", args), "change a file, line by line (see docs/systems.md)"),
             "timeout": (self.timeout, "wait so many seconds (timeout /t 5)"), "pushd": (self.pushd, "go to a folder, and remember this one"),
             "popd": (self.popd, "go back to it"), "start": (self.start_, "run a program (/b in the background)"),
-            "title": (lambda _: "", "the name of the window"), "color": (lambda _: "", "its colours"), "rem": (lambda _: "", "a note"),
+            "title": (lambda _: "", "the name of the window"), "vmconnect": (self.vmconnect, "the screen of a virtual machine (vmconnect localhost NAME)"), "color": (lambda _: "", "its colours"), "rem": (lambda _: "", "a note"),
             "pause": (lambda _: "Press any key to continue . . .", "wait for a key"), "chcp": (lambda _: "Active code page: 437", "the code page"),
             "driverquery": (lambda _: "\nModule Name  Display Name           Driver Type\n============ ====================== =============\n"
                                       "e1i68x64     Spectre Network Card   Kernel", "the drivers"),
@@ -153,6 +153,19 @@ class Cmd:
             return False
         self.shell = self.deep.pop()
         return True
+
+    def vmconnect(self, args: "list[str]") -> str:
+        """The window of Hyper-V, as text."""
+        from .console import Seat
+        if self.d.vms.feature not in ("on", "leaving"):
+            raise Trouble("'vmconnect' is not recognized as an internal or external command,\noperable program or batch file.")
+        machine = next((m for m in self.d.vms.of("hyperv") if args[1:] and m.name.lower() == args[1].lower()), None)
+        if not machine:
+            raise Trouble("use: vmconnect localhost NAME" if len(args) < 2 else f"The virtual machine '{args[1]}' was not found on this computer.")
+        if not machine.running:
+            raise Trouble(f"The virtual machine '{machine.name}' is turned off. To start it: Start-VM {machine.name}")
+        said = f"Connected to {machine.name}. ^] closes the window.\n"
+        return said + self.t._visit(Seat(machine), "")  # type: ignore[arg-type]
 
     def _other(self, shell: str, args: "list[str]") -> str:
         flag = next((n for n, a in enumerate(args) if a.lower() in ("/c", "/k", "-c", "-command", "-file", "-f")), None)

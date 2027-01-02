@@ -1,9 +1,12 @@
 """Ready-made labs to try things on."""
 from __future__ import annotations
 
+from typing import Any
+
 from .appliances import Camera, Printer
 from .access_point import AccessPoint
 from .certificates import CertificateAuthority
+from .cloud import Cloud
 from .controller import WirelessController
 from .devices import PC, Laptop, Layer3Switch, Router, Switch
 from .firewall import Firewall
@@ -19,6 +22,7 @@ from .plain import Hub, MediaConverter, UnmanagedSwitch
 from .servers import LoadBalancer, ProxyServer
 from .services.zones import write_zone
 from .storage import Storage
+from .vms import DiskImage
 from .vpn import VpnGateway
 
 
@@ -1516,6 +1520,147 @@ host "$name.badname.test" > /dev/null
 """
 
 
+def virtual(seed: int = 0) -> Network:
+    """Three computers that can have computers inside: libvirt on Linux, Hyper-V on Windows, multipass on a Mac.
+
+    ::
+
+        tower (Linux) ----\\
+        win (Windows) ----- home --- repo   (images of systems, packages, DNS)
+        mac --------------/
+
+    tower has a machine called wiki, which nobody can start since yesterday. Images to make new ones from are on tower in
+    /var/lib/libvirt/images, on win in C:\\images, and on http://packages.spectre.test/images/.
+    """
+    net = Network(seed)
+    home = net.add(HomeRouter("home"))
+    repo = net.add(PC("repo", "192.168.1.10/24", "192.168.1.1", dns="192.168.1.10"))
+    tower, win, mac = (net.add(PC(name, "dhcp", dns="192.168.1.10", os=os)) for name, os in (("tower", "linux"), ("win", "windows"), ("mac", "macos")))
+    for pc in (tower, win, mac, repo):
+        net.connect(pc, home)
+    repo.serve_packages()
+    repo.serve_dns({"packages.spectre.test": "192.168.1.10", "wiki.home.test": "192.168.1.50"})
+    for package in ("libvirt-daemon-system", "libvirt-clients", "virtinst", "qemu-utils", "bridge-utils"):
+        tower.system.packages.add(package)
+    mac.system.packages.add("multipass")
+    win.vms.enable()
+    tower.vms.write_image("/var/lib/libvirt/images/spectre-linux-1-cloudimg-amd64.img", DiskImage(size=3758096384, os="linux", setup=True))
+    win.files.own.folders_to("/C:/images")
+    win.vms.write_image("/C:/images/spectre-linux-1.vhdx", DiskImage("vhdx", size=3758096384, os="linux", setup=True))
+    tower.write_file("/home/user/user-data", FIRST_START)
+    net.run(20)
+    wiki = tower.vms.create("wiki", memory=1024, cpus=1, size=10)
+    inside = wiki.computer
+    assert inside is not None
+    inside.clock.run(60, until=lambda: bool(wiki.ip))
+    inside.system.packages.add("nginx")
+    inside.system.start("nginx")
+    inside.write_file("/var/www/html/index.html", "<h1>Wiki</h1>\n<p>You are reading a page from a computer inside a computer.</p>\n")
+    wiki.shutdown()
+    net.run(30, until=lambda: not wiki.running)
+    tower.vms.networks["default"].autostart = False
+    tower.vms.stop_network("default")
+    return net
+
+
+FIRST_START = """#cloud-config
+# what a new machine does when it starts for the first time
+users:
+  - name: ada
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: false
+    plain_text_passwd: workshop
+ssh_pwauth: true
+packages:
+  - nginx
+runcmd:
+  - echo "<h1>Hello from $(hostname)</h1>" > /var/www/html/index.html
+"""
+
+
+def cloud(seed: int = 0) -> Network:
+    """A small shop that rents its computers from a cloud.
+
+    ::
+
+        laptop (Linux) ---\\                        /--- cloud   (networks, machines, buckets and accounts to rent)
+                           home --- isp --- sw ----
+        desk (Windows) ---/                        \\--- names   (DNS and packages)
+
+    The command "aws" on both computers talks to the cloud: laptop has the keys of the owner, desk those of the intern. The
+    shop runs on a machine called web, at http://shop.lab.test/, and since this morning nobody can open it.
+    """
+    net = Network(seed)
+    home, isp, sw = net.add(HomeRouter("home")), net.add(Router("isp", {"g0/0": "203.0.113.1/24", "g0/1": "198.51.100.1/24"})), net.add(UnmanagedSwitch("sw"))
+    laptop, desk = net.add(PC("laptop", "dhcp", dns="198.51.100.53")), net.add(PC("desk", "dhcp", dns="198.51.100.53", os="windows"))
+    names = net.add(PC("names", "198.51.100.53/24", "198.51.100.1", dns="198.51.100.53"))
+    sky = net.add(Cloud("cloud", "198.51.100.10/24", "198.51.100.1", dns="198.51.100.53"))
+    net.connect(laptop, home)
+    net.connect(desk, home)
+    isp.configure("""
+        ip dhcp excluded-address 203.0.113.1 203.0.113.9
+        ip dhcp pool HOMES
+         network 203.0.113.0 255.255.255.0
+         default-router 203.0.113.1
+         dns-server 198.51.100.53
+        """)
+    net.connect(home.wan, isp["g0/0"])
+    for device in (isp["g0/1"], names, sky):
+        net.connect(device, sw)
+    names.serve_packages()
+    names.serve_dns({"packages.spectre.test": "198.51.100.53"}, forwarder="198.51.100.10")
+    net.run(30)
+
+    def ask(service: str, action: str, **parameters: Any) -> "dict[str, Any]":
+        return sky.call(service, action, source="203.0.113.10", **parameters)
+
+    def tag(kind: str, name: str) -> "list[dict[str, Any]]":
+        return [{"ResourceType": kind, "Tags": [{"Key": "Name", "Value": name}]}]
+    vpc = ask("ec2", "CreateVpc", CidrBlock="10.0.0.0/16", TagSpecifications=tag("vpc", "shop"))["Vpc"]["VpcId"]
+    front, back = (ask("ec2", "CreateSubnet", VpcId=vpc, CidrBlock=block, AvailabilityZone="us-east-1a", TagSpecifications=tag("subnet", name))["Subnet"]["SubnetId"]
+                   for block, name in (("10.0.1.0/24", "front"), ("10.0.2.0/24", "back")))
+    door = ask("ec2", "CreateInternetGateway", TagSpecifications=tag("internet-gateway", "shop"))["InternetGateway"]["InternetGatewayId"]
+    ask("ec2", "AttachInternetGateway", InternetGatewayId=door, VpcId=vpc)
+    table = ask("ec2", "CreateRouteTable", VpcId=vpc, TagSpecifications=tag("route-table", "front"))["RouteTable"]["RouteTableId"]
+    ask("ec2", "CreateRoute", RouteTableId=table, DestinationCidrBlock="0.0.0.0/0", GatewayId=door)
+    ask("ec2", "AssociateRouteTable", RouteTableId=table, SubnetId=front)
+    ask("ec2", "ModifySubnetAttribute", SubnetId=front, MapPublicIpOnLaunch=True)
+    group = ask("ec2", "CreateSecurityGroup", GroupName="web", Description="who may reach the shop", VpcId=vpc)["GroupId"]
+    inner = ask("ec2", "CreateSecurityGroup", GroupName="stock", Description="only the shop may ask", VpcId=vpc)["GroupId"]
+    for port in (22, 80):
+        ask("ec2", "AuthorizeSecurityGroupIngress", GroupId=group, IpProtocol="tcp", FromPort=port, ToPort=port, CidrIp="0.0.0.0/0")
+    ask("ec2", "AuthorizeSecurityGroupIngress", GroupId=inner, IpPermissions=[{"IpProtocol": "-1", "UserIdGroupPairs": [{"GroupId": group}]}])
+    pair = ask("ec2", "CreateKeyPair", KeyName="shop")
+    page = "<h1>The shop</h1>\\n<p>Open all day, on a rented computer.</p>"
+    web = sky.launch("web", subnet=front, groups=[group], key="shop",
+                     user_data=f"#!/bin/bash\napt-get update\napt-get install -y nginx\necho -e '{page}' > /var/www/html/index.html\n")
+    sky.launch("stock", kind="t3.nano", subnet=back, groups=[inner], key="shop")
+    address = ask("ec2", "AllocateAddress", Domain="vpc")
+    ask("ec2", "AssociateAddress", AllocationId=address["AllocationId"], InstanceId=sky.machine("web").id)
+    names.dns_server.add("shop.lab.test", address["PublicIp"])
+    net.run(60, until=lambda: "nginx" in web.system.packages.names)
+    ask("s3", "CreateBucket", Bucket="shop-backups")
+    sky.s3.put("shop-backups", "orders/2025-12-31.csv", b"order,pieces\n1001,3\n1002,1\n")
+
+    ask("iam", "CreateUser", UserName="intern")
+    ask("iam", "AttachUserPolicy", UserName="intern", PolicyArn="arn:aws:iam::aws:policy/PowerUserAccess")
+    key = ask("iam", "CreateAccessKey", UserName="intern")["AccessKey"]
+    for pc, package, top, access, secret in ((laptop, "awscli", "/home/user", sky.access_key, sky.secret_key),
+                                             (desk, "Amazon.AWSCLI", "C:\\Users\\user", key["AccessKeyId"], key["SecretAccessKey"])):
+        pc.system.packages.add(package)
+        pc.files.own.folders_to(pc.files.at(f"{top}/.aws"))
+        pc.write_file(f"{top}/.aws/credentials", f"[default]\naws_access_key_id = {access}\naws_secret_access_key = {secret}\n")
+        pc.write_file(f"{top}/.aws/config", "[default]\nregion = us-east-1\n")
+    laptop.write_file("/home/user/shop.pem", pair["KeyMaterial"] + "\n")
+    laptop.files.own.own("/home/user/shop.pem", mode=0o400)
+    net.run(120)
+    sky.call("ec2", "DescribeSecurityGroups", user="intern", source="203.0.113.10")
+    sky.call("ec2", "RevokeSecurityGroupIngress", user="intern", source="203.0.113.10", GroupId=group, IpProtocol="tcp", FromPort=80, ToPort=80, CidrIp="0.0.0.0/0")
+    isp.save_configuration()
+    return net
+
+
 LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones, "branches": branches,
         "wireless": wireless, "datacentre": datacentre, "world": world,
-        "vendors": vendors, "systems": systems, "dns": dns}
+        "vendors": vendors, "systems": systems, "dns": dns, "virtual": virtual, "cloud": cloud}

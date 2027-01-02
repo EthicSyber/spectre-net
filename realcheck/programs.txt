@@ -47,3 +47,4 @@ wget
 wireguard-go
 wireguard-tools
 wpasupplicant
+mawk

@@ -15,6 +15,7 @@ from spectrenet import PC, Network
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="needs Linux")
 
+PROGRAMS = ["/usr/bin", "/bin"]
 FILES = r'''
 mkdir -p docs/old docs/new "two words"
 printf 'apple 3 red\nbanana 12 yellow\ncherry 7 red\ndate 1 brown\nelder 7 black\n' > fruit
@@ -229,7 +230,7 @@ awk '$1 ~ /^b/ || $3 !~ /e/' fruit; awk 'BEGIN{print substr("hello",2,3), length
 awk '{$3="x"}1' OFS=, fruit; awk 'BEGIN{print match("foobar","o+"), RSTART, RLENGTH; x="aXbX"; print gsub("X","-",x), x; print "a" "b" 1+2, 1==1.0, "10"<"9", 10<9}'
 awk 'BEGIN{"echo hi" | getline x; print x; while ((getline l < "nums") > 0) n++; print n; exit 3}'; echo $?; awk 'BEGIN{print -3%2, 010, "3x"+1; printf("%c%5.1f|%-4d|%03d\n", 65, 2.25, 7, 7)}'
 awk 'BEGIN { do { i++ } while (i < 5); print i; if (!(3 in a)) print "no"; print length() }' < nums; awk '/two/,/three/' dup; awk 'END{print NR}' nothing; echo $?
-find . -name 'a.txt' -o -name 'c.md' | sort; find docs ! -name '*.txt' -type f | sort; find docs -size +2c -type f; find docs -path '*old*' | sort; find . -iname '*.MD'
+find . -name 'a.txt' -o -name 'c.md' | sort; find docs ! -name '*.txt' -type f | sort; find docs -size +2c -type f | sort; find docs -path '*old*' | sort; find . -iname '*.MD'
 find docs -name '*.txt' -exec cat {} + | sort; find docs -mindepth 1 -maxdepth 1 -type d -printf '%f %y\n' | sort; find docs \( -name a.txt -o -name b.txt \) -print | sort; find docs -newer fruit | head -0
 grep -rn b docs | sort; grep -rl a docs fruit | sort; grep -vc red fruit; grep -on '[aeiou]' nums fruit | head -3; grep -E '(an){2}' fruit; grep '[[:upper:]]' fruit people; grep -x two dup; grep '' empty; echo $?
 grep -L red fruit dup; grep -m1 red fruit; grep 'a\|e' fruit | wc -l; grep -P '\d{2}' fruit; grep -- -x fruit; echo $?; grep '^$' fruit; echo $?; grep -Hn red fruit; grep -ic RED fruit;
@@ -266,6 +267,18 @@ def plain(text, home="/home/user"):
     return re.sub(r"(?m)^bash: -c: ", "bash: ", text).replace("’", "'").replace("‘", "'").rstrip("\n")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def awk_of_ubuntu():
+    """A folder where `awk` is mawk, as on a fresh Ubuntu. Where gawk is installed too, `awk` means gawk."""
+    folder = tempfile.mkdtemp()
+    os.chmod(folder, 0o755)
+    os.symlink("/usr/bin/mawk", os.path.join(folder, "awk"))
+    PROGRAMS.insert(0, folder)
+    yield
+    PROGRAMS.remove(folder)
+    shutil.rmtree(folder)
+
+
 def real(script):
     home = tempfile.mkdtemp()
     try:
@@ -273,7 +286,7 @@ def real(script):
             os.chown(home, 65534, 65534)
             os.chmod(home, 0o755)
         who = {"user": 65534, "group": 65534, "extra_groups": []} if not os.geteuid() else {}
-        env = {"HOME": home, "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "TZ": "UTC"}
+        env = {"HOME": home, "PATH": ":".join(PROGRAMS), "LC_ALL": "C.UTF-8", "TZ": "UTC"}
         subprocess.run(["bash", "-c", FILES], cwd=home, env=env, check=True, **who)
         done = subprocess.run(["bash", "-c", "umask 022\n" + script], cwd=home, env=env, timeout=10, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, **who)

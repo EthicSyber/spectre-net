@@ -532,6 +532,7 @@ class TcpLayer:
         self.listeners: dict[int, Callable[[TcpConnection], None]] = {}
         self.probes: "dict[int, Callable]" = {}  # ports that a scan asks from, and who wants the answers
         self.guards: dict[int, Callable[[IP], bool]] = {}  # who may use a port, if not everybody
+        self.places: dict[int, Callable[[IP], bool]] = {}  # on which of our addresses a port listens, if not on all
         self.connections: dict[tuple, TcpConnection] = {}
 
     @property
@@ -548,6 +549,7 @@ class TcpLayer:
     def unlisten(self, port: int) -> None:
         self.listeners.pop(port, None)
         self.guards.pop(port, None)
+        self.places.pop(port, None)
 
     def connect(self, dst: IP, port: int, *, src: IP | None = None, ttl: int | None = None,
                 background: bool = False) -> TcpConnection:
@@ -587,7 +589,8 @@ class TcpLayer:
         elif seg.flags & RST:
             return
         elif seg.flags & SYN and not seg.flags & ACK and seg.dport in self.listeners \
-                and (seg.dport not in self.guards or self.guards[seg.dport](packet.src)):
+                and (seg.dport not in self.guards or self.guards[seg.dport](packet.src)) \
+                and (seg.dport not in self.places or self.places[seg.dport](packet.dst)):
             conn = TcpConnection(self, local, remote, "SYN_RCVD")
             conn.their_first, conn.rcv_nxt = seg.seq, (seg.seq + 1) % _MOD
             conn._agree(seg)

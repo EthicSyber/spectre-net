@@ -131,7 +131,7 @@ def test_dns_over_tcp_and_answers_too_long_for_udp():
 def test_dns_survives_types_it_does_not_know():
     net, me, _ = office()
     assert me.query("www.lab", "TYPE65") == ()
-    assert DnsMessage.decode(DnsMessage(1, DnsQuestion("a.lab", "TYPE65")).encode()).question.type == "TYPE65"
+    assert DnsMessage.decode(DnsMessage(1, DnsQuestion("a.lab", "TYPE999")).encode()).question.type == "TYPE999"
     with pytest.raises(errors.PacketError):
         DnsMessage(1, DnsQuestion("a.lab", "TYPE70000")).encode()
 
@@ -320,7 +320,7 @@ def test_open_sockets_the_linux_way():
 def test_dig_and_ifconfig_the_linux_way():
     _, me, shell = office()
     out = shell("dig www.lab")
-    assert ";; flags: qr aa rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0" in out
+    assert ";; flags: qr aa rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1" in out
     assert "\n;www.lab.\t\t\tIN\tA\n" in out and "\nwww.lab.\t\t300\tIN\tA\t10.0.2.10\n" in out
     assert "status: NXDOMAIN" in shell("dig no.lab") and shell("dig +short -x 10.0.2.10") == "www.lab."
     out = shell("ifconfig")

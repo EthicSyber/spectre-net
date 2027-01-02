@@ -114,8 +114,8 @@ def plain(text: str) -> str:
         (r"= [\d./]+ ms", "= T ms"), (r"[\d.]+ ?ms\b", "T ms"), (r"uid \d+", "uid U"), (r"id: \d+", "id: N"),
         (r"\d+ msec", "T msec"), (r"packets \d+  bytes \d+ \(.*\)", "packets N  bytes N"),
         (r"DiG \S+", "DiG V"), (r"(LISTEN +0 +)\d+ *", r"\1N "), (r"REACHABLE|DELAY|STALE", "KNOWN"),
-        # our DNS programs do not use the EDNS extension, and do not print the date
-        (r"\n;; OPT PSEUDOSECTION:\n; EDNS.*", "\n"), (r"ADDITIONAL: 1", "ADDITIONAL: 0"), (r"\n;; WHEN.*", ""),
+        # dnsmasq has no cookies, and the date differs
+        (r"\n;; OPT PSEUDOSECTION:\n; EDNS.*(\n; COOKIE.*)?", "\n"), (r"ADDITIONAL: 1", "ADDITIONAL: 0"), (r"\n;; WHEN.*", ""),
         (r"flags: qr aa", "flags: qr"), (r"\t\d+\tIN", "\tN\tIN"),
         (r"(?s)Active UNIX domain sockets.*", ""), (r"rcvd: \d+", "rcvd: N"), (r"(?m)^ *inet6 .*\n(       valid_lft.*\n)?", ""), (r" ::1/128", ""),
     ):

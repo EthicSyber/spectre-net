@@ -12,6 +12,7 @@ from ..qos import COS_TO_DSCP
 from ..recovery import CAUSES
 from ..snooping import ARP_RATE
 from ..storm import TRAFFIC
+from ..services.dns import RouterNames
 from ..tunnels import Tunnel
 
 if TYPE_CHECKING:
@@ -44,6 +45,8 @@ def running_config(device: "CiscoDevice", access: bool = True) -> str:
         lines.append(f"ip domain-name {device.resolver.domain}")
     if device.resolver.servers and not device.resolver.from_dhcp:
         lines.append("ip name-server " + " ".join(map(str, device.resolver.servers)))
+    if isinstance(device.dns_server, RouterNames):
+        lines.append("ip dns server")
     lines += [f"ip host {name} {ip}" for name, ip in device.resolver.hosts.items()]
     lines += [f"ipv6 host {name} {ipv6.upper(ip)}" for name, ip in device.resolver.hosts6.items()]
     if device.stack.v6.forwarding:

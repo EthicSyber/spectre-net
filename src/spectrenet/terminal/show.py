@@ -246,6 +246,10 @@ def hosts(d: "CiscoDevice") -> str:
            "Host                      Flags      Age Type   Address(es)"]
     out += [f"{name:<26}(perm, OK)  0   IP    {ip}" for name, ip in r.hosts.items()]
     out += [f"{name:<26}(perm, OK)  0   IPv6  {str(ip).upper()}" for name, ip in r.hosts6.items()]
+    if d.dns_server:
+        cache, now = d.dns_server.recursor.cache, d.clock.now
+        out += [f"{name:<26}(temp, OK)  0   {'IP  ' if row.type == 'A' else 'IPv6'}  {row.value.upper()}" for (name, _), known in cache.items() if known.until > now
+                for row in known.records if row.type in ("A", "AAAA")]
     return "\n".join(out)
 
 

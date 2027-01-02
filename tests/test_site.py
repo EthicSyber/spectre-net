@@ -65,6 +65,12 @@ SOLUTIONS = {
     "Three languages": [(name, "echo hello > notes.txt") for name in ("linux", "windows", "mac")],
     "Saved is saved": [("r1", "enable"), ("r1", "configure terminal"), ("r1", "hostname gateway"), ("r1", "end"), ("r1", "write memory"), ("r1", "reload"),
                        ("r1", "y")],
+    "Who asks for strange names?": [("", "wait 120"), ("resolver", "tail /var/log/named/query.log"), ("kiosk", "crontab -l"), ("kiosk", "crontab -r")],
+    "The shop has no address": [("ns1", "named-checkconf -z"), ("ns1", "sudo sed -i 's/8O/80/' /etc/bind/db.shop.test"), ("ns1", "sudo rndc reload shop.test"),
+                                ("ada", "curl http://www.shop.test/")],
+    "One more name": [("ns1", "echo 'blog IN A 198.51.100.80' | sudo tee -a /etc/bind/db.office.test"),
+                      ("ns1", "sudo sed -i -E 's/[0-9]+ +; serial/2099010101 ; serial/' /etc/bind/db.office.test"),
+                      ("ns1", "sudo rndc reload office.test"), ("", "wait 5")],
     "Walk through walls": [("", "walk laptop 26 8"), ("", "walk laptop 44 12")],
 }
 WRONG = ("Invalid input", "Incomplete command", "not found", "needs different words", "Something went wrong", "Lab commands:",

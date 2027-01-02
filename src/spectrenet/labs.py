@@ -17,6 +17,7 @@ from .network import Network
 from .phones import Phone
 from .plain import Hub, MediaConverter, UnmanagedSwitch
 from .servers import LoadBalancer, ProxyServer
+from .services.zones import write_zone
 from .storage import Storage
 from .vpn import VpnGateway
 
@@ -1430,6 +1431,91 @@ done
 """
 
 
+def dns(seed: int = 0) -> Network:
+    """A small internet of names: a root server, one for "test.", two that share office.test, and an office whose own DNS server asks them all.
+
+    ::
+
+        ada (Linux) ------\\                              /--- root   (a.root.test, the top)
+        grace (Windows) --- sw1 --- r1 --- isp --- sw2 ------ tld    (test.)
+        kiosk ------------/  |                             \\--- ns1, ns2   (office.test and shop.test, and their copies)
+                        resolver                            \\-- web    (www.office.test, www.shop.test)
+
+    resolver remembers answers and writes every question down, in /var/log/named/query.log. Something in the office asks for strange
+    names every minute, and somebody made a mistake in the zone file of shop.test on ns1. All of Linux is open to "sudo".
+    """
+    net = Network(seed)
+    ada, kiosk = net.add(PC("ada", ip="dhcp")), net.add(PC("kiosk", ip="dhcp"))
+    grace = net.add(PC("grace", ip="dhcp", os="windows"))
+    resolver = net.add(PC("resolver", "10.0.0.53/24", gateway="10.0.0.1", dns="127.0.0.1"))
+    far = {name: net.add(PC(name, f"198.51.100.{last}/24", gateway="198.51.100.1", dns=f"198.51.100.{last}" if name != "web" else "198.51.100.11"))
+           for name, last in (("root", 4), ("tld", 5), ("ns1", 11), ("ns2", 12), ("web", 80))}
+    sw1, sw2 = net.add(Switch("sw1")), net.add(Switch("sw2"))
+    r1, isp = net.add(Router("r1", {"g0/0": "10.0.0.1/24", "g0/1": "203.0.113.2/30"})), net.add(Router("isp", {"g0/0": "203.0.113.1/30", "g0/1": "198.51.100.1/24"}))
+    for switch in (sw1, sw2):
+        switch.configure("interface range g0/1 - 8\n spanning-tree portfast")
+    for n, pc in enumerate((ada, grace, kiosk, resolver), 1):
+        net.connect(pc, sw1[f"g0/{n}"])
+    for n, pc in enumerate(far.values(), 1):
+        net.connect(pc, sw2[f"g0/{n}"])
+    net.connect(r1["g0/0"], sw1["g0/8"])
+    net.connect(r1["g0/1"], isp["g0/0"])
+    net.connect(isp["g0/1"], sw2["g0/8"])
+
+    top = far["root"].serve_dns().add_zone("", {"a.root.test": "198.51.100.4"}, ns="a.root.test.", ttl=86400)
+    top.add("test.", "ns.tld.test.", "NS", 86400)
+    top.add("ns.tld.test.", "198.51.100.5", ttl=86400)
+    test = far["tld"].serve_dns().add_zone("test", {"ns.tld": "198.51.100.5", "a.root": "198.51.100.4", "ns1.office": "198.51.100.11", "ns2.office": "198.51.100.12"},
+                                           ns="ns.tld.test.", ttl=86400)
+    for name in ("office", "shop"):
+        for server in ("ns1", "ns2"):
+            test.add(name, f"{server}.office.test.", "NS", 86400)
+
+    first, second = far["ns1"].serve_dns(), far["ns2"].serve_dns()
+    office_zone = first.add_zone("office.test", {"@": "198.51.100.80", "www": "198.51.100.80", "mail": "198.51.100.80", "ns2": "198.51.100.12"}, ttl=600)
+    office_zone.add("@", "ns2", "NS", 600)
+    office_zone.add("@", "10 mail", "MX", 600)
+    office_zone.add("@", "v=spf1 mx -all", "TXT", 600)
+    office_zone.add("intranet", "www", "CNAME", 600)
+    second.add_zone("office.test", primaries="198.51.100.11")
+    shop = first.add_zone("shop.test", {"@": "198.51.100.80", "www": "198.51.100.80"}, ns=["ns1.office.test.", "ns2.office.test."], ttl=600)
+    second.add_zone("shop.test", primaries="198.51.100.11")
+    wrong = write_zone(shop, "The web shop").replace("\tA\t198.51.100.80", "\tA\t198.51.100.8O")  # the letter O
+    far["ns1"].write_file("/etc/bind/db.shop.test", wrong)
+    far["ns1"].system.restart("named")
+
+    resolver.serve_dns(recursion=True).use_roots({"a.root.test": "198.51.100.4"})
+    resolver.system.names.log_questions("/var/log/named/query.log")
+    web = far["web"]
+    web.serve_http({"/": "<h1>Office and shop</h1>\n<p>You found the way here by name.</p>\n"})
+    kiosk.write_file("/usr/local/bin/sync-clock", STRANGE)
+    kiosk.files.own.own("/usr/local/bin/sync-clock", mode=0o755)
+    kiosk.system.set_crontab("user", "* * * * * /usr/local/bin/sync-clock\n")
+    ada.system.set_crontab("user", "*/5 * * * * curl -s http://www.office.test/ > /dev/null\n")
+
+    r1.configure("""
+        ip route 0.0.0.0 0.0.0.0 203.0.113.1
+        ip name-server 10.0.0.53
+        ip dhcp excluded-address 10.0.0.1 10.0.0.99
+        ip dhcp pool DESKS
+         network 10.0.0.0 255.255.255.0
+         default-router 10.0.0.1
+         dns-server 10.0.0.53
+         domain-name office.test
+        """)
+    isp.configure("ip route 10.0.0.0 255.255.255.0 203.0.113.2")
+    for device in (r1, isp, sw1, sw2):
+        device.save_configuration()
+    return net
+
+
+STRANGE = """#!/bin/bash
+# keeps the clock right
+name=$(date +%d%H%M | md5sum | cut -c1-14)
+host "$name.badname.test" > /dev/null
+"""
+
+
 LABS = {"office": office, "campus": campus, "shop": shop, "internet": internet, "phones": phones, "branches": branches,
         "wireless": wireless, "datacentre": datacentre, "world": world,
-        "vendors": vendors, "systems": systems}
+        "vendors": vendors, "systems": systems, "dns": dns}

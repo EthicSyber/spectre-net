@@ -200,6 +200,8 @@ def to_dict(device: PC) -> dict[str, Any]:
         own = _own_files(d)
         if own:
             out["disk"] = own
+    if d._system and (names := d.system.names.to_dict()):
+        out["names"] = names
     if d.tftp_server:
         out["tftp"] = d.tftp_folder
     logins, doors = d.logins, sorted(d.logins.lines["vty0"].transport)
@@ -274,6 +276,7 @@ def from_dict(device: PC, data: dict[str, Any]) -> None:
     elif "files" in data:
         _old_files(d, data["files"])
     d.system.packages.show()
+    d.system.names.load(data.get("names", {}))
     if "tftp" in data:
         d.serve_tftp(data["tftp"])
     if "logins" in data:

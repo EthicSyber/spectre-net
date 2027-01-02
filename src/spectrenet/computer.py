@@ -11,11 +11,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import daemons, layout, packages
+from .bind import Bind
 from .daemons import Daemon
 from .errors import ConfigurationError, ServiceError, SpectreError
 from .net_settings import NetSettings, give, read_netplan, take, write_netplan
 from .people import Account, People
 from .services.syslog import Note
+from .windows_dns import WindowsDns
 
 if TYPE_CHECKING:
     from .devices import PC
@@ -90,6 +92,7 @@ class System:
         self._alive: "dict[str, Process]" = {}
         self._pid = 0
         self._cron: Any = None
+        self.names: "Bind | WindowsDns" = WindowsDns(self) if self.os == "windows" else Bind(self)  # the DNS server, if there is one
         self._fresh()
 
     # --- starting and stopping -----------------------------------------------------------------
@@ -137,6 +140,7 @@ class System:
                     service.start()
             except SpectreError as exc:
                 marks.failed[name] = exc.message
+        self.names.boot()
         marks.off = {name for name in marks.off if not self.is_enabled(name)}
         marks.stopped, marks.started = set(), set()
         d.doors.sync()

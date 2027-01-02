@@ -45,7 +45,7 @@ from .power import PowerSupply
 from .recovery import Recovery
 from .serial_line import SerialPort
 from .services import DhcpClient, DhcpPool, DhcpServer, DnsServer, Resolver
-from .services.dns import reverse_name
+from .services.dns import RouterNames, reverse_name
 from .services.dhcp import relay
 from .services.dhcp6 import MONTH, WEEK, Dhcp6Client, Dhcp6Pool, Dhcp6Server
 from .services.radius import LoginServer, RadiusServer
@@ -156,6 +156,8 @@ class Device(Duties):
         if self.discovery:
             self.discovery.start()
         if self.powered:
+            if self.dns_server:
+                self.dns_server.resume()
             self._duties_begin()
 
     def emit(self, name: str, /, **data: Any) -> None:
@@ -405,6 +407,8 @@ class Device(Duties):
                 self.dhcp6_server.reset()
             if self.radius_server:
                 self.radius_server.reset()
+            if self.dns_server:
+                self.dns_server.reset()
             self.resolver.cache.clear()
             if self.call_server:
                 self.call_server.reset()
@@ -428,6 +432,8 @@ class Device(Duties):
             for iface in list(self.interfaces.values()):
                 iface.refresh()
             self._duties_begin()
+            if self.dns_server:
+                self.dns_server.resume()
 
     # --- configuration -----------------------------------------------------
     def set_ip(self, interface: str, address: str | None) -> None:
@@ -569,12 +575,21 @@ class Device(Duties):
                          for p in self.interfaces.values())
 
     # --- services ----------------------------------------------------------
-    def serve_dns(self, records: dict[str, str] | None = None, forwarder: str | None = None) -> DnsServer:
-        """Start a DNS server. ``records`` maps names to addresses; reverse records come free."""
+    def serve_dns(self, records: dict[str, str] | None = None, forwarder: str | None = None, *,
+                  recursion: "bool | None" = None) -> DnsServer:
+        """Start a DNS server. ``records`` maps names to addresses; reverse records come free.
+
+        For a server like those on the internet, go on with ``add_zone`` and, to find names from the root servers down, with
+        ``recursion=True`` and ``use_roots``.
+        """
         if self.dns_server:
             raise ConfigurationError(f"{self.name} already runs a DNS server")
-        self.dns_server = DnsServer(self, records, forwarder)
+        self.dns_server = DnsServer(self, records, forwarder, recursion=recursion)
+        self._dns_made(self.dns_server)
         return self.dns_server
+
+    def _dns_made(self, server: DnsServer) -> None:
+        """There is a DNS server now."""
 
     def serve_dhcp(self, network: str | None = None, router: str | None = None,
                    dns: "str | list[str] | None" = None, *, name: str = "LAN", domain: str = "",
@@ -909,7 +924,13 @@ class PC(Device):
             self._files = FileSystem(self)
             layout.furnish(self.system, self._files)
             self.system.packages.show()
+            self.system.names.publish()
         return self._files
+
+    def _dns_made(self, server: DnsServer) -> None:
+        if self.os == "linux":
+            self.system.packages.names |= {"bind9", "bind9-utils"}
+        self.system.names.adopt(server)
 
     def restart(self) -> None:
         """Switch off and on again. It is back after some seconds of simulated time, with the settings that were saved."""
@@ -1152,6 +1173,15 @@ class CiscoDevice(Device):
         self.policy = Policy()  # prefix lists and route maps
         if self.forwarding:
             self.stack.gate = RouterGate(self) if os in ("ios", "eos") else FlowGate(self)
+
+    def answer_names(self, on: bool = True) -> None:
+        """"ip dns server": answer DNS questions from the "ip host" lines, and ask the name servers about the rest."""
+        ours = isinstance(self.dns_server, RouterNames)
+        if on and not self.dns_server:
+            self.dns_server = RouterNames(self)
+        elif not on and ours and self.dns_server:
+            self.dns_server.close()
+            self.dns_server = None
 
     def engine_name(self, name: str) -> str:
         return engine_name(self, name)

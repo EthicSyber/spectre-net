@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from .powershell_data import DataCommands
+from .powershell_dns import DnsCommands
 from .. import layout
 from ..addresses import is_any, to_any, to_any_network
 from ..errors import NameNotFoundError, SpectreError, TerminalError
@@ -118,7 +119,7 @@ def flat(value: Any) -> "list[Any]":
     return [] if value is None or value is MISSING else list(value) if isinstance(value, list) else [value]
 
 
-class PowerShell(DataCommands):
+class PowerShell(DataCommands, DnsCommands):
     def __init__(self, cmd: "Cmd") -> None:
         self.cmd, self.t, self.d, self.disk = cmd, cmd.t, cmd.d, cmd.disk
         self.variables: "dict[str, Any]" = {}
@@ -413,14 +414,14 @@ class PowerShell(DataCommands):
         queue = list(pieces)
         while queue:
             piece = queue.pop(0)
-            found = re.fullmatch(r"-([A-Za-z]+)(?::(.+))?", piece)
+            found = re.fullmatch(r"-([A-Za-z]\w*)(?::(.+))?", piece)
             if found and not (name == "_do_Write_Output"):
                 key = found[1].lower()
                 follows = queue[0] if queue else ""
                 if found[2]:
                     opts[key] = self._word(found[2])
                 elif key in SWITCHES and not (name, key) in (("_do_New_Service", "name"),) and not (
-                        key == "name" and name not in ("_do_Get_ChildItem",)) or not queue or re.fullmatch(r"-[A-Za-z]+", follows) and not (
+                        key == "name" and name not in ("_do_Get_ChildItem",)) or not queue or re.fullmatch(r"-[A-Za-z]\w*", follows) and not (
                         name in ("_do_Where_Object",)):
                     opts[key] = True
                 else:
@@ -1386,8 +1387,16 @@ class PowerShell(DataCommands):
             raise PsError(f"Resolve-DnsName : {name} : DNS name does not exist") from None
         except SpectreError:
             raise PsError(f"Resolve-DnsName : {name} : This operation returned because the timeout period expired") from None
-        return [Item("Custom", {"Name": r.name, "Type": r.type, "TTL": r.ttl, "Section": "Answer", "IPAddress" if r.type in ("A", "AAAA") else "NameHost": r.value}, str(r.value))
-                for r in dict.fromkeys(records)]
+        def more(r: Any) -> "dict[str, Any]":
+            words = r.value.split()
+            if r.type == "MX":
+                return {"NameExchange": words[1], "Preference": int(words[0])}
+            if r.type == "SOA":
+                return dict(zip(("PrimaryServer", "NameAdministrator", "SerialNumber", "TimeToZoneRefresh", "TimeToZoneFailureRetry", "TimeToExpiration", "DefaultTTL"), words))
+            if r.type == "SRV":
+                return {"NameTarget": words[3], "Priority": int(words[0]), "Weight": int(words[1]), "Port": int(words[2])}
+            return {{"A": "IPAddress", "AAAA": "IPAddress", "TXT": "Strings"}.get(r.type, "NameHost"): r.value}
+        return [Item("Custom", {"Name": r.name, "Type": r.type, "TTL": r.ttl, "Section": "Answer", **more(r)}, str(r.value)) for r in dict.fromkeys(records)]
 
     def _do_Get_DnsClientCache(self, o: Any, rest: Any, values: Any) -> Any:
         return [Item("Custom", {"Entry": name, "RecordName": r.name, "RecordType": r.type, "Status": "Success", "TimeToLive": round(until - self.d.clock.now), "Data": r.value})
@@ -1745,7 +1754,9 @@ def _format(text: str, values: "list[Any]") -> str:
 
 # --- what is shown at the end ---------------------------------------------------------------------------
 COLUMNS = {"Process": ("Handles", "NPM(K)", "PM(K)", "WS(K)", "CPU(s)", "Id", "SI", "ProcessName"), "Service": ("Status", "Name", "DisplayName"),
-           "Group": ("Count", "Name", "Group"), "Route": ("ifIndex", "DestinationPrefix", "NextHop", "RouteMetric", "ifMetric")}
+           "Group": ("Count", "Name", "Group"), "Table4": ("Success", "Restart Needed", "Exit Code", "Feature Result"),
+           "DnsZone": ("ZoneName", "ZoneType", "IsAutoCreated", "IsDsIntegrated", "IsReverseLookupZone", "IsSigned"),
+           "DnsRecord": ("HostName", "RecordType", "Type", "Timestamp", "TimeToLive", "RecordData"), "Route": ("ifIndex", "DestinationPrefix", "NextHop", "RouteMetric", "ifMetric")}
 
 
 def _cell(value: Any) -> str:

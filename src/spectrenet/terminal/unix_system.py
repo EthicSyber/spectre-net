@@ -262,6 +262,11 @@ class SystemCommands:
         opts, names = options(args, "lafxnoicv0123456789KILTERMHUP", "uP")
         if not names and "u" not in opts:
             raise TerminalError("no matching criteria specified\nTry `pgrep --help' for more information.")
+        if names and self.t.running != "killall":
+            try:
+                re.compile(names[0])
+            except re.error:
+                raise self.t.plain(f"{self.t.running}: regex error", 2) from None
         found = [p for p in self._pool() if (not names or (p.name == names[0] if "x" in opts or self.t.running == "killall" else re.search(
             names[0], p.command if "f" in opts else p.name))) and ("u" not in opts or p.user == opts["u"]) and p.pid != self.t.pid]
         self.t.status = int(not found)
@@ -400,6 +405,14 @@ class SystemCommands:
                 raise self.t.plain(f"{me.name} is not in the sudoers file." + ("\nThis incident has been reported to the administrator." if self.t.mac else ""))
             self.s.note("sudo", line.format(""), 5)
         if "-v" in args and not queue:
+            return ""
+        if queue[:1] == ["su"] and not any(a.startswith(("-c", "--c")) for a in queue):  # "sudo su" stays root
+            names = [a for a in queue[1:] if not a.startswith("-")]
+            if who == "root" and people.find(names[0] if names else "root"):
+                self.t.become(names[0] if names else "root", home=len(queue) - 1 > len(names))
+                return ""
+        elif queue in (["bash"], ["sh"], ["zsh"]):
+            self.t.become(who)
             return ""
         if login:
             if queue:
@@ -735,7 +748,7 @@ class SystemCommands:
             if not s.on_reload and s.name not in ("nginx", "apache2", "ssh", "named", "chrony", "squid", "haproxy"):
                 raise self.t.plain(f"Failed to reload {s.name}.service: Job type reload is not applicable for unit {s.name}.service.")
         try:
-            if what != "stop" and s.on_reload:
+            if s.on_reload and (what == "reload" or what != "stop" and "named" not in (s.name, *s.also)):  # BIND has no check first
                 s.on_reload()
             if what == "reload":
                 self.s.note("systemd", f"Reloaded {s.label}.")
@@ -745,7 +758,7 @@ class SystemCommands:
                 self.s.restart(s.name) if what != "start" else self.s.start(s.name)
         except (ConfigurationError, ServiceError) as exc:
             self.s.note(s.name, exc.message, 3)
-            raise self.t.plain(f"Job for {s.name}.service failed: {exc.message}\nSee \"systemctl status {s.name}.service\" and \"journalctl -xeu {s.name}.service\" "
+            raise self.t.plain(f"Job for {s.name}.service failed{' because' if exc.message.startswith('the ') else ':'} {exc.message}\nSee \"systemctl status {s.name}.service\" and \"journalctl -xeu {s.name}.service\" "
                                "for details.") from None
         return ""
 
@@ -962,7 +975,7 @@ class SystemCommands:
 
     @staticmethod
     def _reason(exc: SpectreError) -> str:
-        if exc.code.startswith("dns"):
+        if exc.code.startswith("service.dns"):
             return f"Could not resolve '{layout.MIRROR}'"
         return f"Could not connect to {layout.MIRROR}:80 ({exc.message})" if not exc.message.startswith("404") else exc.message
 
@@ -1069,8 +1082,8 @@ class SystemCommands:
                 try:
                     found = self.d.reverse(name) if is_any(name) else self.d.resolve(name)
                 except SpectreError as exc:
-                    self.t.complain(f"{name}: resolve call failed: " + (f"'{name}' not found" if exc.code == "dns.name_not_found" else "All attempts to contact name "
-                                                                     "servers or networks failed" if exc.code == "dns.timeout" else exc.message))
+                    self.t.complain(f"{name}: resolve call failed: " + (f"'{name}' not found" if exc.code == "service.dns.not_found" else "All attempts to contact name "
+                                                                     "servers or networks failed" if exc.code == "service.dns.timeout" else exc.message))
                     continue
                 card = next((i.name for i in self.d.interfaces.values() if i.is_up), "lo")
                 out.append(f"{name}: {found}{' ' * 20}-- link: {card}\n\n-- Information acquired via protocol DNS.")

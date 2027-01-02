@@ -33,7 +33,9 @@ The comparison ran on Ubuntu 24.04 on 31 December 2026 and 1 January 2027, with 
 | IPv6 access lists and the home router | curl, netcat and ping on Linux | what passes, and what a refusal looks like to the sender |
 | VRRP | keepalived 2.2 | who holds the shared address, and the takeover |
 | DHCP | dnsmasq 2.91 and ISC dhclient | our PCs with a real server, a real client with our server |
-| DNS | dig, nslookup, host, dnsmasq | names, addresses, unknown types, long answers over TCP |
+| DNS servers | BIND 9.18, dnsmasq | the same files on both sides, zones copied both ways, notices of changes, names found from the root down through each other's servers |
+| DNS tools | dig, host, nslookup, rndc | 70 commands, line by line, and the log of questions they leave behind |
+| Zone files and `named.conf` | named-checkzone, named-checkconf | 24 files, most with a mistake in them: the same verdict in the same words |
 | Time (NTP) | chrony 4.5 | server and client |
 | Logs (syslog) and SNMP | rsyslog, Net-SNMP | reading, walking and setting values, versions 1 and 2c |
 | Company Wi-Fi logins (RADIUS, EAP-pwd) | FreeRADIUS 3.2, eapol_test 2.10 | right and wrong passwords, from both sides |
@@ -79,6 +81,8 @@ These differences were found this way and are fixed. A test keeps each of them f
 * The first version of the shell for 0.16 differed from bash in every third script: how words are split, what goes on inside a pipe, how `sed` and
   `awk` count, and how dozens of complaints are worded.
 
+* `dig`, `host` and `nslookup` knew only the simplest answers, and our DNS server never said who is in charge of a name.
+
 ## Known differences that stay
 
 * A loop in a script ends after 1000 rounds or a simulated hour. The real one goes on for ever.
@@ -88,7 +92,10 @@ These differences were found this way and are fixed. A test keeps each of them f
 * `tcpdump` without `&` stops after 10 seconds, and `iperf3` really sends 8 MB and works the rest out.
 * `nmap` has its own idea of which 1000 ports are usual, because its list may not be copied, and it cannot guess operating systems,
   ask for versions or run scripts.
-* `dig` does not show the EDNS lines, because our DNS does not use that extension.
+* `dig` shows names in small letters only and leaves out the reason that BIND adds to some refusals (EDE). `named-checkconf -p` keeps the order of the
+  file, where the real one sorts it. A whole zone takes a few bytes less than from BIND.
+* `named-checkzone` does not look names outside the zone up.
+* The DNS server of Windows, its PowerShell commands, `dns.log`, `nslookup` on Windows and `ip dns server` on Cisco are written from knowledge, not compared.
 * `netstat` leaves out the sockets inside the computer, `route print` the IPv6 half, and `arp -a` on Windows the fixed
   entries for multicast.
 * Open vSwitch 3.3 often does not answer a proposal on its spare port. Then the port opens after 30 seconds, not one.

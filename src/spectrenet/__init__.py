@@ -22,7 +22,7 @@ from .servers import LoadBalancer, ProxyServer
 from .storage import Storage
 from .vpn import VpnGateway
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 __all__ = ["AccessPoint", "Camera", "Capture", "CellTower", "CertificateAuthority", "HeadEnd", "Hub", "Internet", "MobileModem", "Modem",
            "VpnGateway", "Laptop", "Microwave", "Smartphone", "WirelessController",
            "MediaConverter", "PC", "Phone", "PowerInjector",

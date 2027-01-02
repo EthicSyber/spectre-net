@@ -51,6 +51,7 @@ ada@server:~$ sudo systemctl enable --now nginx
 | Network settings | `/etc/netplan`, `netplan apply` | `netsh`, `Set-DnsClientServerAddress` | `networksetup` |
 | Names of its own | `/etc/hosts` | `C:\Windows\System32\drivers\etc\hosts` | `/etc/hosts` |
 | Logs | `/var/log/syslog` | `Get-EventLog System` | `/var/log/system.log` |
+| DNS server | `bind9`, `/etc/bind`, `rndc`. [DNS and its logs](dns.md) | `Install-WindowsFeature DNS` | `brew install bind` |
 | At set times | `crontab -e` | | `crontab -e` |
 | Disks | `df -h`, `lsblk` | `vol`, `Get-Volume` | `diskutil list` |
 

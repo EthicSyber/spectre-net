@@ -1,4 +1,5 @@
 # What the comparison runs, as Ubuntu 24.04 packages
+bind9
 bind9-dnsutils
 charon-systemd
 chrony

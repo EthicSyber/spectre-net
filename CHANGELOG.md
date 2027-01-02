@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.17.0
+
+**New**
+
+- [DNS and its logs](docs/dns.md): zones, root servers, referrals, caching and backup servers that copy zones and hear of changes (`add_zone`,
+  `use_roots`, `serve_dns(recursion=True)`). SRV, CAA and SOA records, EDNS, and answers over TCP when they are long.
+- A DNS log of who asked for what: in `/var/log/named/query.log` or the journal on Linux, in `dns.log` on Windows, and in `dns_server.questions`.
+- BIND's files on Linux and Mac: `/etc/bind/named.conf` and zone files decide what the server does. `rndc`, `named-checkconf` and `named-checkzone`.
+- A DNS server on Windows: `Install-WindowsFeature DNS` and the DnsServer commands of PowerShell for zones, records, forwarders, the cache and the log.
+- `dig`, `host` and `nslookup` say what the real ones say, compared with BIND 9.18 line by line: `+trace`, `+multiline`, `axfr`, `-type=`, several questions at once,
+  and `nslookup` on its own, which keeps asking.
+- `ip dns server` and `clear host *` on Cisco routers and switches.
+- The sample lab `dns`, with three challenges on the website.
+- Events `dns.transfer` and `dns.copied`.
+
+**Changed**
+
+- `dig` also shows the EDNS lines and who is in charge, as the real one does.
+- A server with `recursion=True` or zones says REFUSED where it may not answer. `serve_dns` with names and a `forwarder` works as before.
+
+**Fixed**
+
+- `sudo su` and `sudo bash` stayed who they were. Now they become root until `exit`.
+- `resolvectl query` and `apt` say again that a name does not exist or that no server answered.
+- `pgrep '*'` stopped the terminal with a Python error.
+- `no ip host NAME ADDRESS` works, and parameters of PowerShell commands may have digits in their names.
+
 ## 0.16.0
 
 **New**

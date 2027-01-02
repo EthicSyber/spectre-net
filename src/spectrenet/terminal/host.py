@@ -12,15 +12,13 @@ from datetime import datetime
 from ipaddress import ip_interface
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 
-from ..addresses import Mac, endpoint, is_any, to_any, to_any_network, to_ip, to_ip6, to_network
-from ..errors import (AddressError, SpectreError, DhcpError, DhcpTimeoutError, DnsError, DnsNotConfiguredError,
-                      DnsServerError, DnsTimeoutError, NameNotFoundError, NetworkError, NoRouteError,
+from ..addresses import Mac, endpoint, is_any, to_any_network, to_ip, to_ip6, to_network
+from ..errors import (AddressError, SpectreError, DhcpError, DhcpTimeoutError, DnsError,
+                      NameNotFoundError, NetworkError, NoRouteError,
                       NoSourceAddressError, RouteError, TcpRefusedError, TerminalError, TransportError,
                       UnknownCommandError, UnknownInterfaceError)
 from ..interfaces import Interface, Port
 from ..layout import KERNEL
-from ..packets.dns import TYPES, DnsRecord
-from ..services.dns import reverse_name
 from ..stack import ArpEntry
 from ..tools import PingReply
 from ..names import Names
@@ -33,6 +31,7 @@ from .mac import MacCommands
 from .remote_access import RemoteCommands
 from .server import ServerCommands
 from .shell import Exact, Io, Jump, Parser, Shell, SyntaxTrouble, Unfinished
+from .lookups import LookupCommands
 from .unix_files import FileCommands
 from .unix_system import SystemCommands
 from .unix_text import TextCommands
@@ -150,9 +149,6 @@ class HostTerminal(Terminal):
             "route": (self._route, "show the routing table"),
             "netstat": (self._netstat, "show connections (-a for listening ports too, -r for routes)"),
             "ss": (self._ss, "the same, the newer way (ss -tuln for what is listening)"),
-            "nslookup": (self._nslookup, "look up a name or an address in DNS"),
-            "dig": (self._dig, "query DNS in detail (-x for reverse)"),
-            "host": (self._host, "look up a name or an address briefly"),
             "wg": (lambda args: wireguard.wg(self, args), "WireGuard: who is connected (wg genkey, wg pubkey, wg set)"),
             "wg-quick": (lambda args: wireguard.wg_quick(self, args), "start or stop a VPN (wg-quick up wg0)"),
             "lp": (self._lp, "print some text (lp -h PRINTER TEXT)"),
@@ -164,7 +160,7 @@ class HostTerminal(Terminal):
             "ver": (self._uname, "the same, Windows style"),
         }
         known |= {**more.commands(), **WebCommands(self, more).commands(), **self._inspect.commands(),
-                  **WindowsCommands(self).commands(), **WiredCommands(self, more).commands(), **remote.commands()}
+                  **WindowsCommands(self).commands(), **LookupCommands(self).commands(), **WiredCommands(self, more).commands(), **remote.commands()}
         last: dict[str, tuple[Callable[[list[str]], str], str]] = {
             "history": (self._history, "show earlier commands"), "clear": (lambda _: "\x1b[H\x1b[2J", "clear the screen"),
             "cls": (lambda _: "\x1b[H\x1b[2J", "the same, Windows style"), "help": (self._help, "show this list"),
@@ -1479,145 +1475,6 @@ class HostTerminal(Terminal):
                         + "Process" * (waiting == "Recv-Q")).rstrip())
         return "\n".join(out)
 
-    # --- names -------------------------------------------------------------
-    def _server(self, name: str | None) -> str:
-        if name:
-            return str(self.device.resolve(name))
-        servers = self.device.resolver.in_use
-        if not servers:
-            raise DnsNotConfiguredError("no DNS server is configured")
-        return str(servers[0])
-
-    def _nslookup(self, args: list[str]) -> str:
-        kind = ""
-        names = []
-        for arg in args:
-            found = re.fullmatch(r"[-/](?:query|type|q|querytype)=(\w+)", arg, re.IGNORECASE)
-            if found:
-                kind = found.group(1).upper()
-            else:
-                names.append(arg)
-        if not 1 <= len(names) <= 2:
-            raise UsageError("use: nslookup [-type=TYPE] NAME [SERVER]")
-        name = names[0]
-        try:
-            server = self._server(names[1] if len(names) > 1 else None)
-        except DnsNotConfiguredError:
-            return "*** Default servers are not available" if self.windows else \
-                ";; communications error to 127.0.0.1#53: connection refused\n" * 3 + ";; no servers could be reached"
-        reverse = is_any(name)
-        both, kind = not kind, kind or "A"
-        if self.windows:
-            head = f"Server:  UnKnown\nAddress:  {server}\n"
-            try:
-                head = f"Server:  {self.device.reverse(server)}\nAddress:  {server}\n"
-            except SpectreError:
-                pass
-        else:
-            head = f"Server:\t\t{server}\nAddress:\t{server}#53\n"
-        asked = reverse_name(name) if reverse else name
-        try:
-            records = self.device.query(asked, "PTR" if reverse else kind, server)
-            if both and not reverse:
-                records += tuple(r for r in self.device.query(asked, "AAAA", server) if r.type == "AAAA")
-        except DnsTimeoutError:
-            return (
-                "DNS request timed out.\n    timeout was 2 seconds.\n*** Request to UnKnown timed-out"
-                if self.windows
-                else f";; communications error to {server}#53: timed out\n" * 3 + ";; no servers could be reached"
-            )
-        except (NameNotFoundError, DnsServerError) as exc:
-            code = "NXDOMAIN" if isinstance(exc, NameNotFoundError) else "SERVFAIL"
-            return f"{head}\n*** UnKnown can't find {name}: Non-existent domain" if self.windows else \
-                f"{head}\n" * (not reverse) + f"** server can't find {asked}: {code}"
-        out = [head] if self.windows or not reverse else []
-        final = next((r.name for r in records if r.type == "A"), name)
-        for r in records:
-            if self.windows and r.type == "PTR":
-                out += [f"Name:    {r.value}", f"Address:  {name}"]
-            elif self.windows and r.type in ("A", "AAAA"):
-                out += [f"Name:    {r.name}", f"Address:  {r.value}"]
-            elif r.type in ("A", "AAAA"):
-                out += [f"Name:\t{r.name}", f"Address: {r.value}"]
-            else:
-                label = {"PTR": "name", "CNAME": "canonical name", "MX": "mail exchanger", "TXT": "text",
-                         "NS": "nameserver"}.get(r.type, r.type)
-                out.append(f"{r.name}\t{label} = {r.value if self.windows else _full(r)}")
-        if not records:
-            out.append(f"*** Can't find {final}: No answer")
-        return "\n".join(out)
-
-    def _dig(self, args: list[str]) -> str:
-        server, name, kind = None, None, "A"
-        short = "+short" in args
-        queue = [a for a in args if not a.startswith("+")]
-        while queue:
-            arg = queue.pop(0)
-            if arg.startswith("@"):
-                server = arg[1:]
-            elif arg == "-x" and queue:
-                name, kind = reverse_name(queue.pop(0)), "PTR"
-            elif arg.upper() in TYPES:
-                kind = arg.upper()
-            else:
-                name = arg
-        if name is None:
-            raise UsageError("use: dig [@SERVER] NAME [TYPE], or dig -x ADDRESS")
-        start = self.device.clock.now
-        head = ["", f"; <<>> DiG spectre-net <<>> {' '.join(args)}", "; (1 server found)" if server else None,
-                ";; global options: +cmd"]
-        head = [line for line in head if line is not None]
-        found: list = []
-        try:
-            server = self._server(server)
-            self.device.resolver.query(name, kind, lambda *answer: found.append(answer), to_any(server))
-            self.device.clock.run(until=lambda: bool(found))
-            message, error = found[0]
-            if message is None:
-                raise error
-        except DnsNotConfiguredError:
-            trouble = [";; communications error to 127.0.0.1#53: connection refused"] * 3
-            return "\n".join(trouble + head * (not short) + [";; no servers could be reached"])
-        except DnsTimeoutError:
-            trouble = [f";; communications error to {server}#53: timed out"] * 3
-            return "\n".join(trouble + head * (not short) + [";; no servers could be reached"])
-        records = message.answers
-        if short:
-            return "\n".join(map(_full, records))
-        status = RCODES.get(message.rcode, f"RESERVED{message.rcode}")
-        flags = "qr" + " aa" * message.authoritative + " tc" * message.truncated + " rd ra"
-        out = [*head, ";; Got answer:", f";; ->>HEADER<<- opcode: QUERY, status: {status}, id: {message.ident}",
-               f";; flags: {flags}; QUERY: 1, ANSWER: {len(records)}, AUTHORITY: 0, ADDITIONAL: 0", "",
-               ";; QUESTION SECTION:", ";" + _tabbed((name.rstrip(".") + ".", 24), ("", 32), ("IN", 40), (kind, 0)), ""]
-        if records:
-            out.append(";; ANSWER SECTION:")
-            out += [_tabbed((r.name + ".", 24), (r.ttl, 32), ("IN", 40), (r.type, 48), (_full(r), 0)) for r in records]
-            out.append("")
-        return "\n".join([*out, f";; Query time: {round((self.device.clock.now - start) * 1000)} msec",
-                          f";; SERVER: {server}#53({server}) (UDP)", f";; MSG SIZE  rcvd: {len(message.encode())}"])
-
-    def _host(self, args: list[str]) -> str:
-        if len(args) != 1:
-            raise UsageError("use: host NAME or host ADDRESS")
-        name = args[0]
-        asked, kind = (reverse_name(name), "PTR") if is_any(name) else (name, "A")
-        try:
-            records = self.device.query(asked, kind)
-            if kind == "A":
-                records += tuple(r for r in self.device.query(asked, "AAAA") if r.type == "AAAA")
-        except NameNotFoundError:
-            return f"Host {asked} not found: 3(NXDOMAIN)"
-        except DnsError:
-            return ";; communications error: timed out\n;; no servers could be reached"
-        verbs = {
-            "A": "has address {}",
-            "AAAA": "has IPv6 address {}",
-            "CNAME": "is an alias for {}.",
-            "PTR": "domain name pointer {}.",
-        }
-        return "\n".join(f"{r.name} {verbs.get(r.type, r.type + ' {}').format(r.value)}" for r in records) \
-            or f"{name} has no {kind} record"
-
     # --- everything else ---------------------------------------------------
     def _lp(self, args: list[str]) -> str:
         opts, rest = _options(args, "hHSPd", "")
@@ -1709,28 +1566,6 @@ class HostTerminal(Terminal):
             return ""
         self._leave()
         return ""
-
-
-RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED"}
-
-
-def _full(record: DnsRecord) -> str:
-    """A record's value the way DNS programs write it: whole names end in a dot, text stands in quotes."""
-    if record.type == "TXT":
-        return f'"{record.value}"'
-    return record.value + "." * (record.type in ("PTR", "CNAME", "MX", "NS") and not record.value.endswith("."))
-
-
-def _tabbed(*cells: tuple[object, int]) -> str:
-    """Cells with the column that the next one starts at. dig fills up with tabs."""
-    line, at = "", 0
-    for cell, until in cells:
-        line, at = line + str(cell), at + len(str(cell))
-        if at >= until > 0:
-            line, at = line + " ", at + 1
-        while at < until:
-            line, at = line + "\t", at // 8 * 8 + 8
-    return line
 
 
 def _named(address: str) -> str:

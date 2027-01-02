@@ -87,6 +87,8 @@ LINUX = {
             ("wireless-tools", "30~pre9", 107, "Tools for manipulating Linux Wireless Extensions", "iwconfig"),
             ("wpasupplicant", "2:2.10-21", 1380, "client support for WPA and WPA2 (IEEE 802.11i)", "wpa_supplicant wpa_cli")),
     "nginx": Package("nginx", "1.24.0-2", 520, "small, powerful, scalable web/proxy server", (), "nginx", False),
+    "bind9": Package("bind9", "9.18.30", 259, "Internet Domain Name Server", (), "named", False, ("bind9-utils",)),
+    "bind9-utils": Package("bind9-utils", "9.18.30", 159, "Utilities for BIND 9", ("rndc", "named-checkconf", "named-checkzone"), "", False),
     "apache2": Package("apache2", "2.4.58-1", 1900, "Apache HTTP Server", ("apache2ctl",), "apache2", False),
     "htop": Package("htop", "3.3.0-4", 171, "interactive processes viewer", ("htop",), "", False),
     "tree": Package("tree", "2.1.1-2", 47, "displays an indented directory tree, in color", ("tree",), "", False),
@@ -99,6 +101,7 @@ MACOS = {
     "wireguard-tools": Package("wireguard-tools", "1.0.20250521", 90, "Tools for the WireGuard secure network tunnel",
                                ("wg", "wg-quick"), "", False),
     "ffmpeg": Package("ffmpeg", "8.0", 21000, "Play, record, convert, and stream audio and video", ("ffplay",), "", False),
+    "bind": Package("bind", "9.20.13", 3900, "Implementation of the DNS protocols", ("rndc", "named-checkconf", "named-checkzone"), "", False),
     "telnet": Package("telnet", "303.141.1", 60, "User interface to the TELNET protocol", ("telnet",), "", False),
     "tree": Package("tree", "2.2.1", 60, "Display directories as trees (with optional color/HTML output)", ("tree",), "", False),
     "htop": Package("htop", "3.4.1", 170, "Improved top (interactive process viewer)", ("htop",), "", False),
@@ -164,12 +167,16 @@ class Installed:
             self.names.add(name)
             self.asked.add(name)
         self.show()
+        if "bind9" in names or "bind" in names:
+            self.system.names.install()
 
     def drop(self, *names: str) -> None:
         for name in names:
             service = self.catalogue[name].service or {"openssh-server": "ssh", "chrony": "chrony"}.get(name, "")
             if service and service in self.system.services:
                 self.system.stop(service)
+        if "bind9" in names or "bind" in names:
+            self.system.names.uninstall()
         self.names -= set(names)
         self.asked -= set(names)
         self.show()
@@ -186,7 +193,7 @@ class Installed:
     def programs(self) -> "dict[str, Made]":
         admin = ("useradd", "userdel", "usermod", "groupadd", "groupdel", "adduser", "deluser", "iscsiadm", "ethtool", "visudo",
                  "dhclient", "iw", "iwconfig", "netplan", "arp", "route", "ifconfig", "wpa_supplicant", "wpa_cli", "showmount",
-                 "apache2ctl", "chpasswd", "reboot", "poweroff", "shutdown", "halt", "sysctl", "fdisk", "blkid", "addgroup", "delgroup")
+                 "apache2ctl", "rndc", "chpasswd", "reboot", "poweroff", "shutdown", "halt", "sysctl", "fdisk", "blkid", "addgroup", "delgroup")
         out = {}
         if self.system.os == "macos":
             for place, names in MAC_PLACES.items():

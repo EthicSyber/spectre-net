@@ -73,6 +73,7 @@ PAGES = [
         ("ipv6", "docs/ipv6.md", "IPv6"),
         ("systems", "docs/systems.md", "Linux, Windows and Mac"),
         ("saving", "docs/saving.md", "Save a configuration"),
+        ("dns", "docs/dns.md", "DNS and its logs"),
         ("signing-in", "docs/signing-in.md", "Signing in"),
         ("port-logins", "docs/port-logins.md", "Logins on switch ports"),
         ("https", "docs/https.md", "HTTPS and certificates"),

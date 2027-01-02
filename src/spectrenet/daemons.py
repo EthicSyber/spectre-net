@@ -103,6 +103,12 @@ def _part(part: Any, **more: Any) -> "dict[str, Any]":
     return {"check": lambda: part.running, "on_start": part.start, "on_stop": part.close, **more}
 
 
+def _bind(system: "System") -> "dict[str, Any]":
+    names = system.names
+    return {"check": lambda: bool(names.server and names.server.running), "on_start": names.start, "on_stop": names.stop,
+            "on_reload": names.reload}
+
+
 def _time(system: "System") -> "dict[str, Any]":
     service = system.device.time_service
     return {"on_start": service.start, "on_stop": service.reset}
@@ -171,9 +177,9 @@ def _linux(system: "System") -> "list[Daemon]":
             out.append(new("nginx", "A high performance web server and a reverse proxy server",
                            "nginx: master process /usr/sbin/nginx -g daemon on; master_process on;", memory=7,
                            also=("apache2", "httpd"), **web))
-    if d.dns_server:
-        out.append(new("named", "BIND Domain Name Server", "/usr/sbin/named -f -u bind", memory=32, also=("bind9",),
-                       **_part(d.dns_server)))
+    if d.dns_server or here("bind9"):
+        out.append(new("named", "BIND Domain Name Server", "/usr/sbin/named -f -u bind", user="bind", memory=32, also=("bind9",),
+                       config="/etc/bind/named.conf", **_bind(system)))
     if d.dhcp_server:
         out.append(new("isc-dhcp-server", "ISC DHCP IPv4 server", "dhcpd -user dhcpd -group dhcpd -f -4 -pf /run/dhcp-server/dhcpd.pid",
                        memory=9, also=("dhcpd",), **_part(d.dhcp_server)))
@@ -246,9 +252,9 @@ def _macos(system: "System") -> "list[Daemon]":
     ]
     if d.http_servers:
         out.append(new("org.apache.httpd", "Web server", "/usr/sbin/httpd -D FOREGROUND", memory=9, **_web(system)))
-    if d.dns_server:
+    if d.dns_server or system.packages.has("bind"):
         out.append(new("homebrew.mxcl.bind", "BIND Domain Name Server", "/opt/homebrew/opt/bind/sbin/named -f", memory=32,
-                       also=("named",), **_part(d.dns_server)))
+                       also=("named",), config="/opt/homebrew/etc/bind/named.conf", **_bind(system)))
     return out
 
 
@@ -282,7 +288,7 @@ def _windows(system: "System") -> "list[Daemon]":
     if d.http_servers:
         out.append(new("W3SVC", "World Wide Web Publishing Service", host + "iissvcs", memory=14, **_web(system)))
     if d.dns_server:
-        out.append(new("DNS", "DNS Server", "C:\\WINDOWS\\system32\\dns.exe", memory=40, **_part(d.dns_server)))
+        out.append(new("DNS", "DNS Server", "C:\\WINDOWS\\system32\\dns.exe", memory=40, **_bind(system)))
     if d.dhcp_server:
         out.append(new("DHCPServer", "DHCP Server", host + "DHCPServer", network, memory=12, **_part(d.dhcp_server)))
     return out

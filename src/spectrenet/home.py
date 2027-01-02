@@ -60,6 +60,8 @@ class Login(PppInterface):
 class Relay(DnsServer):
     """Knows the devices at home by name, and asks the provider's DNS server about everything else."""
 
+    cookies, follows = False, True
+
     @property
     def forwarder(self) -> Any:
         return next(iter(self.device.resolver.in_use), None)

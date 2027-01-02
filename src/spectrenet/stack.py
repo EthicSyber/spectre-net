@@ -40,6 +40,7 @@ class UdpSocket:
     def __init__(self, stack: "IPStack", port: int, handler: Callable, on_error: Callable | None) -> None:
         self.stack, self.port, self.handler, self.on_error = stack, port, handler, on_error
         self.asked: Any = None  # our address in the datagram that is being handled
+        self.only: "Callable[[IP], bool] | None" = None  # which of our addresses it listens on, when not on all
 
     def answer(self, data: bytes, dst: IP, dport: int) -> None:
         """Send from the address that was asked, which need not be the one on the way back."""
@@ -524,7 +525,7 @@ class IPStack(RoutingTable):
         if datagram.dport == 67 and self.device.relay_dhcp(datagram, packet, iface):
             return
         socket = self.udp_sockets.get(datagram.dport)
-        if socket:
+        if socket and (socket.only is None or socket.only(packet.dst)):
             socket.asked = packet.dst
             socket.handler(datagram.payload, packet.src, datagram.sport, iface)
         elif self.is_local(packet.dst):

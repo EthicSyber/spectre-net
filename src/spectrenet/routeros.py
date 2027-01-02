@@ -50,6 +50,8 @@ class Entry:
 class RouterDns(DnsServer):
     """Answers from the static entries, and asks whichever servers the router uses itself about the rest."""
 
+    cookies, follows = False, True
+
     @property
     def forwarder(self) -> Any:
         return next((s for s in self.device.resolver.servers if s.version == 4), None)

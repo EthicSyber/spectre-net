@@ -35,6 +35,7 @@ from .phones import Phone
 from .plain import Hub, MediaConverter, PlainDevice, PowerInjector, UnmanagedSwitch
 from .servers import LoadBalancer, ProxyServer
 from .services import Dhcp6Pool, DhcpPool
+from .services.dns import RouterNames
 from .storage import Storage
 from .vpn import VpnGateway
 from .wlan import Profile
@@ -147,10 +148,9 @@ def _device_to_dict(device: Device) -> dict[str, Any]:
                            "tftp": [str(s) for s in p.tftp]}
                           for p in device.dhcp_server.pools.values() if p.network],
                 "excluded": [[str(a), str(b)] for a, b in device.dhcp_server.excluded]}
-    if device.dns_server and not isinstance(device, HomeRouter) and getattr(device, "os", "") != "routeros":
-        data["dns_server"] = {
-            "forwarder": str(device.dns_server.forwarder) if device.dns_server.forwarder else None,
-            "records": [[r.name, r.type, r.value, r.ttl] for r in device.dns_server.records]}
+    if device.dns_server and not isinstance(device, HomeRouter) and getattr(device, "os", "") != "routeros" \
+            and not isinstance(device.dns_server, RouterNames):
+        data["dns_server"] = device.dns_server.to_dict()
     if device.radius_server:
         server = device.radius_server
         data["radius_server"] = {"secret": server.secret, "clients": {str(ip): s for ip, s in server.clients.items()},
@@ -310,9 +310,7 @@ def _build(kind: "type[Device]", data: dict[str, Any]) -> Device:
         for name, band, *plan in data.get("radios", []):
             device.plans[name, band] = RadioPlan(*plan)
     if "dns_server" in data:
-        server = device.serve_dns(forwarder=data["dns_server"]["forwarder"])
-        for name, type_, value, ttl in data["dns_server"]["records"]:
-            server.add(name, value, type_, ttl, ptr=False)
+        device.serve_dns(forwarder=data["dns_server"]["forwarder"]).load(data["dns_server"])
     if "radius_server" in data:
         saved = data["radius_server"]
         server = device.serve_radius(secret=saved["secret"])

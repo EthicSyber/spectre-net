@@ -36,6 +36,7 @@ spectre-net datacentre               # a web shop on three servers, with load ba
 spectre-net world                    # five cities on one internet, with modems, a leased line, mobile internet and VPNs
 spectre-net vendors                  # Cisco, Juniper, Arista and MikroTik in one network, each with its own command line
 spectre-net systems                  # a Linux PC, a Windows PC, a Mac and two servers, with files, programs and services of their own
+spectre-net dns                      # root servers, zones, a backup server and a DNS log with a secret in it
 spectre-net campus                   # a bigger site with EtherChannel, rapid spanning tree and port security
 python examples/made_up_world.py     # a world where everything has another name
 python examples/break_things.py      # the same ideas from Python, in a copy of the source
@@ -152,6 +153,16 @@ In the `systems` lab (`spectre-net systems`), where three people sit at three ki
 | `use windows` | `dir`, `hello Ann`, `powershell`, `Import-Csv parts.csv` | the command prompt, a batch file and PowerShell |
 | `use mac` | `cat todo.txt`, `brew install tree`, `networksetup -getinfo Ethernet` | the same on a Mac. [Linux, Windows and Mac](docs/systems.md) has more |
 | `use r1` | `enable`, `dir nvram:`, `dir flash:`, `show archive` | where a router keeps its configuration. [Save a configuration](docs/saving.md) |
+
+In the `dns` lab (`spectre-net dns`), a small internet of names with a root server, and an office that asks it:
+
+| At | Type | What happens |
+|---|---|---|
+| `use ada` | `dig +trace www.office.test` | from the root server to the address, one server after the other |
+| `use resolver` | `tail /var/log/named/query.log` | who asked for what. One computer asks for strange names |
+| `use ns1` | `named-checkconf -z` | finds the mistake that keeps `www.shop.test` from working |
+| `use ns2` | `dig @198.51.100.11 office.test axfr`, `journalctl -u named` | the whole zone, the way a backup server gets it |
+| `use grace` | `nslookup -type=mx office.test` | the same from Windows. [DNS and its logs](docs/dns.md) has more |
 
 In the `vendors` lab (`spectre-net vendors`), where every router and switch comes from another company:
 
@@ -563,7 +574,11 @@ Of the operating systems: windows, mice and desktops, and editors that fill the 
 for the simulation, so nothing you download or compile runs, and Python does not either. Only the network part of the Windows registry,
 no Windows firewall, no `iptables` or `nft` on computers, no Docker yet. Linux has no kernel modules, no LVM and no partitions to make. Hard links are
 copies. Administrators need no `sudo` for network commands and `systemctl`, which the real ones do. Loops stop after 1000 rounds and
-`awk` after a million steps. DNS servers keep no zone files and no log of questions yet.
+`awk` after a million steps.
+
+Of DNS: signatures (DNSSEC), DNS over HTTPS or TLS, changes over the network (dynamic updates, and what Active Directory does with them), several views
+in one `named.conf`, transfers of changes alone (IXFR), shortened questions (QNAME minimization) and the extra reasons in errors (EDE). `named.conf` is
+checked for the settings that do something here and for the usual others, and `named-checkconf -p` keeps the order of your file. Names are always in small letters.
 
 Of saved configurations: `copy running-config startup-config` does not ask for the file name, the flash holds no real operating system,
 and there are no boot variables to set. Junos has no `inactive:` statements.

@@ -13,6 +13,7 @@ CellTower: CellTower(name: str, kind: str = '4g')
 CertificateAuthority.issue: issue(*names: str, days: float = 365, begins: float = 1767139200.0) -> Certificate
 CertificateAuthority.sub: sub(name: str, days: float = 1825, begins: float = 1767139200.0) -> CertificateAuthority
 CertificateAuthority: CertificateAuthority( name: str = 'Lab CA', days: float = 3650, begins: float = 1767139200.0, above: CertificateAuthority | None = None, )
+CiscoDevice.answer_names: answer_names(on: bool = True)
 CiscoDevice.configuration: configuration: str
 CiscoDevice.configure: configure(commands: str, saved: bool = False)
 CiscoDevice.create_interface: create_interface(name: str) -> Interface
@@ -62,7 +63,7 @@ Device.reverse: reverse(ip: str | IP) -> str
 Device.scan_ports: scan_ports( target: str | IP, ports: Iterable[int] | None = None, kind: str = 'syn', *, version: int | None = None, look: bool = True, ) -> ScanResult
 Device.serve_dhcp6: serve_dhcp6( network: str | None = None, dns: str | list[str] | None = None, *, name: str = 'LAN', domain: str = '', lease: int = 2592000, prefixes: str | None = None, size: int = 56, tftp: str | list[str] | None = None, ) -> Dhcp6Server
 Device.serve_dhcp: serve_dhcp( network: str | None = None, router: str | None = None, dns: str | list[str] | None = None, *, name: str = 'LAN', domain: str = '', lease: int = 86400, exclude: Iterable[tuple[str, str]] = (), tftp: str | list[str] | None = None, ) -> DhcpServer
-Device.serve_dns: serve_dns( records: dict[str, str] | None = None, forwarder: str | None = None, ) -> DnsServer
+Device.serve_dns: serve_dns( records: dict[str, str] | None = None, forwarder: str | None = None, *, recursion: bool | None = None, ) -> DnsServer
 Device.serve_http: serve_http( pages: dict[str, Any] | None = None, port: int = 80, **options: Any, ) -> HttpServer
 Device.serve_https: serve_https( pages: dict[str, Any] | None = None, port: int = 443, *, names: str | list[str] | tuple[str, ...] = (), certificate: Certificate | None = None, **options: Any, ) -> HttpServer
 Device.serve_logs: serve_logs() -> LogServer
@@ -394,8 +395,10 @@ event dhcp6.leased: client pool what
 event dhcp6.refused: interface
 event dhcp6.relayed: dst interface kind
 event dhcp6.released: client what
+event dns.copied: serial source zone
 event dns.failed: client reason
 event dns.query: answers client query type
+event dns.transfer: client serial zone
 event dot1x.accepted: interface mac method user vlan
 event dot1x.ended: interface mac reason user
 event dot1x.refused: interface mac method reason user

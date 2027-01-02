@@ -92,6 +92,8 @@ PLACES: dict[str, dict[str, tuple[float, float]]] = {
     "vendors": {"www": (7, 14), "isp": (30, 14), "edge": (54, 14), "core": (76, 40), "files": (94, 14), "access": (54, 66),
                 "pc1": (30, 52), "pc2": (30, 88), "branch": (7, 52), "pc3": (7, 88)},
     "systems": {"linux": (8, 16), "windows": (8, 50), "mac": (8, 84), "sw1": (32, 50), "r1": (54, 50), "sw2": (74, 50), "server": (94, 24), "repo": (94, 76)},
+    "dns": {"ada": (8, 12), "grace": (8, 50), "kiosk": (8, 88), "sw1": (28, 50), "resolver": (28, 88), "r1": (46, 50), "isp": (62, 50), "sw2": (78, 50),
+            "root": (62, 12), "tld": (78, 12), "web": (95, 12), "ns1": (95, 50), "ns2": (95, 88)},
     "wireless": {"core": (50, 88), "desk1": (8, 88), "wlc1": (68, 95), "server": (30, 95), "www": (90, 95)},
 }
 KINDS = {"layer3switch": "switch3", "unmanaged": "switch", "homerouter": "home", "wlc": "controller"}
@@ -411,6 +413,17 @@ CHALLENGES = [
     ("systems", "Saved is saved", "Give r1 the name gateway, and make it survive a restart.",
      "use r1, enable, configure terminal, hostname gateway, end, write memory, reload, y",
      lambda line, out: NET["net"]["r1"].boots > 0 and NET["net"]["r1"].hostname == "gateway"),
+    ("dns", "Who asks for strange names?", "A computer in the office asks for a strange name every minute. Find it in the DNS log on resolver, and stop it.",
+     "use resolver, tail /var/log/named/query.log, exit, use kiosk, ip a, crontab -l, crontab -r",
+     lambda line, out: "sync-clock" not in "".join(NET["net"]["kiosk"].system.crontabs.values())),
+    ("dns", "The shop has no address", "Nobody can open http://www.shop.test/. Its zone file on ns1 has a mistake. Find it, repair it, and open the page from ada.",
+     "use ns1, named-checkconf -z, sudo sed -i 's/8O/80/' /etc/bind/db.shop.test, sudo rndc reload shop.test, exit, use ada, curl http://www.shop.test/",
+     lambda line, out: _by("ada") and "curl" in line and "shop.test" in line and "<h1>" in out),
+    ("dns", "One more name", "Give blog.office.test the address 198.51.100.80 on ns1, so that the backup server ns2 knows it as well. "
+     "Its copy only changes when the serial number goes up.",
+     "use ns1, echo 'blog IN A 198.51.100.80' | sudo tee -a /etc/bind/db.office.test, sudo nano /etc/bind/db.office.test for the serial number, "
+     "sudo rndc reload office.test, exit, wait 5",
+     lambda line, out: bool(NET["net"]["ns2"].dns_server.zones["office.test"].at("blog.office.test", "A"))),
     ("wireless", "Walk through walls", "Carry the laptop across the floor until it moves on to another access point.",
      "walk laptop 26 8, then walk laptop 44 12", _heard("wifi.roamed", device="laptop")),
     ("wireless", "Show your badge", "desk1 hangs on a cable, and its port asks for a login too. Sign in there as grace, and open the staff "
@@ -488,6 +501,12 @@ TOURS: dict[str, list[tuple[str, list[tuple[str, str]]]]] = {
                 ("Install something", [("linux", "sudo apt update"), ("linux", "sudo apt install -y cowsay"), ("linux", "cowsay boo")]),
                 ("Where does a router keep its configuration?", [("r1", "enable"), ("r1", "dir nvram:"), ("r1", "dir flash:"),
                                                                  ("r1", "show archive")])],
+    "dns": [("From the top to the address", [("ada", "dig +trace www.office.test")]),
+            ("What one answer says", [("ada", "dig www.office.test"), ("ada", "host -t mx office.test"), ("grace", "nslookup www.office.test")]),
+            ("Read the DNS log", [("", "wait 180"), ("resolver", "tail /var/log/named/query.log"),
+                                  ("resolver", "awk '{print $7}' /var/log/named/query.log | cut -d'#' -f1 | sort | uniq -c")]),
+            ("Look after a zone", [("ns1", "cat /etc/bind/named.conf.local"), ("ns1", "cat /etc/bind/db.office.test"), ("ns1", "sudo rndc zonestatus office.test")]),
+            ("The backup server gets its copy", [("ns2", "dig @198.51.100.11 office.test axfr"), ("ns2", "journalctl -u named")])],
     "wireless": [("Where everything is", [("", "map")]),
                  ("Take the laptop for a walk", [("", "walk laptop 26 8"), ("", "walk laptop 44 12")]),
                  ("Sign in at a wall socket", [("desk1", "wpa_supplicant -D wired -i eth0 -c wired.conf"), ("core", "enable"),
